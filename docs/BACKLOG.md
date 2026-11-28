@@ -115,7 +115,13 @@ The single list of what's left to do, for the owner and for agents.
 
 ## In progress
 
-_(nothing right now)_
+- [ ] **Pet Builder: make it yours, never make it ugly** (2026-11-28, agent):
+  a small builder for every pet — Body × Face × Detail × Palette, 108
+  combinations per species, all valid by construction, Monument Valley style
+  (direction A Chubby Coral leads, C Peachy Friend approved, B Lavender Blob
+  out). Octopus rebuilt as the reference (tall dome, curled tentacles, camo
+  capped at 0.35). New nullable `appearance` TEXT column (migration 50), not
+  the `variant` field. [PET_BUILDER.md](PET_BUILDER.md).
 
 ## Up next (engineering)
 
