@@ -1647,6 +1647,18 @@ export class AnimalsApi {
     return data.pet;
   }
 
+  /** Rename a pet in the bag (Pet Builder name field). */
+  async renameBagPet(petId: number, name: string): Promise<BagPetDto> {
+    const res = await this.account.fetch('/api/pet', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ petId, name }),
+    });
+    if (!res.ok) throw await errorOf(res, 'could not rename pet');
+    const data = (await res.json()) as { pet: BagPetDto };
+    return data.pet;
+  }
+
   /** Customise a pet's look (Pet Builder, docs/PET_BUILDER.md). Pass a beachId for the placed pet, or a petId for a pet in the bag. */
   async updatePetAppearance(
     appearance: import('../world/petAppearance').PetAppearance,

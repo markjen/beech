@@ -85,6 +85,7 @@ import {
   recordWildFeed,
   returnSnack,
   renameBeachPet,
+  renameBagPet,
   visitorFeedPet,
   speciesOf,
   listBagPets,
@@ -2135,7 +2136,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   });
 
   app.patch('/pet', requireUser, async (c) => {
-    const b = await body<{ beachId?: string; name?: string; home?: { x: number; z: number } | null }>(c);
+    const b = await body<{ beachId?: string; petId?: number; name?: string; home?: { x: number; z: number } | null }>(c);
+    // rename a pet in the bag (Pet Builder name field): owner-only, no beach
+    const petId = Number(b.petId);
+    if (b.name !== undefined && Number.isSafeInteger(petId) && petId > 0) {
+      const pet = await renameBagPet(db, petId, c.get('user').id, cleanPetName(b.name));
+      if (!pet) return c.json({ error: 'no such pet in your bag' }, 404);
+      return c.json({ pet });
+    }
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
     if (b.home !== undefined && b.name === undefined) {
       const moved = await setPetHome(db, beachId, cleanHome(b.home), clock());

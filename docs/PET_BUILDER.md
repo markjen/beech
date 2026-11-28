@@ -90,7 +90,10 @@ wrong.
    shortcut.
 3. **Or mix your own.** Four rows below the presets: Body, Face, Detail,
    Colour. Three or four big tappable options per row. The live preview is
-   the real mesh, so what you tap is what you get.
+   the real mesh, so what you tap is what you get. Per-option mesh
+   thumbnails were considered and **deferred**: the live preview is the
+   thumbnail — it rebuilds on every tap, so each option is seen full-size
+   the moment it is picked.
 4. **Check it in the dark.** A Day / Night-Rain toggle above the preview
    re-lights the diorama to the rainy-night scene from the bug screenshot.
    If a combination only works in daylight, the player sees it before saving.
@@ -278,6 +281,9 @@ That is wrong and was corrected before building:
   - `PATCH /pet/appearance` with `{ beachId?, petId?, appearance }` —
     `beachId` customises the placed pet on that beach, `petId` customises a
     pet in the bag. Owner-only. Returns the updated pet.
+  - `PATCH /pet` with `{ petId, name }` renames a pet in the bag
+    (owner-only) — the builder's name field works for bag pets too, not
+    just placed ones. (Client: `AnimalsApi.renameBagPet`.)
   - `POST /pet/adopt` also accepts an optional `appearance` so a pet can be
     adopted already customised.
 - **Travels with the pet:** appearance is copied through stow / place
@@ -365,8 +371,10 @@ family test that caught B.
 - **Step 3 — Remaining four species.** Sandpiper, seal, turtle, dolphin
   follow the same tables. No UI changes needed. (All six landed in v1.)
 - **Existing pets:** keep name, fed count, hunger and home spot.
-  Appearance defaults to Classic; owners get a one-time inbox note: "Your
-  pet can be customised — tap Customise in the bag."
+  Appearance defaults to Classic. A one-time inbox note ("Your pet can be
+  customised — tap Customise in the bag") was planned for owners but is
+  **deferred** — it is not in v1; the Bag > Customise entry point is the
+  discovery path for existing pets.
 
 ## Non-goals for v1
 

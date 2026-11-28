@@ -153,6 +153,25 @@ describe('PATCH /pet/appearance', () => {
     });
   });
 
+  it('renames a bagged pet by petId (Pet Builder name field), and refuses another player’s', async () => {
+    const rename = (o: Owner, data: unknown) =>
+      s.req('/pet', { method: 'PATCH', body: JSON.stringify(data), headers: { 'Content-Type': 'application/json' } }, o.token);
+    const o = await owner();
+    await s.grant(o.token, 'pet-crab');
+    expect((await adoptShop(o, o.beaches[0], 'crab')).status).toBe(200);
+    const stowed = (await (await stow(o, o.beaches[0])).json()) as { pet: { id: number; name: string } };
+    expect(stowed.pet.name).toBe('Pip');
+    const renamed = await rename(o, { petId: stowed.pet.id, name: '  Barnaby   Jones  ' });
+    expect(renamed.status).toBe(200);
+    expect(((await renamed.json()) as { pet: { name: string } }).pet.name).toBe('Barnaby Jones');
+    expect((await rename(o, { petId: 123456, name: 'Nope' })).status).toBe(404);
+
+    const other = await owner();
+    expect((await rename(other, { petId: stowed.pet.id, name: 'Theft' })).status).toBe(404);
+    const bag = (await (await s.req('/pet/bag', {}, o.token)).json()) as { pets: { id: number; name: string }[] };
+    expect(bag.pets.find((p) => p.id === stowed.pet.id)?.name).toBe('Barnaby Jones');
+  });
+
   it('falls back per-field to Classic for unknown values instead of erroring the pet away', async () => {
     const o = await owner();
     await s.grant(o.token, 'pet-octopus');

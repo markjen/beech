@@ -97,6 +97,8 @@ DEFAULT 0 in both tables and already means something else.
 | `POST /pet/stow {beachId}` | puts the beach's pet in your bag — the bag's vacuum button |
 | `POST /pet/place {petId, beachId}` | puts a bagged pet on a beach of yours with no pet |
 | `PATCH /pet {home: {x, z}}` | moves the pet's spot on its beach |
+| `PATCH /pet {petId, name}` | renames a bagged pet (owner-only; Pet Builder name field) |
+| `PATCH /pet {name, beachId?}` | renames the placed pet |
 | `PATCH /pet/appearance {beachId?, petId?, appearance}` | customises the placed pet on `beachId`, or the bagged pet `petId` (owner-only); returns the updated pet |
 | `DELETE /beaches/mine/:id` | puts that beach's pet in the bag before removing it |
 | `GET /pet/bag` | your bagged pets |

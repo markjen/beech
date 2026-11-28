@@ -39,6 +39,8 @@ import { Hud, icon, type DirtDef } from './ui/hud';
 import type { SocialHub } from './ui/socialHub';
 import { SettingsSheet, StartScreen, showActionToast, showPaneToast, showToast } from './ui/overlays';
 import { InventoryTray, PlaceBar, sd } from './ui/inventory';
+import { PetBuilder } from './ui/petBuilder';
+import type { PetAppearance } from './world/petAppearance';
 import type { ClawMachine } from './ui/clawMachine';
 import type { DigFind } from './ui/digFind';
 import type { Shop } from './ui/shop';
@@ -1216,6 +1218,11 @@ async function boot() {
     placeBar.show(item, DEFAULT_SIZE);
     haptics.impact('light');
   });
+
+  // the Pet Builder (docs/PET_BUILDER.md): customise a pet's look. The
+  // save callback lives in the accounts block below (it needs animalsApi);
+  // the tray's entry points are wired there too.
+  const petBuilder = new PetBuilder(hud.root);
 
   // beach files (docs/BEACH_FILE.md): export what's here, import a designed beach
   const loadBeachFileMods = () => Promise.all([import('./ui/beachFileDialog'), import('./world/beachFile')]);
@@ -2511,6 +2518,38 @@ async function boot() {
       }
       void animalsApi.bagPets().then((pets) => inventory.setBagPets(pets)).catch(() => {});
     };
+    // Pet Builder (docs/PET_BUILDER.md): open the sheet for a placed pet
+    // (beachId) or a pet in the bag (petId). Save writes the look, then the
+    // name when it changed, and refreshes what shows the pet.
+    const openPetBuilder = (opts: { species: PetSpecies; current: PetAppearance | null; name: string; beachId?: string; petId?: number }) => {
+      petBuilder.open({
+        species: opts.species,
+        current: opts.current,
+        name: opts.name,
+        onSave: async (appearance, name) => {
+          if (!animalsApi) throw new Error('Sign in first.');
+          if (opts.beachId) {
+            let pet = await animalsApi.updatePetAppearance(appearance, { beachId: opts.beachId });
+            if (name !== opts.name) pet = await animalsApi.renamePet(name, opts.beachId);
+            if (isLive(opts.beachId)) applyPet(pet as PetDto);
+            refreshBagPets();
+          } else if (opts.petId) {
+            await animalsApi.updatePetAppearance(appearance, { petId: opts.petId });
+            if (name !== opts.name) await animalsApi.renameBagPet(opts.petId, name);
+            refreshBagPets();
+          }
+        },
+      });
+    };
+    inventory.onCustomisePet = (pet) => {
+      openPetBuilder({ species: pet.species, current: pet.appearance ?? null, name: pet.name, petId: pet.id });
+    };
+    inventory.onCustomisePlacedPet = () => {
+      const snap = animals.snapshot();
+      const bId = sync.id && sync.id !== LOCAL_BEACH ? sync.id : undefined;
+      if (!snap.isPet || !bId) return;
+      openPetBuilder({ species: snap.species, current: snap.appearance, name: snap.petName, beachId: bId });
+    };
     account.onChange(() => {
       refreshPet();
       refreshBagPets();
@@ -2634,6 +2673,9 @@ async function boot() {
           refreshBagPets();
           haptics.impact('medium');
           showToast(uiRoot, `${pet.name || `Your ${petKind(pet.species).name.toLowerCase()}`} moved onto your beach!`);
+          // a new pet (bought, not one placed back from the bag) opens the
+          // Pet Builder right away; closing it keeps the Classic look
+          if (p.kind === 'item') openPetBuilder({ species: pet.species, current: pet.appearance ?? null, name: pet.name, beachId });
         })
         .catch((err: unknown) => {
           showToast(uiRoot, err instanceof Error ? err.message : 'Could not place the pet.');
@@ -2727,6 +2769,8 @@ async function boot() {
                   if (isLive(beachId)) applyPet(pet);
                   haptics.impact('medium');
                   showToast(uiRoot, `Your new ${wild.name.toLowerCase()} moved in!`);
+                  // a befriended pet opens the Pet Builder right away too
+                  openPetBuilder({ species: pet.species, current: pet.appearance ?? null, name: pet.name, beachId });
                 })
                 .catch((err: unknown) => showToast(uiRoot, err instanceof Error ? err.message : 'Could not adopt pet.'));
             });

@@ -308,6 +308,19 @@ export async function renameBeachPet(db: Db, beachId: string, name: string, now:
   return rows[0] ? toPetDto(rows[0], now) : null;
 }
 
+/** Rename a pet in the bag (Pet Builder name field). Owner-only. */
+export async function renameBagPet(db: Db, petId: number, userId: string, name: string): Promise<BagPetDto | null> {
+  const rows = await db.query<{ id: string; species: string; name: string; variant: number; appearance: string | null; source: 'befriended' | 'shop'; fed_count: number }>(
+    `UPDATE pet_bag SET name = $3 WHERE id = $1 AND user_id = $2
+     RETURNING id, species, name, variant, appearance, source, fed_count`,
+    [petId, userId, name],
+  );
+  const r = rows[0];
+  return r
+    ? { id: Number(r.id), species: r.species, name: r.name, variant: r.variant, appearance: parseAppearance(r.species, r.appearance), source: r.source, fedCount: Number(r.fed_count) }
+    : null;
+}
+
 /**
  * Customise the placed pet on a beach (Pet Builder, docs/PET_BUILDER.md).
  * The appearance is validated per-field (unknown values fall back to

@@ -1,4 +1,5 @@
 import { petKind, type PetSpecies } from '../world/pets';
+import { sameAppearance, type PetAppearance } from '../world/petAppearance';
 import { icon, itemIcon, type IconName } from './hud';
 import { EXTRAS, isAvailable, type Item } from '../world/items';
 
@@ -266,7 +267,13 @@ export class InventoryTray {
 
   /** Long press (or right click) on a tile opens the trade-in dialog. */
   private longPress(el: HTMLElement, id: string): void {
-    if (!this.bagActions || this.signIn || this.picks) return;
+    if (!this.bagActions) return;
+    this.longPressAction(el, () => this.openTrade(id));
+  }
+
+  /** Long press (or right click) on a tile runs an action instead of a tap. */
+  private longPressAction(el: HTMLElement, action: () => void): void {
+    if (this.signIn || this.picks) return;
     // the press is tracked on the bag, not the tile: the bag re-renders its
     // tiles while you hold, which would lose a per-tile timer's events
     el.addEventListener('pointerdown', (e) => {
@@ -277,14 +284,14 @@ export class InventoryTray {
       const timer = window.setTimeout(() => {
         this.press = null;
         this.suppressClick = true;
-        this.openTrade(id);
+        action();
       }, LONG_PRESS_MS);
       this.press = { timer, start };
     });
     el.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       this.endPress();
-      this.openTrade(id);
+      action();
     });
   }
 
@@ -530,6 +537,8 @@ export class InventoryTray {
           this.armVacuum(p.beachId);
         }
       });
+      // long press on the placed pet opens the Pet Builder (docs/PET_BUILDER.md)
+      this.longPressAction(b, () => this.onCustomisePlacedPet());
       grid.appendChild(b);
     }
     // your pets in the bag (docs/PETS.md): tap one, then tap a beach of yours to set it down
@@ -545,15 +554,28 @@ export class InventoryTray {
         this.onUseExtra(`bagpet:${p.id}`);
       });
       grid.appendChild(b);
+      // Bag > Customise (docs/PET_BUILDER.md): a second tile per bag pet
+      const c = document.createElement('button');
+      c.type = 'button';
+      c.className = 'inv-item extra rarity-rare';
+      c.dataset.extra = `customise:${p.id}`;
+      c.innerHTML = `${icon(kind.item as IconName)}<b>${escapeText(p.name || kind.name)}</b><span>customise</span>`;
+      c.addEventListener('click', () => {
+        this.setOpen(false);
+        this.onCustomisePet(p);
+      });
+      grid.appendChild(c);
     }
   }
 
   /** pets put away in your bag */
-  private bagPets: { id: number; species: PetSpecies; name: string }[] = [];
+  private bagPets: { id: number; species: PetSpecies; name: string; appearance: PetAppearance | null }[] = [];
 
-  setBagPets(pets: { id: number; species: PetSpecies; name: string }[]): void {
-    const same = pets.length === this.bagPets.length && pets.every((p, i) => p.id === this.bagPets[i].id && p.name === this.bagPets[i].name);
-    this.bagPets = pets.map((p) => ({ id: p.id, species: p.species, name: p.name }));
+  setBagPets(pets: { id: number; species: PetSpecies; name: string; appearance?: PetAppearance | null }[]): void {
+    const same =
+      pets.length === this.bagPets.length &&
+      pets.every((p, i) => p.id === this.bagPets[i].id && p.name === this.bagPets[i].name && sameAppearance(p.appearance ?? null, this.bagPets[i].appearance, p.species));
+    this.bagPets = pets.map((p) => ({ id: p.id, species: p.species, name: p.name, appearance: p.appearance ?? null }));
     if (!same) this.render();
   }
 
@@ -564,6 +586,10 @@ export class InventoryTray {
   private vacuumTimer: number | null = null;
   /** vacuum the placed pet of a beach back into the bag (docs/PETS.md) */
   onVacuumPet: (beachId: string) => void = () => {};
+  /** open the Pet Builder for a pet in the bag (docs/PET_BUILDER.md) */
+  onCustomisePet: (pet: { id: number; species: PetSpecies; name: string; appearance: PetAppearance | null }) => void = () => {};
+  /** open the Pet Builder for the placed pet (docs/PET_BUILDER.md) */
+  onCustomisePlacedPet: () => void = () => {};
 
   setPlacedPet(pet: { species: PetSpecies; name: string; beachId: string } | null): void {
     const same =
