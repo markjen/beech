@@ -1489,6 +1489,8 @@ export interface PetDto {
   species: PetSpecies;
   name: string;
   variant: number;
+  /** Pet Builder look (docs/PET_BUILDER.md); null = Classic preset */
+  appearance: import('../world/petAppearance').PetAppearance | null;
   source: 'befriended' | 'shop';
   lastFedAt: number;
   fedCount: number;
@@ -1503,6 +1505,8 @@ export interface BagPetDto {
   species: PetSpecies;
   name: string;
   variant: number;
+  /** Pet Builder look (docs/PET_BUILDER.md); null = Classic preset */
+  appearance: import('../world/petAppearance').PetAppearance | null;
   source: 'befriended' | 'shop';
   fedCount: number;
 }
@@ -1574,7 +1578,14 @@ export class AnimalsApi {
     return (await res.json()) as { pet: PetDto; usedFood: boolean; remaining?: number; freeUsedToday: boolean };
   }
 
-  async adoptPet(opts: { mode: 'befriend' | 'shop'; name?: string; beachId?: string; species?: PetSpecies; home?: { x: number; z: number } }): Promise<PetDto> {
+  async adoptPet(opts: {
+    mode: 'befriend' | 'shop';
+    name?: string;
+    beachId?: string;
+    species?: PetSpecies;
+    home?: { x: number; z: number };
+    appearance?: import('../world/petAppearance').PetAppearance | null;
+  }): Promise<PetDto> {
     const res = await this.account.fetch('/api/pet/adopt', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1633,6 +1644,33 @@ export class AnimalsApi {
     });
     if (!res.ok) throw await errorOf(res, 'could not rename pet');
     const data = (await res.json()) as { pet: PetDto };
+    return data.pet;
+  }
+
+  /** Rename a pet in the bag (Pet Builder name field). */
+  async renameBagPet(petId: number, name: string): Promise<BagPetDto> {
+    const res = await this.account.fetch('/api/pet', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ petId, name }),
+    });
+    if (!res.ok) throw await errorOf(res, 'could not rename pet');
+    const data = (await res.json()) as { pet: BagPetDto };
+    return data.pet;
+  }
+
+  /** Customise a pet's look (Pet Builder, docs/PET_BUILDER.md). Pass a beachId for the placed pet, or a petId for a pet in the bag. */
+  async updatePetAppearance(
+    appearance: import('../world/petAppearance').PetAppearance,
+    opts: { beachId?: string; petId?: number } = {},
+  ): Promise<PetDto | BagPetDto> {
+    const res = await this.account.fetch('/api/pet/appearance', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ appearance, ...opts }),
+    });
+    if (!res.ok) throw await errorOf(res, 'could not customise pet');
+    const data = (await res.json()) as { pet: PetDto | BagPetDto };
     return data.pet;
   }
 }

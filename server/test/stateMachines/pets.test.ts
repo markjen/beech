@@ -6,6 +6,7 @@ import { FEED_SHARE, PETS, SNACK_BUCKS } from '../../src/petCatalog.js';
 import { PRODUCTS, realMoneyProductById } from '../../src/products.js';
 import { listBucks } from '../../src/bucks.js';
 import { PETS as CLIENT_PETS } from '../../../src/world/pets';
+import { classicAppearance } from '../../src/petAppearance.js';
 import { startServer, type Server } from './harness.js';
 
 let s: Server;
@@ -247,5 +248,34 @@ describe('pets: TLC counterexamples, replayed', () => {
     const w = await where(o);
     // two pets, each in exactly one place
     expect(w.onBeach.length + w.bag).toBe(2);
+  });
+
+  it('LookFits: a crab look saved while the crab is swapped for a seal never lands on the seal', async () => {
+    const o = await owner();
+    await s.grant(o.token, 'pet-crab');
+    await s.grant(o.token, 'pet-seal');
+    await adoptShop(o, o.beaches[0], 'crab');
+    await adoptShop(o, o.beaches[1], 'seal');
+    const seal = ((await (await stow(o, o.beaches[1])).json()) as { pet: { id: number } }).pet;
+    // every slot is one only a crab has
+    const crabLook = { v: 1, body: 'tall-dome', face: 'short-stalks', detail: 'little-mitts', palette: 'peach' };
+    const gate = s.gate.pauseBefore(/UPDATE beach_pets SET appearance/, { orTransaction: true });
+    const saving = s.req('/pet/appearance', { method: 'PATCH', body: JSON.stringify({ beachId: o.beaches[0], appearance: crabLook }), headers: { 'Content-Type': 'application/json' } }, o.token);
+    await Promise.race([gate.reached, saving]);
+    expect((await stow(o, o.beaches[0])).status).toBe(200);
+    expect((await place(o, o.beaches[0], seal.id)).status).toBe(200);
+    gate.release();
+    expect((await saving).status).toBe(200);
+    const [row] = await s.db.query<{ species: string; appearance: string | null }>(
+      'SELECT species, appearance FROM beach_pets WHERE beach_id = $1',
+      [o.beaches[0]],
+    );
+    expect(row.species).toBe('seal');
+    // what's stored is a seal's look (only the palette carries over), not the crab's
+    const stored = row.appearance === null ? null : (JSON.parse(row.appearance) as Record<string, unknown>);
+    expect(stored).toEqual({ ...classicAppearance('seal'), palette: 'peach' });
+    // and the crab in the bag kept its own (Classic) look
+    const crab = (await bag(o)).find((p) => p.species === 'crab') as unknown as { appearance: unknown };
+    expect(crab.appearance).toEqual(classicAppearance('crab'));
   });
 });

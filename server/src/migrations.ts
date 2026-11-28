@@ -1163,6 +1163,16 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE users ADD COLUMN name_chosen BOOLEAN NOT NULL DEFAULT false;
   `,
+  // 50: Pet Builder appearance (docs/PET_BUILDER.md). A new nullable TEXT
+  // column on both pet tables, holding versioned JSON, e.g.
+  // {"v":1,"body":"tall-dome","face":"classic-round","detail":"curled-tuck","palette":"coral"}.
+  // NOT the `variant` column: that is SMALLINT NOT NULL DEFAULT 0 in both
+  // tables (see migrations 35) and already means something else. NULL (the
+  // default for every existing pet) = the Classic preset for that species.
+  `
+  ALTER TABLE beach_pets ADD COLUMN appearance TEXT;
+  ALTER TABLE pet_bag ADD COLUMN appearance TEXT;
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

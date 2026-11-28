@@ -19,6 +19,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
     date: '2026-11-28',
     title: 'Walk around the beach in chair view, choose your own screen name, and fewer rare purchase and checkpoint mix-ups',
     changes: [
+      'Customize your pets: pick each pet’s body, face, a detail and its colors, or start from a ready-made look. A new pet offers it as it moves in, and any pet can be changed from the bag. Visitors see your pet as you made it. The octopus is rounder too, with big eyes on top and short curled arms.',
       'In the chair view, you can now walk anywhere across the beach — forward, back, left and right — using the on-screen arrows or WASD/arrow keys, and look all the way around, while staying out of the water.',
       'You can now choose a screen name instead of using your real name — set it under Manage → Settings or on your beechshore.com account page, and it stays put the next time you sign in.',
       'A Steam purchase you cancelled just as it went through, from another device or by closing the overlay, now always arrives in your balance. Before, Steam could take the money without the beech bucks showing up.',

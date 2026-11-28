@@ -12,7 +12,7 @@ rest of `npm test` in `server/`. No E2E, no rendering.
 | Machine | Spec | Tests | What can go wrong |
 | --- | --- | --- | --- |
 | Beach snacks and pets | `Snacks.tla` | `snacks.test.ts` | snacks lost or duplicated, a crab befriended for less, extra free feeds |
-| Moving pets | `Pets.tla` | `pets.test.ts` | a pet on two beaches at once, a pet lost when another lands first, a shop pet item spent twice or not at all |
+| Moving pets | `Pets.tla` | `pets.test.ts`, `petAppearance.test.ts` | a pet on two beaches at once, a pet lost when another lands first, a shop pet item spent twice or not at all, a pet wearing a look made for another pet, a look lost on a move |
 | Editing beaches | `BeachEditing.tla` | `editing.test.ts` | a fenced device overwriting the editor, more placed than owned, a restore overwritten |
 | Neighbor links | `Neighbors.tla` | `neighbors.test.ts` | one-sided links, two neighbors on one side, two beaches linked on both sides |
 | Copying a beach | `BeachCopy.tla` | `copy.test.ts` | more placed than owned, more beaches than the allowance, a copy of a beach just taken off the shore, a different version than previewed |
@@ -86,6 +86,26 @@ Invariants: `SnacksConserved` (every snack is in the bag, on the sand or
 eaten), `ProgressMatches` (the befriending count is the wild feeds still
 counting), `BefriendedFairly` (a befriended crab took the full threshold of
 feeds that were never taken back), `OneFreeFeedADay`, `PetItemConserved`.
+
+## Moving and customizing pets (`Pets.tla`)
+
+State: each beach's pet and its look (`beach_pets.appearance`), the pets in
+the bag and their looks (`pet_bag.appearance`), the shop pet items, and
+in-flight Place and Pet Builder requests. A look is checked against its
+pet's species, so the model writes it as `<<pet, choice>>`
+(docs/PET_BUILDER.md).
+
+| Action | Route | Code |
+|---|---|---|
+| `Stow` | `POST /pet/stow` | `stowPet` (beach lock; copies the look into the bag) |
+| `PlaceCheck`, `PlaceInsert`, `PlaceDelete` | `POST /pet/place` | `placePet` (one transaction, player and beach locks; copies the look onto the beach) |
+| `ShopPlace` | `POST /pet/adopt {mode: shop}` | `adoptPet` |
+| `CustomiseBag` | `PATCH /pet/appearance {petId}` | `updateBagPetAppearance` (one UPDATE keyed by the caller's bag row; its species never changes) |
+| `CustomiseRead`, `CustomiseWrite` | `PATCH /pet/appearance {beachId}` | `updateBeachPetAppearance` (one transaction, beach lock) |
+
+Invariants: `NeverTwice`, `NeverLost`, `OnePlace`, `TokensConserved`,
+`LookFits` (a pet only wears a look made for it), `LookKept` (the look the
+owner saved stays with the pet through Stow and Place).
 
 ## Editing beaches (`BeachEditing.tla`)
 
@@ -444,6 +464,11 @@ build broke both; `checkpoints.test.ts` replays them.
 9. **Checkpoints over the limit** (`NamedWithinLimit`, `FitsWhenAdded`).
    The room check and the insert were separate statements. Fix: one
    transaction holding the player row lock.
+10. **A pet wearing another pet's look** (`LookFits`, found while
+    modelling the Pet Builder before it merged). Saving a placed pet's look
+    read the pet's species, then updated whatever pet was on the beach. A
+    stow and a place in between put a crab's look on a seal. Fix:
+    `updateBeachPetAppearance` is one transaction holding the beach lock.
 
 ## Bugs found (2026-11-25), all fixed
 

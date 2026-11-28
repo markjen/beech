@@ -75,6 +75,19 @@ Migration 35:
   `pet-dolphin` join `pet-crab`. Products `pet_<species>`, beech bucks only
   (rule 7). None can be traded in (an adopted pet is one of a kind).
 
+## Appearance (Pet Builder, docs/PET_BUILDER.md)
+
+Migration 50 adds a nullable `appearance` TEXT column to `beach_pets` and
+`pet_bag`: versioned JSON
+`{"v":1,"body":"tall-dome","face":"classic-round","detail":"curled-tuck","palette":"coral"}`.
+Missing/null = Classic preset for that species. The server validates each
+field against the species' option lists (`server/src/petAppearance.ts`,
+mirroring `src/world/petAppearance.ts`); unknown values fall back to Classic.
+Appearance travels with the pet through stow/place exactly like name, fed
+count and hunger, and visitors see the custom pet (part of the beach pet
+snapshot). Do NOT store appearance in `variant`: it is SMALLINT NOT NULL
+DEFAULT 0 in both tables and already means something else.
+
 ## Routes
 
 | Route | What it does |
@@ -84,6 +97,9 @@ Migration 35:
 | `POST /pet/stow {beachId}` | puts the beach's pet in your bag — the bag's vacuum button |
 | `POST /pet/place {petId, beachId}` | puts a bagged pet on a beach of yours with no pet |
 | `PATCH /pet {home: {x, z}}` | moves the pet's spot on its beach |
+| `PATCH /pet {petId, name}` | renames a bagged pet (owner-only; Pet Builder name field) |
+| `PATCH /pet {name, beachId?}` | renames the placed pet |
+| `PATCH /pet/appearance {beachId?, petId?, appearance}` | customises the placed pet on `beachId`, or the bagged pet `petId` (owner-only); returns the updated pet |
 | `DELETE /beaches/mine/:id` | puts that beach's pet in the bag before removing it |
 | `GET /pet/bag` | your bagged pets |
 

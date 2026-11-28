@@ -376,6 +376,63 @@ export const ANIMAL_COLORS = {
   },
 };
 
+/**
+ * Pet Builder palettes (docs/PET_BUILDER.md): one triad per species per
+ * family — body, accent, belly — plus the fixed eye (#231e24) and glint
+ * (#f7f3e8) that every species shares. The families share one value
+ * structure (mid-tone body, deeper/warmer accent, pale belly) so pets in
+ * the same family read as one set. Warm families only: no lavender, lilac
+ * or cool pink — B failed the night-rain contrast floor (see
+ * tests/petAppearanceGrid.test.ts). The Coral triad is each species'
+ * pre-builder colours, so Classic pets look (almost) unchanged.
+ */
+export interface PetPaletteTriad {
+  body: RGB;
+  accent: RGB;
+  belly: RGB;
+}
+
+export const PET_PALETTES: Record<string, Record<string, PetPaletteTriad>> = {
+  octopus: {
+    coral: { body: hex('#d9603f'), accent: hex('#e2775a'), belly: hex('#f2c9a8') },
+    peach: { body: hex('#ef9a8a'), accent: hex('#d9603f'), belly: hex('#fbe3d3') },
+    apricot: { body: hex('#e08a3c'), accent: hex('#c95a3a'), belly: hex('#f6d9a8') },
+    dune: { body: hex('#c9a06a'), accent: hex('#e2775a'), belly: hex('#eadfc2') },
+  },
+  crab: {
+    coral: { body: hex('#e05b40'), accent: hex('#f26e4a'), belly: hex('#f2cbb0') },
+    peach: { body: hex('#ef9a8a'), accent: hex('#e05b40'), belly: hex('#fbe3d3') },
+    apricot: { body: hex('#e08a3c'), accent: hex('#c95a3a'), belly: hex('#f6d9a8') },
+    dune: { body: hex('#c9a06a'), accent: hex('#e05b40'), belly: hex('#eadfc2') },
+  },
+  sandpiper: {
+    coral: { body: hex('#b0704a'), accent: hex('#d9603f'), belly: hex('#f4efe4') },
+    peach: { body: hex('#d9a184'), accent: hex('#b0704a'), belly: hex('#fbeede') },
+    apricot: { body: hex('#d99a55'), accent: hex('#b0704a'), belly: hex('#f6e3c2') },
+    dune: { body: hex('#a89b6a'), accent: hex('#d99a55'), belly: hex('#efe6c8') },
+  },
+  seal: {
+    coral: { body: hex('#c98a6a'), accent: hex('#a86a52'), belly: hex('#e8d5bd') },
+    peach: { body: hex('#e0a893'), accent: hex('#c98a6a'), belly: hex('#f6e2cf') },
+    apricot: { body: hex('#d9a05e'), accent: hex('#b0704a'), belly: hex('#f2dcb8') },
+    dune: { body: hex('#a89a80'), accent: hex('#c98a6a'), belly: hex('#ddd2b8') },
+  },
+  turtle: {
+    coral: { body: hex('#7f8f4d'), accent: hex('#e2775a'), belly: hex('#e3d7a5') },
+    peach: { body: hex('#93a05c'), accent: hex('#ef9a8a'), belly: hex('#f0e6c2') },
+    apricot: { body: hex('#a89a52'), accent: hex('#e08a3c'), belly: hex('#f2e2b0') },
+    dune: { body: hex('#6f7f43'), accent: hex('#a89b6a'), belly: hex('#dcd2a0') },
+  },
+  dolphin: {
+    // warm-slate tuning: the dolphin keeps its slate body in every family
+    // and the family shows in the accent + belly instead (see
+    // docs/PET_BUILDER.md open questions — check Dune visually before lock).
+    coral: { body: hex('#5d84a6'), accent: hex('#4a6e8f'), belly: hex('#d2e2ed') },
+    peach: { body: hex('#7d9db5'), accent: hex('#e08a7a'), belly: hex('#e4eef2') },
+    apricot: { body: hex('#8aa5b8'), accent: hex('#d99a55'), belly: hex('#e8eef0') },
+    dune: { body: hex('#7a8b98'), accent: hex('#a89b6a'), belly: hex('#d8dee2') },
+  },
+};
 
 /** Real weather (src/world/weather.ts): what the sky and light lean toward. */
 export const WEATHER_COLORS = {
