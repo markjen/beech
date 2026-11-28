@@ -1665,7 +1665,7 @@ async function boot() {
       visitPetCode = code;
       if (code && pet && neighbors) {
         visitPetX = neighbors.xFor(neighbors.nearestIndex(cam.focusX));
-        visitAnimals.setPet({ species: pet.species, name: pet.name, mood: pet.mood, home: pet.home ?? null }, visitEnv);
+        visitAnimals.setPet({ species: pet.species, name: pet.name, mood: pet.mood, appearance: pet.appearance ?? null, home: pet.home ?? null }, visitEnv);
       }
     }
     if (visitPetCode && neighbors) {
@@ -2474,7 +2474,7 @@ async function boot() {
     const applyPet = (pet: PetDto | null) => {
       syncAnimalObstacles();
       if (!pet && animals.snapshot().isPet) animals.despawnNow();
-      animals.setPet(pet ? { species: pet.species, name: pet.name, mood: pet.mood, home: pet.home ?? null } : null, animalEnv);
+      animals.setPet(pet ? { species: pet.species, name: pet.name, mood: pet.mood, appearance: pet.appearance ?? null, home: pet.home ?? null } : null, animalEnv);
       petForReminder = pet && { name: pet.name, lastFedAt: pet.lastFedAt };
       if (settings.petReminders) updatePetReminder();
       // the bag shows the live beach's placed pet, with a vacuum button

@@ -66,6 +66,8 @@ export interface ResidentPet {
   species: AnimalSpecies;
   name: string;
   mood: PetMood;
+  /** Pet Builder look (docs/PET_BUILDER.md); null/absent = Classic preset */
+  appearance?: import('./petAppearance').PetAppearance | null;
   /** its spot on the beach (picked up and set down), or none */
   home?: { x: number; z: number } | null;
 }
@@ -76,6 +78,8 @@ export interface AnimalSnapshot {
   isPet: boolean;
   petName: string;
   petMood: PetMood | null;
+  /** Pet Builder look of the resident pet (null = Classic; wild visitors have none) */
+  appearance: import('./petAppearance').PetAppearance | null;
   phase: AnimalPhase;
   /** world coordinates */
   x: number;
@@ -185,6 +189,7 @@ export class AnimalController {
       isPet: false,
       petName: '',
       petMood: null,
+      appearance: null,
       phase: 'absent',
       x: 0,
       y: 0,
@@ -234,11 +239,16 @@ export class AnimalController {
       s.isPet = false;
       s.petName = '';
       s.petMood = null;
+      s.appearance = null;
       return;
     }
     s.isPet = true;
     s.petName = pet.name;
     s.petMood = pet.mood;
+    // the resident pet's built look (null = Classic); a changed look swaps
+    // the mesh the next frame AnimalView.update runs (cache key = species +
+    // appearance hash). Wild visitors keep appearance null.
+    s.appearance = pet.appearance ?? null;
     if (s.active && s.species !== pet.species) this.despawnNow();
     if (!s.active && env) {
       if (!pet.home || !this.spawnNow(env, pet.home, pet.species)) this.spawnNow(env, undefined, pet.species);

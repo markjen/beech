@@ -12,9 +12,61 @@ import type { Scene } from '@babylonjs/core/scene';
 
 import { Color3 } from '@babylonjs/core/Maths/math.color';
 
-import { ANIMAL_COLORS, type RGB } from '../palette';
+import { ANIMAL_COLORS, PET_PALETTES, type PetPaletteTriad, type RGB } from '../palette';
 import type { AnimalSnapshot, AnimalSpecies } from '../world/animals';
+import { appearanceKey, classicAppearance, sanitizeAppearance, type PetAppearance } from '../world/petAppearance';
 import type { BeachRenderer } from './beachRenderer';
+
+/** Fixed eye colours for every species (docs/PET_BUILDER.md face rule). */
+const EYE = ANIMAL_COLORS.octopus.eyes;
+const GLINT = ANIMAL_COLORS.octopus.eyeGlint;
+/** Camo tint cap (docs/PET_BUILDER.md): a still octopus softens toward the sand, it never becomes the sand. */
+export const CAMO_TINT_CAP = 0.35;
+
+/** Resolve an untrusted appearance to a valid one for a species (Classic on garbage). */
+function resolveAppearance(species: AnimalSpecies, appearance?: PetAppearance | null): PetAppearance {
+  return sanitizeAppearance(species, appearance) ?? classicAppearance(species);
+}
+
+/** The palette triad for a resolved appearance. */
+function paletteFor(species: AnimalSpecies, appearance: PetAppearance): PetPaletteTriad {
+  return PET_PALETTES[species]?.[appearance.palette] ?? PET_PALETTES[species].coral;
+}
+
+interface EyeAnchor {
+  x: number;
+  y: number;
+  z: number;
+  /** eye box size (eyes are always at least 11% of head width) */
+  size: number;
+  /** tip up-forward, for eyes that must read from the top-down camera */
+  rx?: number;
+}
+
+/**
+ * The Face slot, shared by every species (docs/PET_BUILDER.md): two round
+ * dark eyes with a pale glint each, at the species' eye anchors. Lashes are
+ * three small boxes per eye; freckles are two accent-tone boxes per cheek.
+ * Eyes, glints and freckles pass alpha 0 so the camo tint never washes them
+ * out. `sleepy-happy` halves the eye height — a calm face, no mouth needed.
+ */
+function addFace(b: Builder, anchors: [EyeAnchor, EyeAnchor], face: string, accent: RGB): void {
+  for (const a of anchors) {
+    const rx = a.rx ?? 0;
+    const eyeH = face === 'sleepy-happy' ? a.size * 0.45 : a.size;
+    const eyeY = face === 'sleepy-happy' ? a.y - a.size * 0.2 : a.y;
+    addBox(b, a.x, eyeY, a.z, a.size, eyeH, a.size, EYE, 0, 0, rx, 0, 0, 0);
+    addBox(b, a.x, eyeY + a.size * 0.42, a.z + a.size * 0.1, a.size * 0.38, a.size * 0.18, a.size * 0.38, GLINT, 0, 0, rx, 0, 0, 0);
+    if (face === 'lash-freckle') {
+      for (const dx of [-0.45, 0, 0.45]) {
+        addBox(b, a.x + dx * a.size, a.y + a.size * 0.72, a.z, a.size * 0.16, a.size * 0.3, a.size * 0.16, EYE, 0, 0, rx, 0, dx * 0.5, 0);
+      }
+      for (const dy of [0, 1]) {
+        addBox(b, a.x + (a.x < 0 ? -1 : 1) * a.size * 0.9, a.y - a.size * (0.55 + dy * 0.35), a.z + a.size * 0.15, a.size * 0.18, a.size * 0.18, a.size * 0.18, accent, 0, 0, rx, 0, 0, 0);
+      }
+    }
+  }
+}
 
 interface Builder {
   P: number[];
@@ -82,18 +134,26 @@ function addBox(
 
 /**
  * Low-poly sand crab, unit carapace width = 1.0 along X, facing +Z, resting
- * its feet at y = 0.
+ * its feet at y = 0. Pet Builder (docs/PET_BUILDER.md): Body scales the
+ * carapace dome, Face picks the eyestalk height, Detail swaps the claws;
+ * Palette supplies shell / claws / belly. Legs keep the species' warm leg
+ * tone; eyes are the fixed near-black + glint.
  */
-function buildCrabMesh(scene: Scene): Mesh {
+export function buildCrabMesh(scene: Scene, appearance?: PetAppearance | null): Mesh {
   const b = makeBuilder();
+  const a = resolveAppearance('crab', appearance);
+  const pal = paletteFor('crab', a);
   const c = ANIMAL_COLORS.crab;
 
   // Carapace: wide hexagonal-ish faceted dome (upper shell + tapered lower belly)
   const seg = 8;
-  const rx = 0.5;
-  const rz = 0.36;
-  const yMid = 0.24;
-  const yTop = 0.41;
+  const dome =
+    a.body === 'chubby-round'
+      ? { rx: 0.46, rz: 0.38, yMid: 0.25, yTop: 0.44 }
+      : a.body === 'tall-dome'
+        ? { rx: 0.44, rz: 0.35, yMid: 0.26, yTop: 0.45 }
+        : { rx: 0.5, rz: 0.36, yMid: 0.24, yTop: 0.41 };
+  const { rx, rz, yMid, yTop } = dome;
   const yBot = 0.14;
 
   const midRing = b.P.length / 3;
@@ -102,24 +162,24 @@ function buildCrabMesh(scene: Scene): Mesh {
     // slightly broader in front than back, like a real beach crab
     const frontWiden = Math.sin(a) > 0 ? 1.06 : 0.92;
     b.P.push(Math.cos(a) * rx * frontWiden, yMid, Math.sin(a) * rz);
-    b.C.push(c.shell[0], c.shell[1], c.shell[2], 1);
+    b.C.push(pal.body[0], pal.body[1], pal.body[2], 1);
     b.UV.push(0, 0);
   }
   const topRing = b.P.length / 3;
   for (let s = 0; s < seg; s++) {
     const a = (s / seg) * Math.PI * 2;
     b.P.push(Math.cos(a) * rx * 0.62, yTop, Math.sin(a) * rz * 0.62);
-    b.C.push(c.shell[0], c.shell[1], c.shell[2], 1);
+    b.C.push(pal.body[0], pal.body[1], pal.body[2], 1);
     b.UV.push(0, 0);
   }
   const topCenter = b.P.length / 3;
   b.P.push(0, yTop + 0.04, 0);
-  b.C.push(c.shell[0], c.shell[1], c.shell[2], 1);
+  b.C.push(pal.body[0], pal.body[1], pal.body[2], 1);
   b.UV.push(0, 0);
 
   const botCenter = b.P.length / 3;
   b.P.push(0, yBot, 0);
-  b.C.push(c.belly[0], c.belly[1], c.belly[2], 1);
+  b.C.push(pal.belly[0], pal.belly[1], pal.belly[2], 1);
   b.UV.push(0, 0);
 
   for (let s = 0; s < seg; s++) {
@@ -132,20 +192,33 @@ function buildCrabMesh(scene: Scene): Mesh {
     b.I.push(midRing + n, botCenter, midRing + s);
   }
 
-  // Two cute eyestalks & dark bead eyes on the front (+Z)
+  // Face: two cute eyestalks & dark bead eyes on the front (+Z). Tall
+  // stalks are the Classic look; short stalks sit lower; sleepy-happy
+  // halves the eye height (see addFace).
+  const stalkH = a.face === 'short-stalks' || a.face === 'sleepy-happy' ? 0.08 : 0.13;
+  const eyeSize = a.face === 'sleepy-happy' ? 0.045 : 0.085;
   for (const side of [-1, 1]) {
-    addBox(b, side * 0.16, yTop + 0.03, rz * 0.72, 0.055, 0.13, 0.055, c.legs, 0, 0, 0.2, 0, -side * 0.18);
-    addBox(b, side * 0.18, yTop + 0.10, rz * 0.76, 0.085, 0.085, 0.085, c.eyes, 0, 0);
+    addBox(b, side * 0.16, yTop + 0.03, rz * 0.72, 0.055, stalkH, 0.055, c.legs, 0, 0, 0.2, 0, -side * 0.18);
+    addBox(b, side * 0.18, yTop + stalkH * 0.55, rz * 0.76, eyeSize, eyeSize, eyeSize, EYE, 0, 0, 0, 0, 0, 0);
+    addBox(b, side * 0.18, yTop + stalkH * 0.55 + eyeSize * 0.42, rz * 0.76 + 0.01, eyeSize * 0.38, eyeSize * 0.18, eyeSize * 0.38, GLINT, 0, 0, 0, 0, 0, 0);
   }
 
-  // Two front claws (chelipeds): upper arm + chunky pincer, tagged with uv.y = 1 for waving
+  // Detail: two front claws (chelipeds), tagged with uv.y = 1 for waving.
+  // Chunky Wave is the Classic look; Round Pincers are shorter and wider;
+  // Little Mitts are small and round. Always oversized and friendly, no points.
+  const claw =
+    a.detail === 'round-pincers'
+      ? { arm: [0.24, 0.12, 0.14] as const, main: [0.22, 0.18, 0.22] as const, thumb: [0.12, 0.09, 0.1] as const }
+      : a.detail === 'little-mitts'
+        ? { arm: [0.2, 0.1, 0.11] as const, main: [0.18, 0.14, 0.15] as const, thumb: [0.1, 0.07, 0.08] as const }
+        : { arm: [0.26, 0.11, 0.13] as const, main: [0.28, 0.16, 0.18] as const, thumb: [0.14, 0.08, 0.09] as const };
   for (const side of [-1, 1]) {
     // arm reaching forward-outward
-    addBox(b, side * 0.42, yMid - 0.02, rz * 0.88, 0.26, 0.11, 0.13, c.claws, 0, 0.6, 0, -side * 0.65, 0);
+    addBox(b, side * 0.42, yMid - 0.02, rz * 0.88, claw.arm[0], claw.arm[1], claw.arm[2], pal.accent, 0, 0.6, 0, -side * 0.65, 0);
     // main pincer claw curving inward
-    addBox(b, side * 0.44, yMid + 0.03, rz * 1.32, 0.28, 0.16, 0.18, c.claws, 0, 1.0, 0, side * 0.45, -side * 0.12);
+    addBox(b, side * 0.44, yMid + 0.03, rz * 1.32, claw.main[0], claw.main[1], claw.main[2], pal.accent, 0, 1.0, 0, side * 0.45, -side * 0.12);
     // small inner thumb
-    addBox(b, side * 0.30, yMid - 0.01, rz * 1.44, 0.14, 0.08, 0.09, c.claws, 0, 1.0, 0, side * 0.25, 0);
+    addBox(b, side * 0.30, yMid - 0.01, rz * 1.44, claw.thumb[0], claw.thumb[1], claw.thumb[2], pal.accent, 0, 1.0, 0, side * 0.25, 0);
   }
 
   // 8 walking legs (4 per side): alternating uv.x = +1 / -1 for tripod crab scuttle
@@ -226,66 +299,120 @@ function finishAnimal(scene: Scene, b: Builder, name: string): Mesh {
   return mesh;
 }
 
-/** Sandpiper: unit height ≈ 0.9, facing +Z, feet at y = 0. Wings (uv.y = 1) flap; legs (uv.x = ±1) step. */
-function buildSandpiperMesh(scene: Scene): Mesh {
+/** Sandpiper: unit height ≈ 0.9, facing +Z, feet at y = 0. Wings (uv.y = 1) flap; legs (uv.x = ±1) step.
+ * Pet Builder (docs/PET_BUILDER.md): Body scales the torso, Face places the
+ * round eyes on the head, Detail swaps wings + beak; Palette supplies back /
+ * belly. The beak and legs keep the species' dark tones. */
+export function buildSandpiperMesh(scene: Scene, appearance?: PetAppearance | null): Mesh {
   const b = makeBuilder();
+  const a = resolveAppearance('sandpiper', appearance);
+  const pal = paletteFor('sandpiper', a);
   const c = ANIMAL_COLORS.sandpiper;
-  // round body: brown back, white breast
-  addBox(b, 0, 0.5, 0, 0.3, 0.22, 0.46, c.back, 0, 0, -0.12, 0, 0);
-  addBox(b, 0, 0.44, 0.06, 0.26, 0.16, 0.36, c.belly, 0, 0, -0.12, 0, 0);
-  // head and a long thin beak
-  addBox(b, 0, 0.7, 0.24, 0.17, 0.16, 0.17, c.back, 0, 0);
-  addBox(b, 0, 0.67, 0.44, 0.035, 0.035, 0.26, c.beak, 0, 0, 0.12, 0, 0, 0);
+  // Body: round torso, brown back, white breast
+  const torso =
+    a.body === 'chubby-round'
+      ? { w: 0.36, h: 0.24, l: 0.46 }
+      : a.body === 'sleek'
+        ? { w: 0.25, h: 0.2, l: 0.52 }
+        : { w: 0.3, h: 0.22, l: 0.46 };
+  addBox(b, 0, 0.5, 0, torso.w, torso.h, torso.l, pal.body, 0, 0, -0.12, 0, 0);
+  addBox(b, 0, 0.44, 0.06, torso.w * 0.87, 0.16, torso.l * 0.78, pal.belly, 0, 0, -0.12, 0, 0);
+  // head and beak (length varies by Detail, never sharp-thin)
+  addBox(b, 0, 0.7, 0.24, 0.17, 0.16, 0.17, pal.body, 0, 0);
+  // Short Beak is 0.20 vs 0.26: visibly shorter, but the tip still keeps the
+  // silhouette inside the ±10% proportion lock (a 0.16 beak shrank it 10.4%).
+  const beakLen = a.detail === 'short-beak' ? 0.2 : 0.26;
+  addBox(b, 0, 0.67, 0.32 + beakLen / 2, 0.045, 0.045, beakLen, c.beak, 0, 0, 0.12, 0, 0, 0);
+  // Face: round eyes on the head
+  addFace(
+    b,
+    [
+      { x: -0.09, y: 0.72, z: 0.3, size: 0.035 },
+      { x: 0.09, y: 0.72, z: 0.3, size: 0.035 },
+    ],
+    a.face,
+    pal.accent,
+  );
+  // Detail: folded wings that lift when it flies (tucked = flatter, shorter)
+  const wing = a.detail === 'tucked-wings' ? { w: 0.05, h: 0.1, l: 0.32, tilt: 0.05 } : { w: 0.06, h: 0.12, l: 0.4, tilt: 0.2 };
   for (const side of [-1, 1]) {
     addBox(b, side * 0.075, 0.73, 0.3, 0.03, 0.03, 0.03, c.beak, 0, 0, 0, 0, 0, 0);
-    // folded wings that lift when it flies
-    addBox(b, side * 0.17, 0.55, -0.04, 0.06, 0.12, 0.4, c.wing, 0, 1, -0.1, 0, side * 0.2);
+    addBox(b, side * 0.17, 0.55, -0.04, wing.w, wing.h, wing.l, pal.accent, 0, 1, -0.1, 0, side * wing.tilt);
     // thin legs, alternating
     addBox(b, side * 0.07, 0.18, 0.02, 0.035, 0.36, 0.035, c.legs, side, 0, 0, 0, 0, 0);
     addBox(b, side * 0.07, 0.01, 0.06, 0.07, 0.02, 0.12, c.legs, side, 0, 0, 0, 0, 0);
   }
   // tail
-  addBox(b, 0, 0.53, -0.3, 0.14, 0.05, 0.16, c.wing, 0, 0, 0.25, 0, 0);
+  addBox(b, 0, 0.53, -0.3, 0.14, 0.05, 0.16, pal.accent, 0, 0, 0.25, 0, 0);
   return finishAnimal(scene, b, 'petSandpiper');
 }
 
 /**
- * Octopus: mantle up to y ≈ 0.55 at unit size, eight arms spread around y = 0 (uv.x = ±1: they ripple).
+ * Octopus (Pet Builder reference build, docs/PET_BUILDER.md): mantle up to
+ * y ≈ 0.55 at unit size, eight short curled tentacles tucked under the
+ * mantle (uv.x = ±1: they ripple).
  *
  * Readability from the default top-down play camera: the swimmer sits so
  * only local y ≈ 0.50 and up breaks the water surface (see `swimY`), so the
  * features that have to read as an octopus live at the top of the mesh. The
  * eyes sit on the front of the mantle crown, tipped up-forward, with a pale
- * glint on each, and the arms fan out at the waterline (tops at y ≈ 0.52)
+ * glint on each, and the tentacles curl at the waterline (tops at y ≈ 0.52)
  * instead of trailing along the seabed — from above the animal reads as a
- * domed mantle, two dark eyes, and eight arms, at any facing. Eyes and
- * glints pass alpha 0 so the camo tint never washes them out.
+ * domed mantle, two dark eyes, and eight curled arms, at any facing.
+ *
+ * Non-negotiables (docs/PET_BUILDER.md): mantle top ≥ 0.55, crown narrower
+ * than the base, eight two-segment tentacles with a curl at the tip, tips
+ * pointing in or up, never splayed. The three Detail variants change curl,
+ * never spread: they share the same segment radii and maximum splay, so the
+ * footprint stays within ±10% across bodies. Eyes, glints and tentacle
+ * accents pass alpha 0 so the camo tint (capped at 0.35 in AnimalView)
+ * never washes them out.
  *
  * Exported for tests/octopusReadability.test.ts, which pins the
  * above-the-waterline geometry.
  */
-export function buildOctopusMesh(scene: Scene): Mesh {
+export function buildOctopusMesh(scene: Scene, appearance?: PetAppearance | null): Mesh {
   const b = makeBuilder();
-  const c = ANIMAL_COLORS.octopus;
-  // bulbous mantle, tipped back a little; the crown is narrower than the
-  // base so the top reads as a dome, not a flat slab
-  addBox(b, 0, 0.3, -0.06, 0.42, 0.34, 0.46, c.body, 0, 0, 0.25, 0, 0);
-  addBox(b, 0, 0.47, -0.12, 0.3, 0.16, 0.32, c.body, 0, 0, 0.3, 0, 0);
-  addBox(b, 0, 0.14, 0.08, 0.36, 0.14, 0.3, c.body, 0, 0, 0, 0, 0);
-  // two big eyes on the front of the crown, tipped up-forward so they read
-  // from the top-down camera, each with a pale glint on top
-  for (const side of [-1, 1]) {
-    addBox(b, side * 0.13, 0.53, 0.08, 0.12, 0.11, 0.12, c.eyes, 0, 0, -0.4, 0, 0, 0);
-    addBox(b, side * 0.13, 0.58, 0.06, 0.045, 0.02, 0.045, c.eyeGlint, 0, 0, -0.4, 0, 0, 0);
-  }
-  // eight arms fanning out at the waterline, thick enough to read from above
+  const a = resolveAppearance('octopus', appearance);
+  const pal = paletteFor('octopus', a);
+  // Body: the mantle, tipped back a little; the crown is narrower than the
+  // base so the top reads as a dome, not a flat slab. Every body keeps the
+  // crown top at or above 0.55.
+  const mantle =
+    a.body === 'round-voxel'
+      ? { base: [0.46, 0.3, 0.46, 0.29, 0.15] as const, crown: [0.36, 0.15, 0.36, 0.48, 0.2] as const, under: [0.38, 0.13, 0.32] as const }
+      : a.body === 'soft-round'
+        ? { base: [0.38, 0.32, 0.42, 0.3, 0.25] as const, crown: [0.28, 0.15, 0.3, 0.48, 0.3] as const, under: [0.32, 0.13, 0.28] as const }
+        : { base: [0.42, 0.34, 0.46, 0.3, 0.25] as const, crown: [0.3, 0.16, 0.32, 0.47, 0.3] as const, under: [0.36, 0.14, 0.3] as const };
+  addBox(b, 0, mantle.base[3], -0.06, mantle.base[0], mantle.base[1], mantle.base[2], pal.body, 0, 0, mantle.base[4], 0, 0);
+  addBox(b, 0, mantle.crown[3], -0.12, mantle.crown[0], mantle.crown[1], mantle.crown[2], pal.body, 0, 0, mantle.crown[4], 0, 0);
+  addBox(b, 0, 0.14, 0.08, mantle.under[0], mantle.under[1], mantle.under[2], pal.belly, 0, 0, 0, 0, 0);
+  // Face: two big round eyes on the front of the crown, tipped up-forward
+  addFace(
+    b,
+    [
+      { x: -0.13, y: 0.53, z: 0.08, size: 0.12, rx: -0.4 },
+      { x: 0.13, y: 0.53, z: 0.08, size: 0.12, rx: -0.4 },
+    ],
+    a.face,
+    pal.accent,
+  );
+  // Detail: eight tentacles in two segments, curled and tucked under the
+  // mantle at the waterline. Shared radii for every variant (proportion
+  // lock); only the curl changes.
+  const curl =
+    a.detail === 'curled-tips'
+      ? { innerLen: 0.34, outerLen: 0.26, innerY: 0.47, outerY: 0.5, curl: 0.55 }
+      : a.detail === 'little-curls'
+        ? { innerLen: 0.26, outerLen: 0.2, innerY: 0.46, outerY: 0.48, curl: 1.2 }
+        : { innerLen: 0.34, outerLen: 0.26, innerY: 0.47, outerY: 0.48, curl: 0.9 };
   for (let i = 0; i < 8; i++) {
-    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    const ang = (i / 8) * Math.PI * 2 + Math.PI / 8;
     const g = i % 2 === 0 ? 1 : -1;
-    const ca = Math.cos(a);
-    const sa = Math.sin(a);
-    addBox(b, ca * 0.3, 0.47, sa * 0.3 + 0.04, 0.34, 0.1, 0.14, c.arms, g, 0, 0, -a, 0);
-    addBox(b, ca * 0.55, 0.48, sa * 0.55 + 0.04, 0.26, 0.08, 0.11, c.arms, g, 0, 0, -a + 0.4, 0);
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    addBox(b, ca * 0.3, curl.innerY, sa * 0.3 + 0.04, curl.innerLen, 0.1, 0.14, pal.accent, g, 0, 0, -ang, 0, 0);
+    addBox(b, ca * 0.52, curl.outerY, sa * 0.52 + 0.04, curl.outerLen, 0.08, 0.11, pal.accent, g, 0, 0, -ang + curl.curl, 0, 0);
   }
   return finishAnimal(scene, b, 'petOctopus');
 }
@@ -301,46 +428,103 @@ function buildInkMesh(scene: Scene): Mesh {
   return finishAnimal(scene, b, 'octopusInk');
 }
 
-/** Harbor seal: unit length along +Z, top of the back at y ≈ 0.32; flippers (uv.x) paddle. */
-function buildSealMesh(scene: Scene): Mesh {
+/** Harbor seal: unit length along +Z, top of the back at y ≈ 0.32; flippers (uv.x) paddle.
+ * Pet Builder (docs/PET_BUILDER.md): Body scales the torso, Face places the
+ * eyes (and whiskers), Detail is the spot pattern — geometric dots only, in
+ * the accent tone. */
+export function buildSealMesh(scene: Scene, appearance?: PetAppearance | null): Mesh {
   const b = makeBuilder();
-  const c = ANIMAL_COLORS.seal;
-  addBox(b, 0, 0.16, 0.02, 0.3, 0.3, 0.56, c.back, 0, 0);
-  addBox(b, 0, 0.09, 0.04, 0.26, 0.14, 0.5, c.belly, 0, 0);
+  const a = resolveAppearance('seal', appearance);
+  const pal = paletteFor('seal', a);
+  const torso =
+    a.body === 'chubby-round'
+      ? { w: 0.36, h: 0.34, l: 0.52 }
+      : a.body === 'long-sleek'
+        ? { w: 0.25, h: 0.26, l: 0.66 }
+        : { w: 0.3, h: 0.3, l: 0.56 };
+  addBox(b, 0, 0.16, 0.02, torso.w, torso.h, torso.l, pal.body, 0, 0);
+  addBox(b, 0, 0.09, 0.04, torso.w * 0.87, 0.14, torso.l * 0.89, pal.belly, 0, 0);
   // tapering to the tail
-  addBox(b, 0, 0.12, -0.32, 0.2, 0.18, 0.2, c.back, 0, 0, -0.1, 0, 0);
+  addBox(b, 0, 0.12, -0.32, 0.2, 0.18, 0.2, pal.body, 0, 0, -0.1, 0, 0);
   // round head with whiskered snout
-  addBox(b, 0, 0.22, 0.36, 0.22, 0.2, 0.2, c.back, 0, 0, 0, 0, 0);
-  addBox(b, 0, 0.18, 0.48, 0.12, 0.1, 0.08, c.belly, 0, 0);
+  addBox(b, 0, 0.22, 0.36, 0.22, 0.2, 0.2, pal.body, 0, 0, 0, 0, 0);
+  addBox(b, 0, 0.18, 0.48, 0.12, 0.1, 0.08, pal.belly, 0, 0);
+  // Face: round eyes on the snout; Whisker Full adds three whisker boxes per side
+  addFace(
+    b,
+    [
+      { x: -0.07, y: 0.27, z: 0.45, size: 0.04 },
+      { x: 0.07, y: 0.27, z: 0.45, size: 0.04 },
+    ],
+    a.face,
+    pal.accent,
+  );
   for (const side of [-1, 1]) {
-    addBox(b, side * 0.07, 0.27, 0.45, 0.04, 0.04, 0.03, c.eyes, 0, 0, 0, 0, 0, 0);
-    addBox(b, side * 0.1, 0.2, 0.15, 0.04, 0.03, 0.04, c.spots, 0, 0);
-    addBox(b, side * 0.08, 0.27, -0.08, 0.04, 0.03, 0.05, c.spots, 0, 0);
+    if (a.face === 'whisker-full') {
+      for (const dy of [-0.02, 0, 0.02]) {
+        addBox(b, side * 0.14, 0.2 + dy, 0.5, 0.07, 0.012, 0.012, pal.belly, 0, 0, 0, side * 0.5, 0, 0);
+      }
+    }
+    // Detail: spots are geometric dots in the accent tone (none / light / freckle)
+    if (a.detail !== 'no-spots') {
+      addBox(b, side * 0.1, 0.2, 0.15, 0.04, 0.03, 0.04, pal.accent, 0, 0);
+      addBox(b, side * 0.08, 0.27, -0.08, 0.04, 0.03, 0.05, pal.accent, 0, 0);
+      if (a.detail === 'freckle-spots') {
+        addBox(b, side * 0.12, 0.24, -0.2, 0.03, 0.02, 0.03, pal.accent, 0, 0);
+        addBox(b, side * 0.06, 0.3, 0.3, 0.025, 0.02, 0.025, pal.accent, 0, 0);
+      }
+    }
     // fore flippers and the hind pair
-    addBox(b, side * 0.18, 0.04, 0.18, 0.12, 0.03, 0.12, c.back, side, 0, 0, side * 0.4, 0);
-    addBox(b, side * 0.07, 0.08, -0.5, 0.1, 0.03, 0.16, c.spots, -side, 0, 0, side * 0.3, 0);
+    addBox(b, side * 0.18, 0.04, 0.18, 0.12, 0.03, 0.12, pal.body, side, 0, 0, side * 0.4, 0);
+    addBox(b, side * 0.07, 0.08, -0.5, 0.1, 0.03, 0.16, pal.accent, -side, 0, 0, side * 0.3, 0);
   }
   return finishAnimal(scene, b, 'petSeal');
 }
 
-/** Sea turtle: unit shell length along +Z, top of the shell at y ≈ 0.3; flippers (uv.x) row. */
-function buildTurtleMesh(scene: Scene): Mesh {
+/** Sea turtle: unit shell length along +Z, top of the shell at y ≈ 0.3; flippers (uv.x) row.
+ * Pet Builder (docs/PET_BUILDER.md): Body picks the dome height, Face the
+ * eyes, Detail the scutes — raised boxes, not a painted pattern. */
+export function buildTurtleMesh(scene: Scene, appearance?: PetAppearance | null): Mesh {
   const b = makeBuilder();
+  const a = resolveAppearance('turtle', appearance);
+  const pal = paletteFor('turtle', a);
   const c = ANIMAL_COLORS.turtle;
   // domed shell: base plate, middle and top, with lighter scutes
-  addBox(b, 0, 0.08, 0, 0.62, 0.08, 0.74, c.belly, 0, 0);
-  addBox(b, 0, 0.16, 0, 0.6, 0.1, 0.7, c.shell, 0, 0);
-  addBox(b, 0, 0.24, -0.02, 0.4, 0.08, 0.5, c.shell, 0, 0);
-  addBox(b, 0, 0.29, -0.02, 0.16, 0.03, 0.18, c.scutes, 0, 0);
-  addBox(b, 0.13, 0.27, 0.1, 0.12, 0.03, 0.14, c.scutes, 0, 0, 0, 0.3, 0);
-  addBox(b, -0.13, 0.27, 0.1, 0.12, 0.03, 0.14, c.scutes, 0, 0, 0, -0.3, 0);
-  addBox(b, 0.13, 0.27, -0.16, 0.12, 0.03, 0.14, c.scutes, 0, 0, 0, -0.3, 0);
-  addBox(b, -0.13, 0.27, -0.16, 0.12, 0.03, 0.14, c.scutes, 0, 0, 0, 0.3, 0);
+  // Dome heights keep the shell top within ±10% of Classic (0.285): the
+  // mid box is the upper shell, topY is where the scutes sit.
+  const dome =
+    a.body === 'high-dome'
+      ? { mid: 0.26, topY: 0.31 }
+      : a.body === 'flat-dome'
+        ? { mid: 0.22, topY: 0.27 }
+        : { mid: 0.24, topY: 0.29 };
+  addBox(b, 0, 0.08, 0, 0.62, 0.08, 0.74, pal.belly, 0, 0);
+  addBox(b, 0, 0.16, 0, 0.6, 0.1, 0.7, pal.body, 0, 0);
+  addBox(b, 0, dome.mid, -0.02, 0.4, 0.08, 0.5, pal.body, 0, 0);
+  // Detail: scutes are raised accent boxes (big = larger, plain = none)
+  if (a.detail !== 'plain-dome') {
+    const sc = a.detail === 'big-scutes' ? 0.16 : 0.12;
+    const sy = dome.topY - 0.02;
+    addBox(b, 0, sy, -0.02, sc, 0.03, 0.18, pal.accent, 0, 0);
+    addBox(b, 0.13, sy - 0.02, 0.1, sc, 0.03, 0.14, pal.accent, 0, 0, 0, 0.3, 0);
+    addBox(b, -0.13, sy - 0.02, 0.1, sc, 0.03, 0.14, pal.accent, 0, 0, 0, -0.3, 0);
+    addBox(b, 0.13, sy - 0.02, -0.16, sc, 0.03, 0.14, pal.accent, 0, 0, 0, -0.3, 0);
+    addBox(b, -0.13, sy - 0.02, -0.16, sc, 0.03, 0.14, pal.accent, 0, 0, 0, 0.3, 0);
+  }
   // head and neck
   addBox(b, 0, 0.13, 0.44, 0.14, 0.1, 0.18, c.skin, 0, 0);
   addBox(b, 0, 0.15, 0.54, 0.16, 0.12, 0.12, c.skin, 0, 0);
+  // Face: round eyes on the head
+  addFace(
+    b,
+    [
+      { x: -0.06, y: 0.18, z: 0.58, size: 0.03 },
+      { x: 0.06, y: 0.18, z: 0.58, size: 0.03 },
+    ],
+    a.face,
+    pal.accent,
+  );
   for (const side of [-1, 1]) {
-    addBox(b, side * 0.06, 0.18, 0.58, 0.03, 0.03, 0.03, c.eyes, 0, 0, 0, 0, 0, 0);
     // long front flippers, short back ones, rowing in turn
     addBox(b, side * 0.42, 0.07, 0.2, 0.36, 0.03, 0.14, c.skin, side, 0, 0, side * -0.5, 0);
     addBox(b, side * 0.28, 0.06, -0.38, 0.18, 0.03, 0.1, c.skin, -side, 0, 0, side * 0.5, 0);
@@ -389,29 +573,53 @@ class TrackMarks {
   }
 }
 
-/** Low-poly offshore dolphin, unit length = 1.0 along +Z, dorsal fin along +Y (1 draw call). */
-function buildDolphinMesh(scene: Scene): Mesh {
+/** Low-poly offshore dolphin, unit length = 1.0 along +Z, dorsal fin along +Y (1 draw call).
+ * Pet Builder (docs/PET_BUILDER.md): Body scales the torso, Face the eyes,
+ * Detail the dorsal fin shape only; flukes unchanged. */
+export function buildDolphinMesh(scene: Scene, appearance?: PetAppearance | null): Mesh {
   const b = makeBuilder();
-  const c = ANIMAL_COLORS.dolphin;
-  // Torso segments (tapered sleek body, slate-blue back + pale belly)
-  addBox(b, 0, 0.05, 0.04, 0.22, 0.16, 0.44, c.back, 0, 0);
-  addBox(b, 0, -0.04, 0.04, 0.18, 0.10, 0.40, c.belly, 0, 0);
+  const a = resolveAppearance('dolphin', appearance);
+  const pal = paletteFor('dolphin', a);
+  // Torso segments (tapered sleek body, slate back + pale belly)
+  const torso =
+    a.body === 'chubby'
+      ? { w: 0.27, h: 0.19, l: 0.44 }
+      : a.body === 'sleek'
+        ? { w: 0.18, h: 0.14, l: 0.5 }
+        : { w: 0.22, h: 0.16, l: 0.44 };
+  addBox(b, 0, 0.05, 0.04, torso.w, torso.h, torso.l, pal.body, 0, 0);
+  addBox(b, 0, -0.04, 0.04, torso.w * 0.82, 0.10, torso.l * 0.91, pal.belly, 0, 0);
   // Head & rostrum (snout pointing +Z)
-  addBox(b, 0, 0.03, 0.30, 0.16, 0.13, 0.18, c.back, 0, 0, 0.12, 0, 0);
-  addBox(b, 0, -0.01, 0.44, 0.08, 0.06, 0.16, c.back, 0, 0, 0.05, 0, 0);
-  // Eyes
-  for (const side of [-1, 1]) {
-    addBox(b, side * 0.085, 0.03, 0.30, 0.025, 0.025, 0.025, c.eyes, 0, 0);
-  }
-  // Curved dorsal fin
-  addBox(b, 0, 0.19, -0.02, 0.04, 0.18, 0.14, c.fin, 0, 0, -0.35, 0, 0);
+  addBox(b, 0, 0.03, 0.30, 0.16, 0.13, 0.18, pal.body, 0, 0, 0.12, 0, 0);
+  addBox(b, 0, -0.01, 0.44, 0.08, 0.06, 0.16, pal.body, 0, 0, 0.05, 0, 0);
+  // Face: round eyes on the head
+  addFace(
+    b,
+    [
+      { x: -0.085, y: 0.03, z: 0.3, size: 0.025 },
+      { x: 0.085, y: 0.03, z: 0.3, size: 0.025 },
+    ],
+    a.face,
+    pal.accent,
+  );
+  // Detail: dorsal fin shape only (classic curve / tall / round). Heights
+  // keep the fin top within ±10% of Classic (0.28): the fin is the
+  // dolphin's tallest point, so a much shorter fin would shrink the whole
+  // silhouette — Round reads through width and a gentler tilt, not height.
+  const fin =
+    a.detail === 'tall-fin'
+      ? { w: 0.04, h: 0.2, l: 0.12, tilt: -0.3 }
+      : a.detail === 'round-fin'
+        ? { w: 0.07, h: 0.16, l: 0.16, tilt: -0.15 }
+        : { w: 0.04, h: 0.18, l: 0.14, tilt: -0.35 };
+  addBox(b, 0, 0.1 + fin.h / 2, -0.02, fin.w, fin.h, fin.l, pal.accent, 0, 0, fin.tilt, 0, 0);
   // Pectoral fins
   for (const side of [-1, 1]) {
-    addBox(b, side * 0.16, -0.03, 0.10, 0.18, 0.035, 0.10, c.fin, 0, 0, 0, -side * 0.45, -side * 0.32);
+    addBox(b, side * 0.16, -0.03, 0.10, 0.18, 0.035, 0.10, pal.accent, 0, 0, 0, -side * 0.45, -side * 0.32);
   }
   // Tail peduncle & horizontal flukes
-  addBox(b, 0, 0.01, -0.28, 0.12, 0.10, 0.24, c.back, 0, 0, -0.06, 0, 0);
-  addBox(b, 0, 0.0, -0.45, 0.34, 0.035, 0.12, c.fin, 0, 0);
+  addBox(b, 0, 0.01, -0.28, 0.12, 0.10, 0.24, pal.body, 0, 0, -0.06, 0, 0);
+  addBox(b, 0, 0.0, -0.45, 0.34, 0.035, 0.12, pal.accent, 0, 0);
 
   const vd = new VertexData();
   vd.positions = b.P;
@@ -431,18 +639,35 @@ function buildDolphinMesh(scene: Scene): Mesh {
   return mesh;
 }
 
+/** Build one pet mesh for a species + appearance (Pet Builder). */
+export function buildPetMesh(scene: Scene, species: AnimalSpecies, appearance?: PetAppearance | null): Mesh {
+  return species === 'dolphin'
+    ? buildDolphinMesh(scene, appearance)
+    : species === 'sandpiper'
+      ? buildSandpiperMesh(scene, appearance)
+      : species === 'octopus'
+        ? buildOctopusMesh(scene, appearance)
+        : species === 'seal'
+          ? buildSealMesh(scene, appearance)
+          : species === 'turtle'
+            ? buildTurtleMesh(scene, appearance)
+            : buildCrabMesh(scene, appearance);
+}
+
 /**
- * Owns one single-draw-call mesh per species (built the first time it's
- * needed), the dropped treat, the octopus's ink and the turtle's tracks,
- * syncing them from `AnimalController.snapshot()`. Only the animal that's out
- * is enabled, so an empty beach costs 0 draw calls.
+ * Owns one single-draw-call mesh per species + appearance (built the first
+ * time it's needed), the dropped treat, the octopus's ink and the turtle's
+ * tracks, syncing them from `AnimalController.snapshot()`. Only the animal
+ * that's out is enabled, so an empty beach costs 0 draw calls. The cache
+ * key is species + appearance hash (docs/PET_BUILDER.md), so two beaches
+ * with different octopuses in one session each render correctly.
  */
 export class AnimalView {
   readonly mat: ShaderMaterial;
   readonly treatMesh: Mesh;
   private readonly scene: Scene;
-  private readonly meshes = new Map<AnimalSpecies, Mesh>();
-  private shownSpecies: AnimalSpecies | null = null;
+  private readonly meshes = new Map<string, Mesh>();
+  private shownKey: string | null = null;
   private treatVisible = false;
   private ink: Mesh | null = null;
   private tracks: TrackMarks | null = null;
@@ -466,23 +691,13 @@ export class AnimalView {
     return this.meshFor('crab');
   }
 
-  private meshFor(species: AnimalSpecies): Mesh {
-    let m = this.meshes.get(species);
+  private meshFor(species: AnimalSpecies, appearance?: PetAppearance | null): Mesh {
+    const key = appearanceKey(species, resolveAppearance(species, appearance));
+    let m = this.meshes.get(key);
     if (!m) {
-      m =
-        species === 'dolphin'
-          ? buildDolphinMesh(this.scene)
-          : species === 'sandpiper'
-            ? buildSandpiperMesh(this.scene)
-            : species === 'octopus'
-              ? buildOctopusMesh(this.scene)
-              : species === 'seal'
-                ? buildSealMesh(this.scene)
-                : species === 'turtle'
-                  ? buildTurtleMesh(this.scene)
-                  : buildCrabMesh(this.scene);
+      m = buildPetMesh(this.scene, species, appearance);
       m.material = this.mat;
-      this.meshes.set(species, m);
+      this.meshes.set(key, m);
     }
     return m;
   }
@@ -498,14 +713,15 @@ export class AnimalView {
     }
 
     const want = snap.active && beachVisible ? snap.species : null;
-    if (want !== this.shownSpecies) {
-      if (this.shownSpecies) this.meshes.get(this.shownSpecies)?.setEnabled(false);
-      if (want) this.meshFor(want).setEnabled(true);
-      this.shownSpecies = want;
+    const wantKey = want ? appearanceKey(want, resolveAppearance(want, snap.appearance)) : null;
+    if (wantKey !== this.shownKey) {
+      if (this.shownKey) this.meshes.get(this.shownKey)?.setEnabled(false);
+      if (want) this.meshFor(want, snap.appearance).setEnabled(true);
+      this.shownKey = wantKey;
     }
     this.updateExtras(snap, want);
     if (!want) return;
-    const mesh = this.meshFor(want);
+    const mesh = this.meshFor(want, snap.appearance);
     const s = snap.size;
     const happy = snap.happyTimer > 0;
     this.mat.setFloat('tint', 0);
@@ -540,7 +756,10 @@ export class AnimalView {
       const e = Math.max(0.05, snap.emerge);
       mesh.scaling.set(s * e, s * e, s * e);
       mesh.position.set(snap.x + this.offsetX, snap.y + (happy ? Math.abs(Math.sin(snap.happyTimer * 6)) * 0.15 : 0), snap.z);
-      this.mat.setFloat('tint', snap.tint * 0.85);
+      // Camo cap (docs/PET_BUILDER.md): a still octopus softens toward the
+      // sand; it never becomes the sand. Eyes, glints and tentacle accents
+      // pass alpha 0, so they are exempt from the tint entirely.
+      this.mat.setFloat('tint', snap.tint * CAMO_TINT_CAP);
       this.mat.setFloat('scuttlePhase', snap.scuttlePhase);
       this.mat.setFloat('scuttleAmp', 0.35 + Math.min(1, snap.speed));
       this.mat.setFloat('clawWave', 0);
