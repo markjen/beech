@@ -39,7 +39,7 @@ import { Hud, icon, type DirtDef } from './ui/hud';
 import type { SocialHub } from './ui/socialHub';
 import { SettingsSheet, StartScreen, showActionToast, showPaneToast, showToast } from './ui/overlays';
 import { InventoryTray, PlaceBar, sd } from './ui/inventory';
-import { PetBuilder } from './ui/petBuilder';
+import type { PetBuilder } from './ui/petBuilder';
 import type { PetAppearance } from './world/petAppearance';
 import type { ClawMachine } from './ui/clawMachine';
 import type { DigFind } from './ui/digFind';
@@ -1221,8 +1221,15 @@ async function boot() {
 
   // the Pet Builder (docs/PET_BUILDER.md): customise a pet's look. The
   // save callback lives in the accounts block below (it needs animalsApi);
-  // the tray's entry points are wired there too.
-  const petBuilder = new PetBuilder(hud.root);
+  // the tray's entry points are wired there too. Loaded on first open: its
+  // preview brings its own Babylon engine, camera and materials, which the
+  // main bundle doesn't need (perf/budget.json).
+  let petBuilderP: Promise<PetBuilder> | null = null;
+  const loadPetBuilder = () =>
+    (petBuilderP ??= import('./ui/petBuilder').then((m) => new m.PetBuilder(hud.root)).catch((e: unknown) => {
+      petBuilderP = null;
+      throw e;
+    }));
 
   // beach files (docs/BEACH_FILE.md): export what's here, import a designed beach
   const loadBeachFileMods = () => Promise.all([import('./ui/beachFileDialog'), import('./world/beachFile')]);
@@ -2522,7 +2529,7 @@ async function boot() {
     // (beachId) or a pet in the bag (petId). Save writes the look, then the
     // name when it changed, and refreshes what shows the pet.
     const openPetBuilder = (opts: { species: PetSpecies; current: PetAppearance | null; name: string; beachId?: string; petId?: number }) => {
-      petBuilder.open({
+      void loadPetBuilder().then((petBuilder) => petBuilder.open({
         species: opts.species,
         current: opts.current,
         name: opts.name,
@@ -2539,7 +2546,7 @@ async function boot() {
             refreshBagPets();
           }
         },
-      });
+      })).catch(() => showToast(uiRoot, 'Could not open the pet customizer.'));
     };
     inventory.onCustomisePet = (pet) => {
       openPetBuilder({ species: pet.species, current: pet.appearance ?? null, name: pet.name, petId: pet.id });

@@ -333,6 +333,17 @@ snapshot) • `src/net/account.ts` (DTOs + `updatePetAppearance`) •
 `server/src/migrations.ts` (migration 50) • `docs/PETS.md` (appearance
 section) • tests (see below).
 
+## State machine
+
+`specs/tla/Pets.tla` (docs/STATE_MACHINES.md, "Moving and customizing
+pets"). A look travels with its pet's row: Stow copies it into the bag,
+Place copies it back. `LookFits` says a pet only wears a look made for it
+(checked against its species); `LookKept` says the saved look survives
+moves. Saving a placed pet's look is one transaction under the beach lock;
+in two statements, TLC found a stow and place in between could put one
+pet's look on another. Tests: `server/test/stateMachines/pets.test.ts`
+(the replay) and `petAppearance.test.ts` (transitions).
+
 ## Acceptance tests
 
 A combination ships only if all five pass. The first three are automated;

@@ -326,16 +326,24 @@ export async function renameBagPet(db: Db, petId: number, userId: string, name: 
  * The appearance is validated per-field (unknown values fall back to
  * Classic); the pet keeps its name, feeds, hunger and home spot. Returns
  * null when the beach has no pet.
+ *
+ * One transaction holding the beach lock (specs/tla/Pets.tla,
+ * CustomiseRead): the look is checked against the species of the pet it is
+ * written to. In two statements, a stow and a place in between would put a
+ * look made for one species on another pet.
  */
-export async function updateBeachPetAppearance(db: Db, beachId: string, appearance: unknown, now: number): Promise<PetDto | null> {
-  const current = await getBeachPet(db, beachId, now);
-  if (!current) return null;
-  const rows = await db.query<PetRow>(
-    `UPDATE beach_pets SET appearance = $2 WHERE beach_id = $1
-     RETURNING ${PET_COLS}`,
-    [beachId, appearanceText(current.species, appearance as PetAppearance | null)],
-  );
-  return rows[0] ? toPetDto(rows[0], now) : null;
+export function updateBeachPetAppearance(db: Db, beachId: string, appearance: unknown, now: number): Promise<PetDto | null> {
+  return db.withTransaction(async (tx) => {
+    await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [beachId]);
+    const current = await getBeachPet(tx, beachId, now);
+    if (!current) return null;
+    const rows = await tx.query<PetRow>(
+      `UPDATE beach_pets SET appearance = $2 WHERE beach_id = $1
+       RETURNING ${PET_COLS}`,
+      [beachId, appearanceText(current.species, appearance as PetAppearance | null)],
+    );
+    return rows[0] ? toPetDto(rows[0], now) : null;
+  });
 }
 
 /**

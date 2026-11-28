@@ -559,7 +559,7 @@ export class InventoryTray {
       c.type = 'button';
       c.className = 'inv-item extra rarity-rare';
       c.dataset.extra = `customise:${p.id}`;
-      c.innerHTML = `${icon(kind.item as IconName)}<b>${escapeText(p.name || kind.name)}</b><span>customise</span>`;
+      c.innerHTML = `${icon(kind.item as IconName)}<b>${escapeText(p.name || kind.name)}</b><span>customize</span>`;
       c.addEventListener('click', () => {
         this.setOpen(false);
         this.onCustomisePet(p);

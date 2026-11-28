@@ -36,7 +36,7 @@ import {
 const DETAIL_LABEL: Record<PetSpecies, string> = {
   octopus: 'Tentacles',
   crab: 'Claws',
-  sandpiper: 'Wings + Beak',
+  sandpiper: 'Wings and beak',
   seal: 'Spots',
   turtle: 'Shell',
   dolphin: 'Fin',
@@ -92,11 +92,11 @@ export class PetBuilder {
     this.root.className = 'pet-builder';
     this.root.setAttribute('role', 'dialog');
     this.root.setAttribute('aria-modal', 'true');
-    this.root.setAttribute('aria-label', 'Customise pet');
+    this.root.setAttribute('aria-label', 'Customize pet');
     this.root.innerHTML = `
       <div class="pet-builder-card">
         <button type="button" class="pet-builder-close" aria-label="Close">×</button>
-        <h2>Customise your pet</h2>
+        <h2>Customize your pet</h2>
         <canvas width="300" height="220" aria-label="Preview of your pet"></canvas>
         <div class="pet-builder-lights" role="group" aria-label="Preview lighting">
           <button type="button" class="pet-builder-light on" data-mode="day">Day</button>
@@ -107,7 +107,7 @@ export class PetBuilder {
           <button type="button" class="pet-builder-preset"></button>
         </div>
         <div class="pet-builder-rows"></div>
-        <button type="button" class="pet-builder-random">Randomise</button>
+        <button type="button" class="pet-builder-random">Randomize</button>
         <label class="pet-builder-name">Name
           <input type="text" maxlength="24" autocomplete="off" />
         </label>
@@ -128,8 +128,8 @@ export class PetBuilder {
     this.dayBtn = this.root.querySelector('[data-mode="day"]') as HTMLButtonElement;
     this.nightBtn = this.root.querySelector('[data-mode="night"]') as HTMLButtonElement;
     this.rowsEl = this.root.querySelector('.pet-builder-rows')!;
-    this.presetA.textContent = 'Preset A · Chubby Coral';
-    this.presetC.textContent = 'Preset C · Peachy Friend';
+    this.presetA.textContent = 'Chubby Coral';
+    this.presetC.textContent = 'Peachy Friend';
 
     this.root.querySelector('.pet-builder-close')!.addEventListener('click', () => this.close());
     this.root.querySelector('.pet-builder-cancel')!.addEventListener('click', () => this.close());
@@ -182,7 +182,7 @@ export class PetBuilder {
       { label: 'Body', slot: 'body', ids: opts.bodies },
       { label: 'Face', slot: 'face', ids: opts.faces },
       { label: DETAIL_LABEL[this.species], slot: 'detail', ids: opts.details },
-      { label: 'Colour', slot: 'palette', ids: PET_PALETTES },
+      { label: 'Color', slot: 'palette', ids: PET_PALETTES },
     ];
     for (const row of rows) {
       const wrap = document.createElement('div');
@@ -280,7 +280,9 @@ export class PetBuilder {
     sand.material = sandMat;
     if (petKind(this.species).habitat === 'sea') {
       const water = MeshBuilder.CreateBox('preview-water', { width: 1.9, height: 0.02, depth: 1.9 }, this.scene);
-      water.position.y = petKind(this.species).top * 0.9;
+      // a shallow sheen over the sand: the preview scales every pet to the
+      // same height, so the game's waterline (petKind().top) would drown it
+      water.position.y = 0.03;
       const waterMat = new StandardMaterial('preview-water-mat', this.scene);
       waterMat.diffuseColor = new Color3(0.18, 0.44, 0.56);
       waterMat.alpha = 0.55;
@@ -337,6 +339,12 @@ export class PetBuilder {
     if (!this.scene) return;
     this.mesh?.dispose();
     this.mesh = buildPetMesh(this.scene, this.species, this.working);
+    // the builders hand back a disabled mesh with no material (AnimalView
+    // enables the one that's out and shares its shader); the preview shows
+    // it lit by its own lights, flat-shaded from its vertex colours
+    this.petMat ??= this.makePetMaterial();
+    this.mesh.material = this.petMat;
+    this.mesh.setEnabled(true);
     // normalise the preview size: every species reads at the same scale
     this.mesh.refreshBoundingInfo();
     const bounds = this.mesh.getBoundingInfo().boundingBox;
@@ -347,10 +355,20 @@ export class PetBuilder {
     this.mesh.rotation.y = this.angle;
   }
 
+  private petMat: StandardMaterial | null = null;
+
+  private makePetMaterial(): StandardMaterial {
+    const m = new StandardMaterial('preview-pet-mat', this.scene!);
+    m.diffuseColor = new Color3(1, 1, 1);
+    m.specularColor = new Color3(0.08, 0.08, 0.08);
+    return m;
+  }
+
   private stopPreview(): void {
     cancelAnimationFrame(this.raf);
     this.mesh?.dispose();
     this.mesh = null;
+    this.petMat = null; // disposed with the scene
     this.scene?.dispose();
     this.scene = null;
     this.engine?.dispose();
