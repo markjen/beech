@@ -122,8 +122,9 @@ The single list of what's left to do, for the owner and for agents.
   out). Octopus rebuilt as the reference (tall dome, curled tentacles, camo
   capped at 0.35). New nullable `appearance` TEXT column (migration 50), not
   the `variant` field. [PET_BUILDER.md](PET_BUILDER.md). Built, all six
-  species in v1 — PR #214 (branch `feat/pet-builder`, head `adf2fa0`), awaiting
-  independent review + Mark's review. Do NOT merge without both.
+  species in v1 — PR #214 (branch `feat/pet-builder`), independent review
+  verdict LAND WITH NITS (no blocking findings), awaiting Mark's review.
+  Do NOT merge without it.
 
 ## Up next (engineering)
 
