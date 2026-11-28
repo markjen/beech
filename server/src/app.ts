@@ -93,6 +93,8 @@ import {
   placePet,
   cleanHome,
   setPetHome,
+  updateBeachPetAppearance,
+  updateBagPetAppearance,
 } from './animals.js';
 import { PETS } from './petCatalog.js';
 import {
@@ -2113,7 +2115,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   app.post('/pet/adopt', requireUser, async (c) => {
     const user = c.get('user');
-    const b = await body<{ beachId?: string; species?: string; name?: string; mode?: string; home?: unknown }>(c);
+    const b = await body<{ beachId?: string; species?: string; name?: string; mode?: string; home?: unknown; appearance?: unknown }>(c);
     const mode = b.mode === 'shop' ? 'shop' : b.mode === 'befriend' ? 'befriend' : fail(400, 'expected mode "befriend" or "shop"');
     const species = speciesOf(b.species) ?? fail(400, 'unknown species');
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
@@ -2125,6 +2127,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       mode,
       now: clock(),
       home: cleanHome(b.home),
+      // validated per-field in adoptLocked (unknown values fall back to Classic)
+      appearance: (b.appearance ?? null) as import('./petAppearance.js').PetAppearance | null,
     });
     if (!res.ok) return c.json({ error: res.error }, res.status);
     return c.json({ pet: res.pet });
@@ -2139,6 +2143,26 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       return c.json({ pet: moved });
     }
     const pet = await renameBeachPet(db, beachId, cleanPetName(b.name), clock());
+    if (!pet) return c.json({ error: 'no pet on this beach' }, 404);
+    return c.json({ pet });
+  });
+
+  // Pet Builder (docs/PET_BUILDER.md): customise a pet's look. `beachId`
+  // customises the placed pet on that beach; `petId` customises a pet in
+  // the caller's bag. Owner-only either way. Unknown appearance values
+  // fall back per-field to Classic, never error the pet away.
+  app.patch('/pet/appearance', requireUser, async (c) => {
+    const user = c.get('user');
+    const b = await body<{ beachId?: string; petId?: number; appearance?: unknown }>(c);
+    if (b.appearance === undefined) fail(400, 'expected appearance');
+    const petId = Number(b.petId);
+    if (Number.isSafeInteger(petId) && petId > 0) {
+      const pet = await updateBagPetAppearance(db, petId, user.id, b.appearance);
+      if (!pet) return c.json({ error: 'that pet isn’t in your bag' }, 404);
+      return c.json({ pet });
+    }
+    const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
+    const pet = await updateBeachPetAppearance(db, beachId, b.appearance, clock());
     if (!pet) return c.json({ error: 'no pet on this beach' }, 404);
     return c.json({ pet });
   });

@@ -3,6 +3,7 @@
 
 import type { Db } from './db.js';
 import { petSpec, PETS, type PetSpecies } from './petCatalog.js';
+import { parseAppearance, sanitizeAppearance, stringifyAppearance, type PetAppearance } from './petAppearance.js';
 
 export const TREAT_ITEM_ID = 'crab-treat';
 export const PET_CRAB_ITEM_ID = 'pet-crab';
@@ -41,6 +42,8 @@ export interface PetDto {
   species: string;
   name: string;
   variant: number;
+  /** Pet Builder look (docs/PET_BUILDER.md); null = Classic preset */
+  appearance: PetAppearance | null;
   source: 'befriended' | 'shop';
   lastFedAt: number;
   fedCount: number;
@@ -55,6 +58,8 @@ export interface BagPetDto {
   species: string;
   name: string;
   variant: number;
+  /** Pet Builder look (docs/PET_BUILDER.md); null = Classic preset */
+  appearance: PetAppearance | null;
   source: 'befriended' | 'shop';
   fedCount: number;
 }
@@ -71,6 +76,7 @@ interface PetRow {
   species: string;
   name: string;
   variant: number;
+  appearance: string | null;
   source: 'befriended' | 'shop';
   last_fed_at: string;
   fed_count: number;
@@ -78,7 +84,7 @@ interface PetRow {
   home_z: number | null;
 }
 
-const PET_COLS = 'beach_id, species, name, variant, source, last_fed_at, fed_count, home_x, home_z';
+const PET_COLS = 'beach_id, species, name, variant, appearance, source, last_fed_at, fed_count, home_x, home_z';
 
 function toPetDto(r: PetRow, now: number): PetDto {
   const lastFedAt = Number(r.last_fed_at);
@@ -87,12 +93,25 @@ function toPetDto(r: PetRow, now: number): PetDto {
     species: r.species,
     name: r.name,
     variant: Number(r.variant),
+    appearance: parseAppearance(r.species, r.appearance),
     source: r.source,
     lastFedAt,
     fedCount: Number(r.fed_count),
     mood: petMood(lastFedAt, now),
     home: r.home_x === null || r.home_x === undefined || r.home_z === null ? null : { x: Number(r.home_x), z: Number(r.home_z) },
   };
+}
+
+/**
+ * Canonical stored form of an appearance: validated JSON, or NULL for
+ * Classic (null input stays null, so existing pets keep a NULL column and
+ * read back as Classic via parseAppearance).
+ */
+function appearanceText(species: string, appearance: PetAppearance | null | undefined): string | null {
+  if (appearance === null || appearance === undefined) return null;
+  const clean = sanitizeAppearance(species, appearance);
+  if (!clean) return null;
+  return stringifyAppearance(clean);
 }
 
 export function cleanPetName(raw: unknown): string {
@@ -211,7 +230,7 @@ export async function feedBeachPet(
   return toPetDto(rows[0], now);
 }
 
-type AdoptOpts = { beachId: string; userId: string; species: string; name: string; mode: 'befriend' | 'shop'; now: number; home?: { x: number; z: number } | null };
+type AdoptOpts = { beachId: string; userId: string; species: string; name: string; mode: 'befriend' | 'shop'; now: number; home?: { x: number; z: number } | null; appearance?: PetAppearance | null };
 type AdoptResult = { ok: true; pet: PetDto } | { ok: false; status: 409; error: string };
 
 /**
@@ -242,11 +261,11 @@ async function adoptLocked(db: Db, opts: AdoptOpts): Promise<AdoptResult> {
       };
     }
     const rows = await db.query<PetRow>(
-      `INSERT INTO beach_pets (beach_id, species, name, variant, source, last_fed_at, last_fed_by, fed_count, created_at)
-       VALUES ($1, $2, $3, 0, 'befriended', $4, $5, 1, $4)
+      `INSERT INTO beach_pets (beach_id, species, name, variant, appearance, source, last_fed_at, last_fed_by, fed_count, created_at)
+       VALUES ($1, $2, $3, 0, $6, 'befriended', $4, $5, 1, $4)
        ON CONFLICT (beach_id) DO NOTHING
        RETURNING ${PET_COLS}`,
-      [opts.beachId, opts.species, opts.name, opts.now, opts.userId],
+      [opts.beachId, opts.species, opts.name, opts.now, opts.userId, appearanceText(opts.species, opts.appearance)],
     );
     if (!rows[0]) return { ok: false, status: 409, error: 'this beach already has a pet' };
     await db.query(`DELETE FROM wild_feed_progress WHERE beach_id = $1 AND species = $2`, [opts.beachId, opts.species]);
@@ -262,11 +281,11 @@ async function adoptLocked(db: Db, opts: AdoptOpts): Promise<AdoptResult> {
   if (!consumed.ok) return { ok: false, status: 409, error: `no pet ${(spec?.name ?? 'sand crab').toLowerCase()} in your bag` };
 
   const rows = await db.query<PetRow>(
-    `INSERT INTO beach_pets (beach_id, species, name, variant, source, last_fed_at, last_fed_by, fed_count, created_at, home_x, home_z)
-     VALUES ($1, $2, $3, 0, 'shop', $4, $5, 1, $4, $6, $7)
+    `INSERT INTO beach_pets (beach_id, species, name, variant, appearance, source, last_fed_at, last_fed_by, fed_count, created_at, home_x, home_z)
+     VALUES ($1, $2, $3, 0, $8, 'shop', $4, $5, 1, $4, $6, $7)
      ON CONFLICT (beach_id) DO NOTHING
      RETURNING ${PET_COLS}`,
-    [opts.beachId, opts.species, opts.name, opts.now, opts.userId, opts.home?.x ?? null, opts.home?.z ?? null],
+    [opts.beachId, opts.species, opts.name, opts.now, opts.userId, opts.home?.x ?? null, opts.home?.z ?? null, appearanceText(opts.species, opts.appearance)],
   );
   if (!rows[0]) {
     // Refund the consumed item if a concurrent adopt won the race
@@ -287,6 +306,48 @@ export async function renameBeachPet(db: Db, beachId: string, name: string, now:
     [beachId, name],
   );
   return rows[0] ? toPetDto(rows[0], now) : null;
+}
+
+/**
+ * Customise the placed pet on a beach (Pet Builder, docs/PET_BUILDER.md).
+ * The appearance is validated per-field (unknown values fall back to
+ * Classic); the pet keeps its name, feeds, hunger and home spot. Returns
+ * null when the beach has no pet.
+ */
+export async function updateBeachPetAppearance(db: Db, beachId: string, appearance: unknown, now: number): Promise<PetDto | null> {
+  const current = await getBeachPet(db, beachId, now);
+  if (!current) return null;
+  const rows = await db.query<PetRow>(
+    `UPDATE beach_pets SET appearance = $2 WHERE beach_id = $1
+     RETURNING ${PET_COLS}`,
+    [beachId, appearanceText(current.species, appearance as PetAppearance | null)],
+  );
+  return rows[0] ? toPetDto(rows[0], now) : null;
+}
+
+/**
+ * Customise a pet in the bag (Pet Builder). Owner-only: the row must belong
+ * to `userId`. Returns null when the pet is not in that player's bag.
+ */
+export async function updateBagPetAppearance(db: Db, petId: number, userId: string, appearance: unknown): Promise<BagPetDto | null> {
+  const current = await db.query<{ species: string }>(`SELECT species FROM pet_bag WHERE id = $1 AND user_id = $2`, [petId, userId]);
+  if (!current[0]) return null;
+  const rows = await db.query<{ id: string; species: string; name: string; variant: number; appearance: string | null; source: 'befriended' | 'shop'; fed_count: number }>(
+    `UPDATE pet_bag SET appearance = $3 WHERE id = $1 AND user_id = $2
+     RETURNING id, species, name, variant, appearance, source, fed_count`,
+    [petId, userId, appearanceText(current[0].species, appearance as PetAppearance | null)],
+  );
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    id: Number(r.id),
+    species: r.species,
+    name: r.name,
+    variant: Number(r.variant),
+    appearance: parseAppearance(r.species, r.appearance),
+    source: r.source,
+    fedCount: Number(r.fed_count),
+  };
 }
 
 export interface PetFeederDto {
@@ -465,8 +526,8 @@ export async function returnSnack(
 
 /** Your pets in the bag, oldest first. */
 export async function listBagPets(db: Db, userId: string): Promise<BagPetDto[]> {
-  const rows = await db.query<{ id: string; species: string; name: string; variant: number; source: 'befriended' | 'shop'; fed_count: number }>(
-    `SELECT id, species, name, variant, source, fed_count FROM pet_bag WHERE user_id = $1 ORDER BY created_at, id`,
+  const rows = await db.query<{ id: string; species: string; name: string; variant: number; appearance: string | null; source: 'befriended' | 'shop'; fed_count: number }>(
+    `SELECT id, species, name, variant, appearance, source, fed_count FROM pet_bag WHERE user_id = $1 ORDER BY created_at, id`,
     [userId],
   );
   return rows.map((r) => ({
@@ -474,6 +535,7 @@ export async function listBagPets(db: Db, userId: string): Promise<BagPetDto[]> 
     species: r.species,
     name: r.name,
     variant: Number(r.variant),
+    appearance: parseAppearance(r.species, r.appearance),
     source: r.source,
     fedCount: Number(r.fed_count),
   }));
@@ -493,9 +555,9 @@ export async function stowLocked(db: Db, beachId: string, userId: string, now: n
   if (!r) return null;
   const hunger = Math.max(0, now - Number(r.last_fed_at));
   const bag = await db.query<{ id: string }>(
-    `INSERT INTO pet_bag (user_id, species, name, variant, source, fed_count, hunger_ms, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-    [userId, r.species, r.name, r.variant, r.source, r.fed_count, hunger, now],
+    `INSERT INTO pet_bag (user_id, species, name, variant, appearance, source, fed_count, hunger_ms, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+    [userId, r.species, r.name, r.variant, r.appearance, r.source, r.fed_count, hunger, now],
   );
   // a snack out for this pet can't be taken back from a pet that's gone
   await db.query(`DELETE FROM beach_snacks WHERE beach_id = $1 AND pet_prev_fed_at IS NOT NULL`, [beachId]);
@@ -504,6 +566,7 @@ export async function stowLocked(db: Db, beachId: string, userId: string, now: n
     species: r.species,
     name: r.name,
     variant: Number(r.variant),
+    appearance: parseAppearance(r.species, r.appearance),
     source: r.source,
     fedCount: Number(r.fed_count),
   };
@@ -533,19 +596,19 @@ export function placePet(
     await tx.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [opts.userId]);
     await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [opts.beachId]);
     if (await getBeachPet(tx, opts.beachId, opts.now)) return { ok: false, status: 409, error: 'this beach already has a pet' };
-    const rows = await tx.query<{ species: string; name: string; variant: number; source: string; fed_count: number; hunger_ms: string }>(
+    const rows = await tx.query<{ species: string; name: string; variant: number; appearance: string | null; source: string; fed_count: number; hunger_ms: string }>(
       `DELETE FROM pet_bag WHERE id = $1 AND user_id = $2
-       RETURNING species, name, variant, source, fed_count, hunger_ms`,
+       RETURNING species, name, variant, appearance, source, fed_count, hunger_ms`,
       [opts.petId, opts.userId],
     );
     const b = rows[0];
     if (!b) return { ok: false, status: 404, error: 'that pet isn’t in your bag' };
     const home = cleanHome(opts.home);
     const ins = await tx.query<PetRow>(
-      `INSERT INTO beach_pets (beach_id, species, name, variant, source, last_fed_at, last_fed_by, fed_count, created_at, home_x, home_z)
-       VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10)
+      `INSERT INTO beach_pets (beach_id, species, name, variant, appearance, source, last_fed_at, last_fed_by, fed_count, created_at, home_x, home_z)
+       VALUES ($1, $2, $3, $4, $11, $5, $6, NULL, $7, $8, $9, $10)
        RETURNING ${PET_COLS}`,
-      [opts.beachId, b.species, b.name, b.variant, b.source, opts.now - Number(b.hunger_ms), b.fed_count, opts.now, home?.x ?? null, home?.z ?? null],
+      [opts.beachId, b.species, b.name, b.variant, b.source, opts.now - Number(b.hunger_ms), b.fed_count, opts.now, home?.x ?? null, home?.z ?? null, b.appearance],
     );
     return { ok: true, pet: toPetDto(ins[0], opts.now) };
   });
