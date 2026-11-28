@@ -121,7 +121,9 @@ The single list of what's left to do, for the owner and for agents.
   (direction A Chubby Coral leads, C Peachy Friend approved, B Lavender Blob
   out). Octopus rebuilt as the reference (tall dome, curled tentacles, camo
   capped at 0.35). New nullable `appearance` TEXT column (migration 50), not
-  the `variant` field. [PET_BUILDER.md](PET_BUILDER.md).
+  the `variant` field. [PET_BUILDER.md](PET_BUILDER.md). Built, all six
+  species in v1 — PR #214 (branch `feat/pet-builder`, head `adf2fa0`), awaiting
+  independent review + Mark's review. Do NOT merge without both.
 
 ## Up next (engineering)
 
