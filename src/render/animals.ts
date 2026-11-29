@@ -348,30 +348,6 @@ export function buildSandpiperMesh(scene: Scene, appearance?: PetAppearance | nu
 }
 
 /**
- * Octopus (Pet Builder reference build, docs/PET_BUILDER.md): mantle up to
- * y ≈ 0.55 at unit size, eight short curled tentacles tucked under the
- * mantle (uv.x = ±1: they ripple).
- *
- * Readability from the default top-down play camera: the swimmer sits so
- * only local y ≈ 0.50 and up breaks the water surface (see `swimY`), so the
- * features that have to read as an octopus live at the top of the mesh. The
- * eyes sit on the front of the mantle crown, tipped up-forward, with a pale
- * glint on each, and the tentacles curl at the waterline (tops at y ≈ 0.52)
- * instead of trailing along the seabed — from above the animal reads as a
- * domed mantle, two dark eyes, and eight curled arms, at any facing.
- *
- * Non-negotiables (docs/PET_BUILDER.md): mantle top ≥ 0.55, crown narrower
- * than the base, eight two-segment tentacles with a curl at the tip, tips
- * pointing in or up, never splayed. The three Detail variants change curl,
- * never spread: they share the same segment radii and maximum splay, so the
- * footprint stays within ±10% across bodies. Eyes, glints and tentacle
- * accents pass alpha 0 so the camo tint (capped at 0.35 in AnimalView)
- * never washes them out.
- *
- * Exported for tests/octopusReadability.test.ts, which pins the
- * above-the-waterline geometry.
- */
-/**
  * A round eye: a small faceted disc facing +Z, tipped up-forward, with a
  * pale glint disc on its upper half. Box eyes read as squares from the
  * front (the screenshot's goggles) and merge into one black blob from

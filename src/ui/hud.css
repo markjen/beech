@@ -1047,12 +1047,6 @@
   text-align: center;
 }
 
-@media (min-width: 641px) {
-  .pet-builder-card canvas {
-    max-width: 340px;
-  }
-}
-
 .pet-builder-card h2 {
   margin: 0 0 10px;
   font-size: 17px;
@@ -1063,6 +1057,12 @@
   max-width: 300px;
   aspect-ratio: 300 / 220;
   border-radius: 16px;
+}
+
+@media (min-width: 641px) {
+  .pet-builder-card canvas {
+    max-width: 340px;
+  }
 }
 
 .pet-builder-close {
