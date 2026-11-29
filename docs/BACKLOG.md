@@ -165,10 +165,11 @@ picked up.
   castle to the server so it follows the player across devices (the v1
   builder keeps it on the device only). New state the server keeps → a new
   `specs/tla/Sandcastles.tla` first (STATE_MACHINES.md, model-first).
-- [ ] **Sandcastle builder: place towers from the keyboard**: the builder's
-  plot is pointer-first — arrow keys nudge a selected tower and Delete
-  removes it, but adding the first tower needs a tap. Presets give keyboard
-  users a full castle to place for now.
+- [ ] **Sandcastle builder: cycle tower selection from the keyboard**: Space
+  adds a tower and selects it, but a keyboard-only player still cannot
+  select an earlier tower — selection changes only by tapping, so the towers
+  added first cannot be nudged or removed without a pointer. Add a key
+  (e.g. [ and ]) to move the selection between towers.
 - [x] **Little figure walking the waterline** (2026-11-29, PR #236): from the footprints
   line (Rose, Discord #feedback 2026-11-23). A small ambient figure
   strolling the waterline in chair view, leaving fading footprints

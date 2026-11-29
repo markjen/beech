@@ -82,6 +82,83 @@ export const castleDesignRadiusM = (d: CastleDesign): number => {
   return r;
 };
 
+// ------------------------------------------------------- keyboard editing
+//
+// The builder's plot is pointer-first, but a keyboard-only player must be
+// able to build a castle too: Space adds a tower, the arrows nudge the
+// selected one, Delete takes it away. These are the pure halves of those
+// keys — the builder (src/ui/castleBuilder.ts) owns focus and the canvas,
+// these own the design. Each returns a new design; the input is untouched.
+
+/** one arrow-key nudge, in plot units */
+export const CASTLE_NUDGE_STEP = 0.02;
+
+/** the nearest free spot for a tower near (x, y), or null when the plot holds no more towers */
+export function findFreeTowerSpot(d: CastleDesign, x: number, y: number): { x: number; y: number } | null {
+  if (d.towers.length >= CASTLE_DESIGN.maxTowers) return null;
+  const clear = (px: number, py: number): boolean =>
+    px >= 0 &&
+    px <= 1 &&
+    py >= 0 &&
+    py <= 1 &&
+    d.towers.every((t) => Math.hypot(t.x - px, t.y - py) >= CASTLE_DESIGN.minTowerGap);
+  if (clear(x, y)) return { x, y };
+  // spiral out from the requested point, a tower-gap at a time, until a
+  // free spot shows up — so repeated Space presses keep adding towers
+  // instead of all landing on the same taken middle
+  for (let ring = 1; ring <= 8; ring++) {
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const px = x + Math.cos(a) * CASTLE_DESIGN.minTowerGap * ring;
+      const py = y + Math.sin(a) * CASTLE_DESIGN.minTowerGap * ring;
+      if (clear(px, py)) return { x: px, y: py };
+    }
+  }
+  return null;
+}
+
+/** a design with a tower added near (x, y), or null when there is no room for one */
+export function addCastleTower(
+  d: CastleDesign,
+  x: number,
+  y: number,
+  shape: CastleShape,
+  size: CastleTowerSize,
+): CastleDesign | null {
+  const spot = findFreeTowerSpot(d, x, y);
+  if (spot === null) return null;
+  return { ...d, towers: [...d.towers, { ...spot, shape, size }] };
+}
+
+export type CastleNudgeDir = 'left' | 'right' | 'up' | 'down';
+
+/** a design with tower `i` nudged one step in `dir`, clamped to the plot; an unknown tower leaves the design as it is */
+export function nudgeCastleTower(d: CastleDesign, i: number, dir: CastleNudgeDir): CastleDesign {
+  const t = d.towers[i];
+  if (!t) return d;
+  const step = CASTLE_NUDGE_STEP;
+  const moved: CastleTower = {
+    ...t,
+    x: dir === 'left' ? Math.max(0, t.x - step) : dir === 'right' ? Math.min(1, t.x + step) : t.x,
+    y: dir === 'up' ? Math.max(0, t.y - step) : dir === 'down' ? Math.min(1, t.y + step) : t.y,
+  };
+  return { ...d, towers: d.towers.map((tower, j) => (j === i ? moved : tower)) };
+}
+
+/** a design with tower `i` taken away — its walls go with it, the other walls renumber, and the flag moves with its tower; an unknown tower leaves the design as it is */
+export function removeCastleTower(d: CastleDesign, i: number): CastleDesign {
+  if (i < 0 || i >= d.towers.length) return d;
+  const gone = i;
+  return {
+    ...d,
+    towers: d.towers.filter((_, j) => j !== gone),
+    walls: d.walls
+      .filter((w) => w.a !== gone && w.b !== gone)
+      .map((w) => ({ a: w.a > gone ? w.a - 1 : w.a, b: w.b > gone ? w.b - 1 : w.b })),
+    flag: d.flag === gone ? null : d.flag !== null && d.flag > gone ? d.flag - 1 : d.flag,
+  };
+}
+
 // ------------------------------------------------------------------ validation
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;

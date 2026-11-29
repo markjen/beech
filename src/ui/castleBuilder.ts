@@ -17,15 +17,19 @@ import { CASTLE_DESIGN } from '../config';
 import { registerNavLayer } from '../input/focusNav';
 import type { CastleShape } from '../sim/modes';
 import {
+  addCastleTower,
   blankCastleDesign,
   CASTLE_PRESETS,
   keepCastleDesign,
   loadCastleDesign,
   moatRingRadiusM,
+  nudgeCastleTower,
+  removeCastleTower,
   saveCastleDesign,
   towerRadiusM,
   validateCastleDesign,
   type CastleDesign,
+  type CastleNudgeDir,
   type CastleTowerSize,
 } from '../world/castleDesign';
 
@@ -82,7 +86,7 @@ export class CastleBuilder {
       <div class="castle-builder-card">
         <button type="button" class="castle-builder-close" aria-label="Close">×</button>
         <h2>Build a sandcastle</h2>
-        <canvas width="${CANVAS}" height="${CANVAS}" tabindex="0" role="img" aria-label="Top-down preview of your sandcastle. Tap to add a tower."></canvas>
+        <canvas width="${CANVAS}" height="${CANVAS}" tabindex="0" data-own-arrows role="img" aria-label="Top-down preview of your sandcastle. Press Space to add a tower, arrow keys to move the selected tower."></canvas>
         <p class="castle-builder-hint" role="status"></p>
         <div class="castle-builder-row" role="group" aria-label="Build mode">
           <button type="button" class="castle-builder-opt" data-mode="tower">Tower</button>
@@ -213,13 +217,23 @@ export class CastleBuilder {
   private removeSelected(): void {
     if (this.selected === null) return;
     const gone = this.selected;
-    this.working.towers.splice(gone, 1);
-    this.working.walls = this.working.walls
-      .filter((w) => w.a !== gone && w.b !== gone)
-      .map((w) => ({ a: w.a > gone ? w.a - 1 : w.a, b: w.b > gone ? w.b - 1 : w.b }));
-    if (this.working.flag === gone) this.working.flag = null;
-    else if (this.working.flag !== null && this.working.flag > gone) this.working.flag -= 1;
+    this.working = removeCastleTower(this.working, gone);
     this.selected = this.working.towers.length ? Math.min(gone, this.working.towers.length - 1) : null;
+    this.changed();
+  }
+
+  /** Space: a tower in the middle of the plot — or the nearest free spot to it — with the chosen shape and size, selected so the arrows can nudge it straight away */
+  private addTowerAtCentre(): void {
+    const next = addCastleTower(this.working, 0.5, 0.5, this.nextShape, this.nextSize);
+    if (next === null) {
+      this.hintEl.textContent =
+        this.working.towers.length >= CASTLE_DESIGN.maxTowers
+          ? `Six towers at most — remove one to add another.`
+          : `No room for another tower — nudge one away first.`;
+      return;
+    }
+    this.working = next;
+    this.selected = this.working.towers.length - 1;
     this.changed();
   }
 
@@ -287,17 +301,22 @@ export class CastleBuilder {
     this.changed();
   }
 
-  /** arrow keys nudge the selected tower, Delete takes it away */
+  /** Space adds a tower at the plot centre; arrow keys nudge the selected tower, Delete takes it away */
   private onPlotKey(e: KeyboardEvent): void {
+    if (e.key === ' ') {
+      // Space, not Enter: the D-pad navigator takes Enter to activate the
+      // focused control, so it never reaches the plot
+      if (e.repeat) return;
+      e.preventDefault();
+      this.addTowerAtCentre();
+      return;
+    }
     if (this.selected === null) return;
-    const t = this.working.towers[this.selected];
-    const step = 0.02;
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
-      if (e.key === 'ArrowLeft') t.x = Math.max(0, t.x - step);
-      if (e.key === 'ArrowRight') t.x = Math.min(1, t.x + step);
-      if (e.key === 'ArrowUp') t.y = Math.max(0, t.y - step);
-      if (e.key === 'ArrowDown') t.y = Math.min(1, t.y + step);
+      const dir: CastleNudgeDir =
+        e.key === 'ArrowLeft' ? 'left' : e.key === 'ArrowRight' ? 'right' : e.key === 'ArrowUp' ? 'up' : 'down';
+      this.working = nudgeCastleTower(this.working, this.selected, dir);
       this.changed();
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault();
@@ -349,8 +368,8 @@ export class CastleBuilder {
             ? 'Tap a tower, then another, to join them with a wall — or tap the same wall again to take it down.'
             : 'Now tap the tower to join it to.'
           : this.working.towers.length === 0
-            ? 'Tap the sand to add a tower.'
-            : 'Tap the sand to add a tower, or tap a tower to select it and change it.';
+            ? 'Press Space to add a tower in the middle, or tap the sand.'
+            : 'Tap the sand — or press Space — to add a tower, or tap a tower to select it and change it. Arrow keys nudge the selected tower; Delete removes it.';
     this.modeTowerBtn.classList.toggle('on', this.mode === 'tower');
     this.modeWallBtn.classList.toggle('on', this.mode === 'wall');
     this.modeTowerBtn.setAttribute('aria-pressed', String(this.mode === 'tower'));
