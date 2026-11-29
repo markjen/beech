@@ -46,7 +46,9 @@ tops out at 3 finds a day — with the same pool, so a unique stays rare
 - `server/src/digFinds.ts` — the chance, the cap, the cooldown, the roll.
 - `server/src/app.ts` — `POST /api/dig-finds`. Finds are logged in `pulls`
   (pool `'dig'`) and granted in `inventory` (source `'pull'`, like any other
-  random draw).
+  random draw). `GET /api/dig-finds` returns the finds (newest 200), the
+  per-item `counts` with no cap, and `diggable` — what this week's set can
+  bury — for the bag's "found" collection (docs/FOUND_COLLECTION.md).
 - `server/src/migrations.ts` — migration 11, `dig_state` (finds today and
   last roll per person).
 - `src/sim/digFinds.ts` — the client-side copy of the stroke thresholds

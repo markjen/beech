@@ -2811,6 +2811,16 @@
 .inv-found-list b {
   margin-right: 4px;
 }
+/* the collection's tiles are display only (the bag grid above is for placing) */
+.inv-found-grid {
+  margin-top: 8px;
+}
+.inv-found-list .found-tile {
+  cursor: default;
+}
+.inv-found-list .found-missing {
+  opacity: 0.45;
+}
 
 /* ---- the social hub: Inbox · Leaderboard · Starred · Visit by code ---- */
 .hub-tabs {

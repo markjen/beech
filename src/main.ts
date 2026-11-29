@@ -3594,9 +3594,10 @@ async function boot() {
           inventory.setTradeInfo(new Map(bag.items.map((e) => [e.item, { free: e.free, values: e.values }])));
         }
         if (extraBeachesChanged) void acct.loadBeaches().catch(() => {});
-        // what you've dug up, for the bag's "found" list
+        // what you've dug up, for the bag's "found" collection (server
+        // counts, all time, plus what this week's set can still bury)
         const dug = await new DigFindApi(acct).list().catch(() => null);
-        if (dug) inventory.setFound(countFound(), dug);
+        if (dug) inventory.setFound(countFound(), new Map(dug.counts.map((c) => [c.item, c.count])), dug.diggable);
       } catch {
         /* offline: keep what we had */
       }

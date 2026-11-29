@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { type Db } from '../src/db.js';
-import { VENDING_SETS } from '../src/vending.js';
+import { VENDING_SETS, currentSet } from '../src/vending.js';
 import { DIG_FIND_CHANCE, DIG_FIND_DAILY_CAP, DIG_FIND_ROLL_COOLDOWN_MS, digDraw } from '../src/digFinds.js';
 import { openTestDb } from './testDb.js';
 
@@ -115,11 +115,33 @@ describe('digging finds', () => {
       const logged = await db.query<{ pool: string; item_id: string }>('SELECT pool, item_id FROM pulls WHERE user_id = $1', [user.id]);
       expect(logged).toEqual([{ pool: 'dig', item_id: 'sunset-starfish' }]);
       // the bag's "found" list
-      const list = (await (await req('/dig-finds', {}, token)).json()) as { finds: { item: string; rarity: string; at: number }[] };
+      const list = (await (await req('/dig-finds', {}, token)).json()) as {
+        finds: { item: string; rarity: string; at: number }[];
+        counts: { item: string; count: number }[];
+        diggable: string[];
+      };
       expect(list.finds.map((f) => [f.item, f.rarity])).toEqual([['sunset-starfish', 'rare']]);
+      // per-item totals (the collection counts from these, not the capped list)
+      expect(list.counts).toEqual([{ item: body.item, count: 1 }]);
+      // what this week's set can bury — the finds not made yet
+      const set = currentSet(Date.now())!;
+      expect(list.diggable.sort()).toEqual(Object.values(set.items).flat().sort());
     } finally {
       forcedRand = null;
     }
+  });
+
+  it('a new digger has no counts, but sees what this week can bury', async () => {
+    const { token } = await signIn('digger-fresh');
+    const list = (await (await req('/dig-finds', {}, token)).json()) as {
+      finds: { item: string; rarity: string; at: number }[];
+      counts: { item: string; count: number }[];
+      diggable: string[];
+    };
+    expect(list.finds).toEqual([]);
+    expect(list.counts).toEqual([]);
+    const set = currentSet(Date.now())!;
+    expect(list.diggable.sort()).toEqual(Object.values(set.items).flat().sort());
   });
 
   it('a tiny chance roll can dig up the unique', async () => {
