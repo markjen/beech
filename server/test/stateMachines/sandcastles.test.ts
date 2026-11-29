@@ -31,8 +31,8 @@ async function player() {
   return s.signIn(`Keeper ${n}`);
 }
 type Who = Awaited<ReturnType<typeof player>>;
-const save = (w: Who, name: string, design: unknown = DESIGN) => s.post('/api/castle-designs', w.token, { name, design });
-const list = (w: Who) => s.req('/api/castle-designs', {}, w.token);
+const save = (w: Who, name: string, design: unknown = DESIGN) => s.post('/castle-designs', w.token, { name, design });
+const list = (w: Who) => s.req('/castle-designs', {}, w.token);
 const stored = async (w: Who) => {
   const rows = await s.db.query<{ name: string; design: string }>('SELECT name, design FROM castle_designs WHERE owner_id = $1', [w.id]);
   return new Map(rows.map((r) => [r.name, JSON.parse(r.design) as unknown]));
@@ -62,7 +62,7 @@ describe('castle designs: transitions', () => {
     expect(listed.limit).toBe(CASTLE_DESIGNS_MAX);
     expect(listed.designs.map((d) => d.name)).toEqual(['keep']);
 
-    const got = await s.req(`/api/castle-designs/${id}`, {}, w.token);
+    const got = await s.req(`/castle-designs/${id}`, {}, w.token);
     expect(got.status).toBe(200);
     expect(((await got.json()) as { design: { design: unknown } }).design.design).toEqual(DESIGN);
 
@@ -73,9 +73,9 @@ describe('castle designs: transitions', () => {
     expect(((await over.json()) as { created: boolean }).created).toBe(false);
     expect(await stored(w)).toEqual(new Map([['keep', DESIGN2]]));
 
-    expect((await s.req(`/api/castle-designs/${id}`, { method: 'DELETE' }, w.token)).status).toBe(204);
+    expect((await s.req(`/castle-designs/${id}`, { method: 'DELETE' }, w.token)).status).toBe(204);
     expect((await stored(w)).size).toBe(0);
-    expect((await s.req(`/api/castle-designs/${id}`, {}, w.token)).status).toBe(404);
+    expect((await s.req(`/castle-designs/${id}`, {}, w.token)).status).toBe(404);
   });
 
   it('refusals: no name, and designs that break the builder rules', async () => {
@@ -115,7 +115,7 @@ describe('castle designs: transitions', () => {
     expect((await stored(w)).size).toBe(CASTLE_DESIGNS_MAX);
     // deleting one frees its slot
     const id = ((await (await list(w)).json()) as { designs: { id: string; name: string }[] }).designs.find((d) => d.name === 'd1')!.id;
-    expect((await s.req(`/api/castle-designs/${id}`, { method: 'DELETE' }, w.token)).status).toBe(204);
+    expect((await s.req(`/castle-designs/${id}`, { method: 'DELETE' }, w.token)).status).toBe(204);
     expect((await save(w, 'one-too-many')).status).toBe(201);
   });
 
@@ -124,10 +124,11 @@ describe('castle designs: transitions', () => {
     const b = await player();
     const made = await save(a, 'keep');
     const id = ((await made.json()) as { design: { id: string } }).design.id;
-    expect((await s.req(`/api/castle-designs/${id}`, {}, b.token)).status).toBe(404);
-    expect((await s.req(`/api/castle-designs/${id}`, { method: 'DELETE' }, b.token)).status).toBe(404);
-    expect((await s.req(`/api/castle-designs/${id}`, {}, a.token)).status).toBe(200);
-    expect((await s.req('/api/castle-designs/not-a-uuid', {}, b.token)).status).toBe(404);
+    expect((await s.req(`/castle-designs/${id}`, {}, b.token)).status).toBe(404);
+    expect((await s.req(`/castle-designs/${id}`, { method: 'DELETE' }, b.token)).status).toBe(404);
+    expect((await s.req(`/castle-designs/${id}`, {}, a.token)).status).toBe(200);
+    expect((await s.req('/castle-designs/not-a-uuid', {}, b.token)).status).toBe(404);
+    expect((await s.req(`/castle-designs/${'-'.repeat(36)}`, {}, b.token)).status).toBe(404);
   });
 
   it('SaveCheck: two devices saving different new names with one slot free keep one (the Sandcastles.cfg NamedWithinLimit trace)', async () => {
@@ -164,7 +165,7 @@ describe('castle designs: random walks, server vs model', () => {
         const x = r.next();
         if (x < 0.2 && m.designs.size) {
           const name = r.pick([...m.designs.keys()]);
-          expect((await s.req(`/api/castle-designs/${(await idOf(w, name))!}`, { method: 'DELETE' }, w.token)).status).toBe(204);
+          expect((await s.req(`/castle-designs/${(await idOf(w, name))!}`, { method: 'DELETE' }, w.token)).status).toBe(204);
           m.delete(name);
           trace.push(`delete ${name}`);
         } else {

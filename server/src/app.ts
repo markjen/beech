@@ -2921,14 +2921,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // saving different new names at the limit can't both get in. The design
   // is validated on the server, never trusted from the client.
   const myCastleDesign = async (c: Context<Env>, id: string | undefined): Promise<CastleDesignRow> => {
-    if (!id || !/^[0-9a-f-]{36}$/.test(id)) fail(404, 'no such design');
+    if (!id || !UUID_PATTERN.test(id)) fail(404, 'no such design');
     const rows = await db.query<CastleDesignRow>('SELECT id, name, design, created_at, updated_at FROM castle_designs WHERE id = $1 AND owner_id = $2', [id, c.get('user').id]);
     if (!rows[0]) fail(404, 'no such design');
     return rows[0];
   };
   const designLimiter = createRateLimiter(60, 3600000);
 
-  app.get('/api/castle-designs', requireUser, async (c) => {
+  app.get('/castle-designs', requireUser, async (c) => {
     const rows = await db.query<CastleDesignRow>(
       'SELECT id, name, design, created_at, updated_at FROM castle_designs WHERE owner_id = $1 ORDER BY updated_at DESC, name',
       [c.get('user').id],
@@ -2936,7 +2936,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     return c.json({ limit: CASTLE_DESIGNS_MAX, designs: rows.map(castleDesignJson) });
   });
 
-  app.post('/api/castle-designs', requireUser, async (c) => {
+  app.post('/castle-designs', requireUser, async (c) => {
     const me = c.get('user').id;
     const { name: rawName, design: rawDesign } = await body<{ name?: unknown; design?: unknown }>(c);
     const name = castleDesignName(rawName);
@@ -2963,9 +2963,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     return c.json({ design: castleDesignJson(saved.row), created: saved.created }, saved.created ? 201 : 200);
   });
 
-  app.get('/api/castle-designs/:id', requireUser, async (c) => c.json({ design: castleDesignJson(await myCastleDesign(c, c.req.param('id'))) }));
+  app.get('/castle-designs/:id', requireUser, async (c) => c.json({ design: castleDesignJson(await myCastleDesign(c, c.req.param('id'))) }));
 
-  app.delete('/api/castle-designs/:id', requireUser, async (c) => {
+  app.delete('/castle-designs/:id', requireUser, async (c) => {
     const r = await myCastleDesign(c, c.req.param('id'));
     await db.query('DELETE FROM castle_designs WHERE id = $1', [r.id]);
     return c.body(null, 204);
