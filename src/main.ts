@@ -54,7 +54,7 @@ import { codesAllowed, ShopApi, webOrderFromUrl, withoutWebOrderParams, type Bag
 import type { VendingMachine } from './ui/vendingMachine';
 import { DEFAULT_SIZE, ITEMS, rollPlacement, type Item } from './world/items';
 import { footprintDrag, footprintFarSide, type FootprintStroke } from './world/footprints';
-import { ACCOUNTS_ENABLED, Account, AnimalsApi, ApiError, CheckpointApi, CopyApi, DigFindApi, GuideApi, InboxApi, PullApi, ReferralApi, type PetDto, type ShoreBeach } from './net/account';
+import { ACCOUNTS_ENABLED, Account, AnimalsApi, ApiError, CastleDesignApi, CheckpointApi, CopyApi, DigFindApi, GuideApi, InboxApi, PullApi, ReferralApi, type PetDto, type ShoreBeach } from './net/account';
 import type { InboxPanel } from './ui/inbox';
 import type { VisitorCard } from './ui/visitorCard';
 import type { IconName } from './ui/hud';
@@ -1325,10 +1325,16 @@ async function boot() {
       castleBuilderP = null;
       throw e;
     }));
+  // set in the accounts block below: the builder's saved designs need a
+  // signed-in account, like the Pet Builder's save callback
+  let castleDesignsApi: CastleDesignApi | null = null;
   const openCastleBuilder = () => {
     void loadCastleBuilder()
       .then((builder) =>
         builder.open({
+          // read at open time: a player who signs in mid-visit gets the
+          // section on the next open, a signed-out one never sees it
+          designs: account?.user ? castleDesignsApi : null,
           onPlace: (design) => {
             castleDesign = design;
             tool = 'castle-design';
@@ -2701,6 +2707,7 @@ async function boot() {
   let animalsApi: AnimalsApi | null = null;
   if (account) {
     animalsApi = new AnimalsApi(account);
+    castleDesignsApi = new CastleDesignApi(account);
     const applyPet = (pet: PetDto | null) => {
       syncAnimalObstacles();
       if (!pet && animals.snapshot().isPet) animals.despawnNow();

@@ -2,11 +2,12 @@
 // sandcastle is.
 //
 // One small versioned object, kept on the device (localStorage) so the
-// player can stamp the same castle again. It is NOT server state: stamping
-// a castle is sand, saved by the existing beach save (docs/STATE_MACHINES.md,
-// BeachEditing), so there is no TLA+ model for it. If designs ever move to
-// the server so they follow the player across devices, that change starts
-// with a model first (BACKLOG.md, "Sandcastle designs on the server").
+// player can stamp the same castle again — and, signed in, kept on the
+// server under a name so it follows the player across devices
+// (specs/tla/Sandcastles.tla, server/src/castleDesigns.ts). Stamping a
+// castle is sand, saved by the existing beach save
+// (docs/STATE_MACHINES.md, BeachEditing), so there is no TLA+ model for it;
+// the named designs on the server are the modelled part.
 //
 // A design is a plot, 0..1 in both directions: towers (round or square,
 // three sizes), walls joining two towers, a moat ring around the whole

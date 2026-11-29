@@ -12,6 +12,11 @@
 // tap on the sand stamps it down. Free, reversible, skippable: closing
 // without placing keeps the beach as it was. The shop's legendary
 // sandcastle is a different thing and is untouched.
+//
+// Signed in, the builder also keeps named designs on the server
+// (specs/tla/Sandcastles.tla), so they follow the player across devices:
+// Save design under a name, tap a saved one to load it. The device copy
+// still works offline; the server list just isn't there until you're back.
 
 import { CASTLE_DESIGN } from '../config';
 import { registerNavLayer } from '../input/focusNav';
@@ -37,6 +42,18 @@ import {
 export interface CastleBuilderOpenOpts {
   /** called on Place; the caller arms the design as the castle tool */
   onPlace: (design: CastleDesign) => void;
+  /**
+   * the server designs (src/net/account.ts, CastleDesignApi), or null while
+   * signed out: the builder then keeps the design on this device only
+   */
+  designs?: CastleDesignStore | null;
+}
+
+/** what the builder needs of the server designs (CastleDesignApi answers it) */
+export interface CastleDesignStore {
+  list(): Promise<{ designs: { id: string; name: string; design: CastleDesign }[] }>;
+  save(name: string, design: CastleDesign): Promise<{ id: string; name: string; design: CastleDesign }>;
+  remove(id: string): Promise<void>;
 }
 
 const CANVAS = 480;
@@ -64,9 +81,17 @@ export class CastleBuilder {
   private readonly flagBtn: HTMLButtonElement;
   private readonly removeBtn: HTMLButtonElement;
   private readonly selectedEl: HTMLSpanElement;
+  private readonly savedRow: HTMLDivElement;
+  private readonly savedListEl: HTMLDivElement;
+  private readonly nameInput: HTMLInputElement;
+  private readonly saveDesignBtn: HTMLButtonElement;
 
   private working: CastleDesign = keepCastleDesign();
   private onPlace: ((design: CastleDesign) => void) | null = null;
+  /** the server designs, or null while signed out (the device copy still works) */
+  private designs: CastleDesignStore | null = null;
+  /** the player's saved designs, newest first */
+  private saved: { id: string; name: string; design: CastleDesign }[] = [];
   /** tower | wall: what a tap on the plot does */
   private mode: 'tower' | 'wall' = 'tower';
   /** the tower being edited, or null */
@@ -114,6 +139,12 @@ export class CastleBuilder {
           <button type="button" class="castle-builder-opt" data-preset="fort">Fort</button>
           <button type="button" class="castle-builder-opt" data-preset="new">New</button>
         </div>
+        <div class="castle-builder-row castle-builder-saved" role="group" aria-label="Saved designs">
+          <span class="castle-builder-row-label">Saved</span>
+          <input type="text" class="castle-builder-name" placeholder="Name this design" maxlength="40" aria-label="Design name" />
+          <button type="button" class="castle-builder-opt" data-act="save-design">Save design</button>
+        </div>
+        <div class="castle-builder-row castle-builder-saved-list" role="group" aria-label="Your saved designs"></div>
         <div class="castle-builder-actions">
           <button type="button" class="castle-builder-place">Place castle</button>
           <button type="button" class="castle-builder-cancel">Cancel</button>
@@ -133,6 +164,10 @@ export class CastleBuilder {
     this.flagBtn = this.root.querySelector('[data-act="flag"]') as HTMLButtonElement;
     this.removeBtn = this.root.querySelector('[data-act="remove"]') as HTMLButtonElement;
     this.selectedEl = this.root.querySelector('.castle-builder-selected .castle-builder-row-label')!;
+    this.savedRow = this.root.querySelector('.castle-builder-saved') as HTMLDivElement;
+    this.savedListEl = this.root.querySelector('.castle-builder-saved-list') as HTMLDivElement;
+    this.nameInput = this.root.querySelector('.castle-builder-name') as HTMLInputElement;
+    this.saveDesignBtn = this.root.querySelector('[data-act="save-design"]') as HTMLButtonElement;
 
     this.root.querySelector('.castle-builder-close')!.addEventListener('click', () => this.close());
     this.root.querySelector('.castle-builder-cancel')!.addEventListener('click', () => this.close());
@@ -157,6 +192,7 @@ export class CastleBuilder {
     for (const b of this.root.querySelectorAll<HTMLButtonElement>('[data-preset]')) {
       b.addEventListener('click', () => this.applyPreset(b.dataset.preset!));
     }
+    this.saveDesignBtn.addEventListener('click', () => void this.saveDesign());
     this.placeBtn.addEventListener('click', () => this.place());
     registerNavLayer({ el: this.root, label: 'castle-builder', isOpen: () => this.isOpen, close: () => this.close() });
   }
@@ -167,6 +203,7 @@ export class CastleBuilder {
 
   open(opts: CastleBuilderOpenOpts): void {
     this.onPlace = opts.onPlace;
+    this.designs = opts.designs ?? null;
     this.working = loadCastleDesign() ?? keepCastleDesign();
     this.mode = 'tower';
     this.selected = this.working.towers.length ? 0 : null;
@@ -174,6 +211,12 @@ export class CastleBuilder {
     const first = this.working.towers[0];
     this.nextShape = first?.shape ?? 'round';
     this.nextSize = first?.size ?? 2;
+    // the saved designs show only while signed in; a stale name from the
+    // last visit would overwrite that design on the next save
+    this.nameInput.value = '';
+    this.savedRow.classList.toggle('hidden', this.designs === null);
+    this.savedListEl.classList.toggle('hidden', true);
+    if (this.designs) void this.refreshSaved();
     this.root.classList.add('open');
     this.sync();
     this.canvas.focus({ preventScroll: true });
@@ -182,6 +225,90 @@ export class CastleBuilder {
   close(): void {
     this.root.classList.remove('open');
     this.onPlace = null;
+  }
+
+  // ---------------------------------------------------------- saved designs
+
+  /** the player's saved designs, newest first; a failure leaves the device copy working */
+  private async refreshSaved(): Promise<void> {
+    if (!this.designs) return;
+    try {
+      const { designs } = await this.designs.list();
+      this.saved = designs;
+      this.syncSavedList();
+    } catch {
+      this.hintEl.textContent = 'Saved designs unavailable — check your connection and try again.';
+    }
+  }
+
+  private syncSavedList(): void {
+    this.savedListEl.replaceChildren();
+    for (const d of this.saved) {
+      const load = document.createElement('button');
+      load.type = 'button';
+      load.className = 'castle-builder-opt';
+      load.textContent = d.name;
+      load.addEventListener('click', () => this.loadSaved(d.id));
+      this.savedListEl.appendChild(load);
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'castle-builder-opt';
+      del.textContent = '×';
+      del.setAttribute('aria-label', `Delete ${d.name}`);
+      del.addEventListener('click', () => void this.deleteSaved(d.id));
+      this.savedListEl.appendChild(del);
+    }
+    this.savedListEl.classList.toggle('hidden', this.saved.length === 0);
+  }
+
+  /** tap a saved design: it becomes the working plot (and the device copy, as ever) */
+  private loadSaved(id: string): void {
+    const found = this.saved.find((d) => d.id === id);
+    if (!found) return;
+    this.working = {
+      ...found.design,
+      towers: found.design.towers.map((t) => ({ ...t })),
+      walls: found.design.walls.map((w) => ({ ...w })),
+    };
+    this.selected = this.working.towers.length ? 0 : null;
+    this.wallFrom = null;
+    this.nameInput.value = found.name;
+    this.changed();
+    this.hintEl.textContent = `Loaded “${found.name}”.`;
+  }
+
+  private async saveDesign(): Promise<void> {
+    if (!this.designs) return;
+    const name = this.nameInput.value.trim();
+    if (!name) {
+      this.hintEl.textContent = 'Give the design a name first.';
+      this.nameInput.focus();
+      return;
+    }
+    if (validateCastleDesign(this.working).length > 0) {
+      this.hintEl.textContent = 'Add a tower before saving the design.';
+      return;
+    }
+    try {
+      // saving a name already kept overwrites it, last write wins
+      await this.designs.save(name, this.working);
+      await this.refreshSaved();
+      this.hintEl.textContent = `Saved “${name}” — it'll be here on your other devices.`;
+    } catch {
+      this.hintEl.textContent = 'Could not save the design — check your connection and try again.';
+    }
+  }
+
+  private async deleteSaved(id: string): Promise<void> {
+    if (!this.designs) return;
+    const name = this.saved.find((d) => d.id === id)?.name ?? 'that design';
+    try {
+      await this.designs.remove(id);
+      await this.refreshSaved();
+      this.hintEl.textContent = `Deleted “${name}”.`;
+    } catch {
+      this.hintEl.textContent = 'Could not delete it — check your connection and try again.';
+    }
   }
 
   // ---------------------------------------------------------- editing

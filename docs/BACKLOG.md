@@ -165,10 +165,6 @@ picked up.
   the beach's own grid deeper). **Do not start until Mark decides what
   happens to non-sand rows players already own or placed** (trade-in
   value, refund, or auto-return to the bag).
-- [ ] **Sandcastle designs on the server (model first)**: save a designed
-  castle to the server so it follows the player across devices (the v1
-  builder keeps it on the device only). New state the server keeps → a new
-  `specs/tla/Sandcastles.tla` first (STATE_MACHINES.md, model-first).
 - [x] **Sandcastle builder: cycle tower selection from the keyboard** (2026-11-29, PR #252 merged as f413f10): Space
   adds a tower and selects it, but a keyboard-only player still cannot
   select an earlier tower — selection changes only by tapping, so the towers
@@ -257,6 +253,18 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Sandcastle designs on the server (model first)** (2026-11-29;
+  PR #255): a designed castle can be kept on the server under a name, so it
+  follows the player across devices — the builder (signed in) has a Saved
+  row to name and save the working design, tap a saved one to load it, × to
+  delete it; the device copy still works offline. Model first:
+  `specs/tla/Sandcastles.tla` (count check + upsert in one transaction under
+  the player lock, upsert one statement so a stored design is always one
+  saved whole), migration 53 (`castle_designs`, 20 a player, last write
+  wins), `POST/GET/DELETE /api/castle-designs`, server-side design
+  validation, reference model + transitions + limit-race replay + random
+  walks. Named designs only: no sharing, no marketplace, no versioning
+  beyond last-write-wins.
 - [x] **Sandcastle builder: place towers from the keyboard** (2026-11-29;
   PR #249): Space adds a tower at the plot centre (or the nearest free spot
   to it) with the chosen shape and size, selected so the arrow keys can

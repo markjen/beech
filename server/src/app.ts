@@ -136,6 +136,13 @@ import {
   type Short,
 } from './checkpoints.js';
 import {
+  CASTLE_DESIGNS_MAX,
+  castleDesignJson,
+  castleDesignName,
+  sanitizeCastleDesign,
+  type CastleDesignRow,
+} from './castleDesigns.js';
+import {
   FREE_TEXT_AFTER_MS,
   INBOX_KEEP,
   INBOX_READ_TTL_MS,
@@ -2904,6 +2911,64 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const target = await mine(c, c.req.query('beach'));
     const fit = await fitOf(me, jsonMap(r.items), target);
     return c.json({ ok: fit.short.length === 0, ...fit });
+  });
+
+  // ---------------------------------------------------------------- castle designs
+  // Named sandcastle designs kept on the server, so a designed castle
+  // follows the player across devices (specs/tla/Sandcastles.tla). Saving a
+  // name already kept overwrites it (last write wins); the count check and
+  // the upsert run in one transaction under the player lock, so two devices
+  // saving different new names at the limit can't both get in. The design
+  // is validated on the server, never trusted from the client.
+  const myCastleDesign = async (c: Context<Env>, id: string | undefined): Promise<CastleDesignRow> => {
+    if (!id || !UUID_PATTERN.test(id)) fail(404, 'no such design');
+    const rows = await db.query<CastleDesignRow>('SELECT id, name, design, created_at, updated_at FROM castle_designs WHERE id = $1 AND owner_id = $2', [id, c.get('user').id]);
+    if (!rows[0]) fail(404, 'no such design');
+    return rows[0];
+  };
+  const designLimiter = createRateLimiter(60, 3600000);
+
+  app.get('/castle-designs', requireUser, async (c) => {
+    const rows = await db.query<CastleDesignRow>(
+      'SELECT id, name, design, created_at, updated_at FROM castle_designs WHERE owner_id = $1 ORDER BY updated_at DESC, name',
+      [c.get('user').id],
+    );
+    return c.json({ limit: CASTLE_DESIGNS_MAX, designs: rows.map(castleDesignJson) });
+  });
+
+  app.post('/castle-designs', requireUser, async (c) => {
+    const me = c.get('user').id;
+    const { name: rawName, design: rawDesign } = await body<{ name?: unknown; design?: unknown }>(c);
+    const name = castleDesignName(rawName);
+    if (!name) fail(400, 'give the design a name');
+    const design = sanitizeCastleDesign(rawDesign);
+    if (!design) fail(400, 'not a castle design');
+    if (!designLimiter(me)) fail(429, 'too many designs saved at once: try again later');
+    const now = clock();
+    const saved = await withPlayerWriteLock(me, async (tx) => {
+      const existing = await tx.query<{ id: string }>('SELECT id FROM castle_designs WHERE owner_id = $1 AND name = $2', [me, name]);
+      if (!existing[0]) {
+        const count = Number((await tx.query<{ n: string }>('SELECT COUNT(*) AS n FROM castle_designs WHERE owner_id = $1', [me]))[0]?.n ?? 0);
+        if (count >= CASTLE_DESIGNS_MAX) fail(409, `you have ${CASTLE_DESIGNS_MAX} saved designs, the most you can keep: delete one first`);
+      }
+      const id = existing[0]?.id ?? crypto.randomUUID();
+      const rows = await tx.query<CastleDesignRow>(
+        `INSERT INTO castle_designs (id, owner_id, name, design, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)
+         ON CONFLICT (owner_id, name) DO UPDATE SET design = EXCLUDED.design, updated_at = EXCLUDED.updated_at
+         RETURNING id, name, design, created_at, updated_at`,
+        [id, me, name, design, now],
+      );
+      return { row: rows[0], created: !existing[0] };
+    });
+    return c.json({ design: castleDesignJson(saved.row), created: saved.created }, saved.created ? 201 : 200);
+  });
+
+  app.get('/castle-designs/:id', requireUser, async (c) => c.json({ design: castleDesignJson(await myCastleDesign(c, c.req.param('id'))) }));
+
+  app.delete('/castle-designs/:id', requireUser, async (c) => {
+    const r = await myCastleDesign(c, c.req.param('id'));
+    await db.query('DELETE FROM castle_designs WHERE id = $1', [r.id]);
+    return c.body(null, 204);
   });
 
   /**
