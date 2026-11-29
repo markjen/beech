@@ -1936,8 +1936,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       (b) => (b as { country?: unknown } | null)?.country,
       () => undefined,
     );
-    const country = countryCode(rawCountry);
-    if (country === null) fail(400, 'country must be a two-letter code');
+    // malformed: 400. (The `?? undefined` folds the null away: this file's
+    // `fail` is a const arrow function, and TypeScript doesn't narrow on a
+    // never-returning call to one, so the null has to go here, not in an if.)
+    const parsed = countryCode(rawCountry);
+    if (parsed === null) fail(400, 'country must be a two-letter code');
+    const country = parsed ?? undefined;
     if (paidRandomBlocked(country))
       fail(403, `paid extra tries aren't available in your country: paid random items are restricted in ${country}`);
     const me = c.get('user').id;
