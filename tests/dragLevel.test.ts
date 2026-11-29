@@ -35,26 +35,35 @@ describe('hold-and-drag levelling', () => {
     expect(anchorDepth).toBeGreaterThan(0.1);
     // still working in place: no target yet
     expect(sim.levelTarget).toBeNull();
-    drag(sim, 16, 19, 20, 0.5, 10);
+    // the target is set when levelling starts, and dragging further never
+    // moves it — a long drag stays at the elevation from the hold point
+    drag(sim, 16, 17.5, 20, 0.5, 5);
     const target = sim.levelTarget;
     expect(target).not.toBeNull();
-    // the dragged path sits at the (moving) target, well below the surface
     expect(target!).toBeLessThan(h0 - 0.15);
+    drag(sim, 17.5, 19, 20, 0.5, 5);
+    expect(sim.levelTarget).toBe(target);
+    // the dragged path sits at the (frozen) target, well below the surface
     for (const x of [16.8, 17.5, 18.2, 18.9]) {
       expect(Math.abs(heightAt(sim, x, 20) - target!)).toBeLessThan(0.08);
     }
     sim.endStroke();
   });
 
-  it('holding longer while dragging lowers the whole stroke together', () => {
+  it('pausing and holding after a drag lowers the whole stroke together', () => {
     const sim = new BeachSim(grid, 1, quiet);
     sim.beginStroke(16, 20, 0.5);
     hold(sim, 12);
     drag(sim, 16, 18.4, 20, 0.5, 8);
     const xs = [16.8, 17.4, 18.0];
     const before = xs.map((x) => heightAt(sim, x, 20));
-    // keep holding at the far end: the target keeps moving down
+    // the drag left the target exactly where the hold point set it
+    const frozen = sim.levelTarget;
+    expect(frozen).not.toBeNull();
+    // keep holding at the far end: once the pause dwell passes, the target
+    // moves down and the whole span follows it together
     hold(sim, 10);
+    expect(sim.levelTarget!).toBeLessThan(frozen! - 0.05);
     const after = xs.map((x) => heightAt(sim, x, 20));
     const drops = after.map((h, i) => before[i] - h);
     // every point along the stroke dropped, by about the same amount
@@ -72,29 +81,63 @@ describe('hold-and-drag levelling', () => {
     hold(sim, 12);
     const anchorHeight = heightAt(sim, 16, 20) - h0;
     expect(anchorHeight).toBeGreaterThan(0.1);
-    drag(sim, 16, 19, 20, 0.5, 10);
+    // the target is set when levelling starts, and dragging further never
+    // moves it — a long drag stays at the elevation from the hold point
+    drag(sim, 16, 17.5, 20, 0.5, 5);
     const target = sim.levelTarget;
     expect(target).not.toBeNull();
     expect(target!).toBeGreaterThan(h0 + 0.15);
+    drag(sim, 17.5, 19, 20, 0.5, 5);
+    expect(sim.levelTarget).toBe(target);
     for (const x of [16.8, 17.5, 18.2, 18.9]) {
       expect(Math.abs(heightAt(sim, x, 20) - target!)).toBeLessThan(0.08);
     }
     sim.endStroke();
   });
 
-  it('holding longer while dragging raises the whole built stroke together', () => {
+  it('pausing and holding after a drag raises the whole built stroke together', () => {
     const sim = new BeachSim(grid, 1, quiet);
     sim.beginStroke(16, 20, 0.5, 'pile');
     hold(sim, 12);
     drag(sim, 16, 18.4, 20, 0.5, 8);
     const xs = [16.8, 17.4, 18.0];
     const before = xs.map((x) => heightAt(sim, x, 20));
+    // the drag left the target exactly where the hold point set it
+    const frozen = sim.levelTarget;
+    expect(frozen).not.toBeNull();
+    // keep holding at the far end: once the pause dwell passes, the target
+    // moves up and the whole span follows it together
     hold(sim, 10);
+    expect(sim.levelTarget!).toBeGreaterThan(frozen! + 0.05);
     const after = xs.map((x) => heightAt(sim, x, 20));
     const rises = after.map((h, i) => h - before[i]);
     for (const r of rises) expect(r).toBeGreaterThan(0.05);
     expect(Math.max(...rises) - Math.min(...rises)).toBeLessThan(0.06);
     expect(Math.max(...after) - Math.min(...after)).toBeLessThan(0.08);
+    sim.endStroke();
+  });
+
+  it('a pause shorter than the dwell does not move the target; a longer one does', () => {
+    const sim = new BeachSim(grid, 1, quiet);
+    sim.beginStroke(16, 20, 0.5);
+    hold(sim, 12);
+    drag(sim, 16, 18.4, 20, 0.5, 8);
+    const frozen = sim.levelTarget;
+    expect(frozen).not.toBeNull();
+    // a brief stop (3 ticks, 0.1 s) is still dragging, not a pause: the
+    // target stays exactly where it was
+    hold(sim, 3);
+    expect(sim.levelTarget).toBe(frozen);
+    // keep holding past the 0.2 s dwell: the target moves down now, and
+    // the whole dragged span follows it
+    const xs = [16.8, 17.4, 18.0];
+    const before = xs.map((x) => heightAt(sim, x, 20));
+    hold(sim, 10);
+    expect(sim.levelTarget!).toBeLessThan(frozen! - 0.05);
+    const after = xs.map((x) => heightAt(sim, x, 20));
+    const drops = after.map((h, i) => before[i] - h);
+    for (const d of drops) expect(d).toBeGreaterThan(0.05);
+    expect(Math.max(...drops) - Math.min(...drops)).toBeLessThan(0.06);
     sim.endStroke();
   });
 

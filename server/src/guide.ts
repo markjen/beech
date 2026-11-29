@@ -275,8 +275,8 @@ export function guideHtml(now: number): string {
 <h2 id="tools">Tools</h2>
 <p>The <b>Hand</b> moves the view without touching the sand. All the dirt work is behind one button, <b>Dirt</b> (the bulldozer): it opens a column of tools beside the toolbar, and picks up the tool you used last.</p>
 <ul>
-  <li><b>Dig</b> (shovel) digs a hole where you hold it, then levels the path you drag down to that depth (lower ground is left alone) — keep holding while you drag and the whole stroke sinks together.</li>
-  <li><b>Build up</b> (sand dune) piles sand where you hold it, then levels the path you drag up to that height (higher ground is left alone) — keep holding while you drag and the whole stroke rises together.</li>
+  <li><b>Dig</b> (shovel) digs a hole where you hold it, then levels the path you drag down to that depth (lower ground is left alone). Dragging keeps that depth; stop on a spot and keep holding, and the whole stroke sinks together.</li>
+  <li><b>Build up</b> (sand dune) piles sand where you hold it, then levels the path you drag up to that height (higher ground is left alone). Dragging keeps that height; stop on a spot and keep holding, and the whole stroke rises together.</li>
   <li><b>Smooth</b> (rake) softens edges and bumps.</li>
   <li><b>Flatten</b> pushes the sand back to the untouched beach.</li>
   <li><b>Vacuum cleaner</b> picks things up with a tap or along a drag, beach snacks included.</li>
