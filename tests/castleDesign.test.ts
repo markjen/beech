@@ -4,6 +4,7 @@ import {
   blankCastleDesign,
   CASTLE_NUDGE_STEP,
   CASTLE_PRESETS,
+  cycleCastleTowerSelection,
   emptyCastleDesign,
   findFreeTowerSpot,
   fortCastleDesign,
@@ -216,6 +217,20 @@ describe('castle design keyboard editing', () => {
       { a: 2, b: 0 },
     ]);
     expect(removeCastleTower(keep, 9)).toBe(keep); // unknown tower: untouched
+    expect(keep.towers).toHaveLength(5); // input untouched
+  });
+
+  it('cycles the selection between towers and wraps at either end', () => {
+    const keep = keepCastleDesign(); // five towers
+    expect(cycleCastleTowerSelection(5, 0, 'next')).toBe(1);
+    expect(cycleCastleTowerSelection(5, 4, 'next')).toBe(0); // wraps forward
+    expect(cycleCastleTowerSelection(5, 0, 'prev')).toBe(4); // wraps back
+    expect(cycleCastleTowerSelection(5, 2, 'prev')).toBe(1);
+    expect(cycleCastleTowerSelection(1, 0, 'next')).toBe(0); // one tower: stays put
+    expect(cycleCastleTowerSelection(1, 0, 'prev')).toBe(0);
+    expect(cycleCastleTowerSelection(0, null, 'next')).toBeNull(); // no towers: nothing to select
+    expect(cycleCastleTowerSelection(5, null, 'prev')).toBeNull();
+    expect(cycleCastleTowerSelection(5, 9, 'next')).toBe(9); // unknown tower: untouched
     expect(keep.towers).toHaveLength(5); // input untouched
   });
 });

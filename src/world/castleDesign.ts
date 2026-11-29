@@ -86,9 +86,10 @@ export const castleDesignRadiusM = (d: CastleDesign): number => {
 //
 // The builder's plot is pointer-first, but a keyboard-only player must be
 // able to build a castle too: Space adds a tower, the arrows nudge the
-// selected one, Delete takes it away. These are the pure halves of those
-// keys — the builder (src/ui/castleBuilder.ts) owns focus and the canvas,
-// these own the design. Each returns a new design; the input is untouched.
+// selected one, Delete takes it away, [ and ] move the selection between
+// towers. These are the pure halves of those keys — the builder
+// (src/ui/castleBuilder.ts) owns focus and the canvas, these own the
+// design. Each returns a new design; the input is untouched.
 
 /** one arrow-key nudge, in plot units */
 export const CASTLE_NUDGE_STEP = 0.02;
@@ -157,6 +158,18 @@ export function removeCastleTower(d: CastleDesign, i: number): CastleDesign {
       .map((w) => ({ a: w.a > gone ? w.a - 1 : w.a, b: w.b > gone ? w.b - 1 : w.b })),
     flag: d.flag === gone ? null : d.flag !== null && d.flag > gone ? d.flag - 1 : d.flag,
   };
+}
+
+export type CastleCycleDir = 'prev' | 'next';
+
+/** the tower selected after one `[` (prev) or `]` (next) press: steps round the plot and wraps at either end, so a keyboard-only player can reach the towers added first. No towers, no selection, or an unknown tower leaves the selection as it is */
+export function cycleCastleTowerSelection(
+  count: number,
+  current: number | null,
+  dir: CastleCycleDir,
+): number | null {
+  if (count <= 0 || current === null || current < 0 || current >= count) return current;
+  return dir === 'next' ? (current + 1) % count : (current - 1 + count) % count;
 }
 
 // ------------------------------------------------------------------ validation

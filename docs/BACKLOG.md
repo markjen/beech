@@ -167,7 +167,7 @@ picked up.
   castle to the server so it follows the player across devices (the v1
   builder keeps it on the device only). New state the server keeps → a new
   `specs/tla/Sandcastles.tla` first (STATE_MACHINES.md, model-first).
-- [ ] **Sandcastle builder: cycle tower selection from the keyboard**: Space
+- [ ] **Sandcastle builder: cycle tower selection from the keyboard** (PR #252, awaiting outside review): Space
   adds a tower and selects it, but a keyboard-only player still cannot
   select an earlier tower — selection changes only by tapping, so the towers
   added first cannot be nudged or removed without a pointer. Add a key
