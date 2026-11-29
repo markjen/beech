@@ -260,19 +260,36 @@ async function boot() {
   const animals = new AnimalController();
   let animalView: AnimalView | null = null;
   let animalViewLoading = false;
+  let animalViewFailedAt = 0;
   const ensureAnimalView = () => {
     if (animalView || animalViewLoading) return;
+    // A failed chunk load waits a minute before retrying (same as the
+    // sections chunk): without the backoff the frame loop retried on every
+    // frame, and the flag below stayed set forever, so the pets never drew
+    // again after one dropped fetch.
+    if (Date.now() - animalViewFailedAt < 60_000) return;
     animalViewLoading = true;
-    void import('./render/animals').then(({ AnimalView: View }) => {
-      animalView = new View(scene, renderer);
-      animalView.offsetX = picker.offsetX;
-      animalView.heightAt = (x, z) => animalEnv.heightAt(x, z);
-    });
+    void import('./render/animals')
+      .then(
+        ({ AnimalView: View }) => {
+          animalView = new View(scene, renderer);
+          animalView.offsetX = picker.offsetX;
+          animalView.heightAt = (x, z) => animalEnv.heightAt(x, z);
+        },
+        () => {
+          // Only the chunk load is caught here, not errors from the view
+          // itself. The pets stay undrawn; the next frame past the backoff
+          // retries.
+          animalViewFailedAt = Date.now();
+        },
+      )
+      .finally(() => (animalViewLoading = false));
   };
   // the pet of someone else's beach you're looking at (drawn from its snapshot sand)
   const visitAnimals = new AnimalController();
   let visitView: AnimalView | null = null;
   let visitViewLoading = false;
+  let visitViewFailedAt = 0;
   /** code of the beach whose pet visitAnimals is showing, and where that beach sits */
   let visitPetCode: string | null = null;
   let visitPetX = 0;
@@ -995,8 +1012,8 @@ async function boot() {
       smooth: () => smoothSelectedBeach(),
       smoothTarget: () => settingsBeachId(),
       share: () => void share(),
-      exportBeach: () => void exportBeach(),
-      importBeach: () => void getBeachFiles().then((d) => d.pick()),
+      exportBeach: () => void exportBeach().catch(() => showToast(uiRoot, 'Could not export the beach file.')),
+      importBeach: () => void getBeachFiles().then((d) => d.pick()).catch(() => showToast(uiRoot, 'Could not open the beach file picker.')),
       fullscreen: () => void toggleFullscreen(),
       tv: () => {
         // one tap for the TV: idle controls + wake lock, seated on the sand,
@@ -1705,12 +1722,22 @@ async function boot() {
     if (visitPetCode && neighbors) {
       visitPetX = neighbors.xFor(neighbors.nearestIndex(cam.focusX));
       visitAnimals.update(dt, visitEnv);
-      if (!visitView && !visitViewLoading) {
+      if (!visitView && !visitViewLoading && Date.now() - visitViewFailedAt >= 60_000) {
         visitViewLoading = true;
-        void import('./render/animals').then(({ AnimalView: View }) => {
-          visitView = new View(scene, renderer);
-          visitView.heightAt = (x, z) => visitEnv.heightAt(x, z);
-        });
+        void import('./render/animals')
+          .then(
+            ({ AnimalView: View }) => {
+              visitView = new View(scene, renderer);
+              visitView.heightAt = (x, z) => visitEnv.heightAt(x, z);
+            },
+            () => {
+              // Only the chunk load is caught here; the pet stays undrawn
+              // and the next frame past the backoff retries (same as the
+              // sections chunk).
+              visitViewFailedAt = Date.now();
+            },
+          )
+          .finally(() => (visitViewLoading = false));
       }
     }
     if (visitView) {
@@ -3376,7 +3403,7 @@ async function boot() {
               },
               () => nv.previewPier(null),
             );
-          })();
+          })().catch(() => showToast(uiRoot, 'Could not open the pier preview.'));
         },
       },
       checkpoints,

@@ -12,7 +12,15 @@ let editSimLoading: Promise<BeachSimCtor> | null = null;
 
 function loadEditSimCtor(): Promise<BeachSimCtor> {
   if (editSimCtor) return Promise.resolve(editSimCtor);
-  return (editSimLoading ??= import('../sim/beachSim').then((m) => (editSimCtor = m.BeachSim)));
+  return (editSimLoading ??= import('../sim/beachSim')
+    .then((m) => (editSimCtor = m.BeachSim))
+    .catch((e: unknown) => {
+      // A dropped chunk fetch must not poison the session: drop the cached
+      // promise so the next use retries the load (the awaited caller in
+      // fetch() already catches; the warm-up callers below swallow it).
+      editSimLoading = null;
+      throw e;
+    }));
 }
 
 /**
@@ -505,7 +513,7 @@ export class BeachStore {
     this.sources.delete(id);
     const st = this.states.get(id);
     if (!st) return;
-    if (st.owned && id !== LOCAL_BEACH) void loadEditSimCtor();
+    if (st.owned && id !== LOCAL_BEACH) void loadEditSimCtor().catch(() => {});
     this.applySand(st, sand);
     st.history = sand.history;
     this.changed(id);
@@ -526,7 +534,7 @@ export class BeachStore {
     st.lastUsed = ++this.clock;
     if (!st.sim) {
       if (!editSimCtor) {
-        void loadEditSimCtor();
+        void loadEditSimCtor().catch(() => {});
         return null;
       }
       const sim = new editSimCtor(this.gridOf(st), this.seed, { waves: false, tide: false, erosion: false, healing: false, seep: false });

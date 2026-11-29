@@ -19,6 +19,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
     date: '2026-11-29',
     title: 'Play with a keyboard, TV remote or controller, level digging and building, beech on X and Instagram, and connected sign-ins work again',
     changes: [
+      'If a piece of the game fails to load on a shaky connection, the shop, your pets, the pier preview and beach-file import now recover on the next try instead of staying broken until you reload.',
       'Real money now buys beech-buck packs only — the old one-off items are no longer for sale in any store. Everything in the shop is still bought with beech bucks, as before.',
       'Digging and building up are level now: hold the shovel or the dune tool in one spot to set the depth or height, then drag — the path you drag comes out level with where you started. Keep holding while you drag and the whole stroke sinks or rises together.',
       'The whole game now works from a keyboard, a TV remote, or a controller: the arrow keys (or D-pad) move between buttons, Enter (or OK) uses the one you’re on, and Escape (or Back) goes back — in the toolbar, the shop, the bag, the inbox, settings, the pet builder and beach management.',
