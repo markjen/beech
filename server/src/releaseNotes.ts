@@ -21,6 +21,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
     changes: [
       'Build a sandcastle: design your own castle — towers, walls, a moat and a flag — under Dirt, then tap the sand to stamp it down. It’s sand, so it erodes and can be undone like the molds. Your design is kept on this device, so you can stamp it again.',
       'A little beachgoer now strolls the waterline of your beach, stepping back from the waves and leaving footprints that fade.',
+      'With beech open on two devices, each can now save a different one of your beaches at the same time. Before, opening the game on a second device stopped the first one saving any of them.',
       'Dragging the shovel or the dune tool now keeps the depth or height you started at, however long the drag. To dig the whole stroke deeper (or build it higher), stop on a spot and keep holding.',
       'Tap the sand to close the toolbar, the same as the ×, when the hand is out and nothing is in hand.',
       'If a piece of the game fails to load on a shaky connection, the shop, your pets, the pier preview and beach-file import now recover on the next try instead of staying broken until you reload.',

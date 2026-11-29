@@ -103,17 +103,16 @@ export async function giveUpLease(q: Db, beachId: string, holder: string): Promi
   await q.query('DELETE FROM sim_lease WHERE beach_id = $1 AND holder = $2', [beachId, holder]);
 }
 
-/**
- * The save's lease check is the same one statement as a take (force off):
- * a save renews the lease its holder holds, takes it when it is free, and
- * is refused when another device holds it live. One statement, so the
- * check and the claim cannot be split by another device's take — the
- * loser's WHERE sees the winner's row (specs/tla/BeachEditing.tla,
- * SaveAtomic). The save runs it inside its transaction, which holds the
- * player's lock, so a forced take (which takes the same lock) cannot land
- * between the check and the write either. Use {@link takeLease} with
- * `force: false` for a save.
- */
+// The save's lease check is the same one statement as a take (force off):
+// a save renews the lease its holder holds, takes it when it is free, and
+// is refused when another device holds it live. One statement, so the
+// check and the claim cannot be split by another device's take — the
+// loser's WHERE sees the winner's row (specs/tla/BeachEditing.tla,
+// SaveAtomic). The save runs it inside its transaction, which holds the
+// player's lock, so a forced take (which takes the same lock) cannot land
+// between the check and the write either. Use {@link takeLease} with
+// `force: false` for a save.
+
 /** "while you were away" events are kept this long */
 const EVENTS_KEPT_MS = 30 * 86400000;
 export const TIDE_CHECKPOINT_NAME = 'Before the tide';
