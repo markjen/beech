@@ -7,6 +7,7 @@ import {
   PIER,
   beachIsoPng,
   decodeSavedBeach,
+  isoRowsFrame,
   isoScreenPoint,
   renderBeach,
   renderIsoBeach,
@@ -232,6 +233,98 @@ describe('renderIsoBeach', () => {
     const t0 = Date.now();
     renderIsoBeach(centerPanel, leftMound, rightMound, { width: W, height: H }, 'ocean');
     expect(Date.now() - t0).toBeLessThan(800);
+  });
+});
+
+describe('inland rows in the 3D views (docs/INLAND_SECTIONS.md)', () => {
+  const near = (c: [number, number, number], want: [number, number, number], tol: number) =>
+    Math.abs(c[0] - want[0]) + Math.abs(c[1] - want[1]) + Math.abs(c[2] - want[2]) <= tol;
+  // the boardwalk deck (secPlank #b89b7c, shaded by its height) and the road
+  // asphalt (secAsphalt #6d6e75), as the flat pictures shade them
+  const plank: [number, number, number] = [167, 141, 113];
+  const asphalt: [number, number, number] = [96, 97, 103];
+  const grass: [number, number, number] = [140, 167, 109];
+  const rowsBR: IsoPanel = { ...centerPanel, sections: ['section-boardwalk', 'section-road'] };
+  const rowsRB: IsoPanel = { ...centerPanel, sections: ['section-road', 'section-boardwalk'] };
+  const frame2 = isoRowsFrame([rowsBR.sections]);
+
+  it.each(['ocean', 'land'] as IsoDir[])('draws the rows behind the beach, in order (%s)', (dir) => {
+    const plain = renderIsoBeach(centerPanel, null, null, { width: W, height: H }, dir);
+    const br = renderIsoBeach(rowsBR, null, null, { width: W, height: H }, dir);
+    const rb = renderIsoBeach(rowsRB, null, null, { width: W, height: H }, dir);
+    expect(maxDiff(br, plain).d).toBeGreaterThan(30);
+    // the same two rows the other way round are a different picture
+    expect(maxDiff(br, rb).d).toBeGreaterThan(30);
+    // the front row's own surface, at its middle: the boardwalk deck when it
+    // is in front, the road when it is
+    const [dx, dy] = isoScreenPoint(W, H, dir, 19.2, 38, 1.35, 0, 32, frame2.depth, frame2.top).map(Math.round);
+    expect(near(px(br, dx, dy), plank, 40)).toBe(true);
+    const [ax, ay] = isoScreenPoint(W, H, dir, 19.2, 38, 0.89, 0, 32, frame2.depth, frame2.top).map(Math.round);
+    expect(near(px(rb, ax, ay), asphalt, 40)).toBe(true);
+    // and the same beach with rows draws deterministically
+    const again = renderIsoBeach(rowsBR, null, null, { width: W, height: H }, dir);
+    expect(Buffer.from(br).equals(Buffer.from(again))).toBe(true);
+  });
+
+  it('draws a neighbour\'s rows on its own side, and joins them where they link', () => {
+    const leftRows: IsoPanel = { sand: flat, location: 'waikiki', linked: true, sections: ['section-boardwalk'] };
+    for (const dir of ['ocean', 'land'] as IsoDir[]) {
+      const withRows = renderIsoBeach(centerPanel, leftRows, null, { width: W, height: H }, dir);
+      const flatLeft = renderIsoBeach(centerPanel, leftFlat, null, { width: W, height: H }, dir);
+      const d = maxDiff(withRows, flatLeft);
+      expect(d.d).toBeGreaterThan(30);
+      // the walk-left neighbour's rows are on the picture's left from the
+      // sea, and on the right from the land — like its mound in the test above
+      if (dir === 'ocean') expect(d.x).toBeLessThan(W / 2);
+      else expect(d.x).toBeGreaterThan(W / 2);
+    }
+    // the join: a road row ends in a grass verge where it doesn't join, and
+    // runs on where the neighbour has the same road. Both neighbours are
+    // linked, so the frame is the same and only the join changes the picture.
+    const road: IsoPanel = { ...centerPanel, sections: ['section-road'] };
+    const frame1 = isoRowsFrame([road.sections]);
+    const joined = renderIsoBeach(road, { sand: flat, location: 'waikiki', linked: true, sections: ['section-road'] }, null, { width: W, height: H }, 'ocean');
+    const mismatched = renderIsoBeach(road, { sand: flat, location: 'waikiki', linked: true, sections: ['section-boardwalk'] }, null, { width: W, height: H }, 'ocean');
+    const [gx, gy] = isoScreenPoint(W, H, 'ocean', 31.4, 38, 1.03, 0, 64, frame1.depth, frame1.top).map(Math.round);
+    expect(near(px(mismatched, gx, gy), grass, 40)).toBe(true);
+    expect(patchDiff(joined, mismatched, gx, gy, 2)).toBeGreaterThan(30);
+  });
+
+  it('fits four rows in the frame: the back corners and the tallest roof stay in the picture', () => {
+    const four: IsoPanel = { ...centerPanel, sections: ['section-shops', 'section-sand', 'section-playground', 'section-dunes'] };
+    const frame4 = isoRowsFrame([four.sections]);
+    expect(frame4.depth).toBe(80);
+    for (const dir of ['ocean', 'land'] as IsoDir[]) {
+      const img = renderIsoBeach(four, null, null, { width: W, height: H }, dir);
+      expect(maxDiff(img, renderIsoBeach(centerPanel, null, null, { width: W, height: H }, dir)).d).toBeGreaterThan(30);
+      for (const [x, y] of [[0, 80], [32, 80]] as const) {
+        const [sx, sy] = isoScreenPoint(W, H, dir, x, y, 0, 0, 32, frame4.depth, frame4.top);
+        expect(sx).toBeGreaterThanOrEqual(0);
+        expect(sx).toBeLessThanOrEqual(W);
+        expect(sy).toBeGreaterThanOrEqual(0);
+        expect(sy).toBeLessThanOrEqual(H);
+      }
+      // the shops' roof, the tallest thing on the rows, doesn't clip at the top
+      const [, ry] = isoScreenPoint(W, H, dir, 16, 39.5, frame4.top, 0, 32, frame4.depth, frame4.top);
+      expect(ry).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it('renders four rows in well under a second', () => {
+    const four: IsoPanel = { ...centerPanel, sections: ['section-shops', 'section-sand', 'section-playground', 'section-dunes'] };
+    const t0 = Date.now();
+    renderIsoBeach(four, leftMound, rightMound, { width: W, height: H }, 'ocean');
+    expect(Date.now() - t0).toBeLessThan(800);
+  });
+
+  it.each(['ocean', 'land'] as IsoDir[])('encodes them in beachIsoPng (%s)', (dir) => {
+    const png = beachIsoPng(rowsBR, null, null, { width: W, height: H }, dir);
+    expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+    const dv = new DataView(png.buffer, png.byteOffset);
+    expect(dv.getUint32(16, false)).toBe(1200);
+    expect(dv.getUint32(20, false)).toBe(630);
+    const plain = beachIsoPng(centerPanel, null, null, { width: W, height: H }, dir);
+    expect(png.equals(plain)).toBe(false);
   });
 });
 

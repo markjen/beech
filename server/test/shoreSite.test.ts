@@ -584,10 +584,13 @@ describe('inland rows on the shore site (docs/INLAND_SECTIONS.md)', () => {
     const ben = people.Dee;
     const page = async () => (await root.request(`/${ben.code}`, shoreHost)).text();
     const thumbV = (html: string) => html.match(new RegExp(`/img/${ben.code}/thumb\\.png\\?v=([0-9a-z-]+)`))![1];
+    const isoV = (html: string, kind: 'iso' | 'iso-ocean') => html.match(new RegExp(`/img/${ben.code}/${kind}\\.png\\?v=([0-9a-z.-]+)`))![1];
     const before = await page();
     expect(before).not.toContain('/plan.png');
     const plain = Buffer.from(await (await root.request(`/img/${ben.code}/thumb.png?v=${thumbV(before)}`, shoreHost)).arrayBuffer());
     expect(pngSize(plain)).toEqual([480, 300]);
+    const plainIso = Buffer.from(await (await root.request(`/img/${ben.code}/iso.png?v=${isoV(before, 'iso')}`, shoreHost)).arrayBuffer());
+    const plainOcean = Buffer.from(await (await root.request(`/img/${ben.code}/iso-ocean.png?v=${isoV(before, 'iso-ocean')}`, shoreHost)).arrayBuffer());
 
     await db.query(
       "INSERT INTO beach_sections (beach_id, row, owner_id, item_id, placed_at) VALUES ($1, 0, $1, 'section-boardwalk', 0), ($1, 1, $1, 'section-road', 0)",
@@ -596,12 +599,20 @@ describe('inland rows on the shore site (docs/INLAND_SECTIONS.md)', () => {
     const after = await page();
     // the rows are in the version (they change the picture without a save)
     expect(thumbV(after)).not.toBe(thumbV(before));
+    expect(isoV(after, 'iso')).not.toBe(isoV(before, 'iso'));
+    expect(isoV(after, 'iso-ocean')).not.toBe(isoV(before, 'iso-ocean'));
     expect(after).toContain(`/img/${ben.code}/plan.png?v=`);
     expect(after).toMatch(/class="pic rows-2" data-view="card"/);
     const thumb = Buffer.from(await (await root.request(`/img/${ben.code}/thumb.png?v=${thumbV(after)}`, shoreHost)).arrayBuffer());
     expect(pngSize(thumb)).toEqual([480, 300 + rowsHeight(300, 2)]);
     const plan = Buffer.from(await (await root.request(`/img/${ben.code}/plan.png`, shoreHost)).arrayBuffer());
     expect(pngSize(plan)).toEqual([1200, 630 + rowsHeight(630, 2)]);
+    // the 3D views draw the rows too, at the same 1200×630: the frame grows deeper to fit them
+    for (const [kind, plainPng] of [['iso', plainIso], ['iso-ocean', plainOcean]] as const) {
+      const iso = Buffer.from(await (await root.request(`/img/${ben.code}/${kind}.png?v=${isoV(after, kind)}`, shoreHost)).arrayBuffer());
+      expect(pngSize(iso)).toEqual([1200, 630]);
+      expect(iso.equals(plainPng), `${kind} draws the rows`).toBe(false);
+    }
     // link previews keep their shape: the beach alone
     const card = Buffer.from(await (await root.request(`/img/${ben.code}.png`, shoreHost)).arrayBuffer());
     expect(pngSize(card)).toEqual([1200, 630]);

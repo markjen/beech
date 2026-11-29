@@ -45,16 +45,23 @@ playable sand since 2026-11-27 ("Playable sand: what was built", below).
   link-preview card (`/img/CODE.png`) stays the beach alone at 1200×630.
   The rows are part of the pictures' version (`imageVersion`), since
   changing them changes the picture without a save. The site's `rows-1` …
-  `rows-4` classes give the cards and the flat view their taller shape. The
-  3D views don't show rows yet.
+  `rows-4` classes give the cards and the flat view their taller shape.
+  The 3D views (2026-11-28) draw the rows too, behind the beach and its
+  neighbours, from the same shapes (`sectionPieces` in
+  `server/src/beachImage.ts`; `/img/CODE/iso.png` and
+  `/img/CODE/iso-ocean.png`): the frame grows deeper to fit them at the
+  same scale, with sky above the tallest row, and a row joins its
+  neighbour where the neighbour is linked and has the same type in the
+  same row. A leading sand row shows as scenery sand, as in the flat
+  pictures — the pictures crop the saved sand to the beach itself, so the
+  sculpted sand inland doesn't show in either view.
   Joins are derived in `NeighborView.syncSections` from the shore entries
   (`sectionJoins` in `src/world/sections.ts`), so a culled neighbor still
   joins. The camera can pan inland over the deepest occupied row
   (`CameraController.maxZ`). Ground level is the beach's back height, so
   no apron is needed.
-- **Not yet:** beechshore.com pictures don't draw the rows; the access
-  points are drawn per type (a crossing, a ramp, a gap in a fence) rather
-  than one shared connector.
+- **Not yet:** the access points are drawn per type (a crossing, a ramp, a
+  gap in a fence) rather than one shared connector.
 
 ## Playable sand: what was built (2026-11-27)
 

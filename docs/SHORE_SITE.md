@@ -160,6 +160,22 @@ save, so every picture URL's `?v=` is `imageVersion(save time, pier)`
 (`server/src/shore.ts`): a `p` on the end when it shows, for the beach and
 for each neighbour in the 3D views' key.
 
+**Inland rows** ([INLAND_SECTIONS.md](INLAND_SECTIONS.md)): a beach's rows
+show in every picture. From above (`drawRowsTop`): the flat view and the
+thumbnail grow taller by the rows, drawn under the sand at the same scale
+from the same shapes seen from above; the link-preview card stays the
+beach alone. In the 3D views (`sectionPieces`): the same shapes behind
+the beach and its neighbours, cut into the terrain's 0.5 m bands so they
+paint back to front with everything else — a row joins its neighbour
+where the neighbour is linked and has the same type in the same row — and
+the frame grows deeper to fit them at the same scale, with sky above the
+tallest row. A leading sand row shows as scenery sand in both views: the
+pictures crop the saved sand to the beach itself, so the sculpted sand
+inland doesn't show in either. Parts of the shapes under the ground (the
+slab's sides, down to its bottom) are cut off, so no brown cliff shows
+where the picture's strip ends. Rows are in every picture URL's `?v=`,
+for the beach and for each neighbour in the 3D views' key.
+
 The top-down card is exactly the beach edge to edge: the 32 m beach is
 stretched alongshore to fill the 1200 px width (37.5 px/m alongshore,
 30.7 px/m cross-shore), so there are no pale bands of empty shore

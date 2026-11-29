@@ -1062,6 +1062,10 @@ function drawThings(img: Uint8Array, W: number, H: number, things: Thing[], look
 // Alongshore the picture is mirrored against a literal offshore camera so
 // left and right match the top-down card (facing the sea, left is +x, so
 // the walk-left neighbour is on the picture's left).
+//
+// Inland rows (IsoPanel.sections) are drawn behind each beach from the
+// same shapes as the flat pictures, and the frame grows deeper to fit
+// them — the same row order, at the same scale as the beach.
 
 export interface IsoPanel {
   /** null: untouched shore in this slot */
@@ -1071,6 +1075,14 @@ export interface IsoPanel {
   linked: boolean;
   /** it shows a pier (docs/PIERS.md) */
   pier?: boolean;
+  /**
+   * its inland rows, front row first (docs/INLAND_SECTIONS.md): drawn
+   * behind the beach in the 3D views, from the same shapes as the flat
+   * pictures — the saved sand inland is cropped out of pictures
+   * (decodeSavedBeach), so even a leading sand row shows as scenery sand
+   * here, as it does flat
+   */
+  sections?: string[];
 }
 
 /** which side the isometric camera sits on */
@@ -1095,15 +1107,15 @@ interface IsoCam {
 }
 /** metres of each neighbour shown either side of the centre beach — a sliver, not a slice: the shared beach is the subject */
 const ISO_SHOW = 4;
-/** Fit the frame to the centre beach plus a sliver of each neighbour (fx0..fx1 are the strip's ends, 0/32 with no neighbours). The beach is the subject — the frame does not fit the whole 96 m strip, which reads as a thin diagonal in a void. A side with no neighbour ends at the centre beach, with no filler shore past it. */
-const isoCam = (W: number, H: number, fx0: number, fx1: number, dir: IsoDir): IsoCam => {
+/** Fit the frame to the centre beach plus a sliver of each neighbour (fx0..fx1 are the strip's ends, 0/32 with no neighbours). The beach is the subject — the frame does not fit the whole 96 m strip, which reads as a thin diagonal in a void. A side with no neighbour ends at the centre beach, with no filler shore past it. `depth` is how far inland the ground runs (WORLD, or WORLD plus the rows); `top` is the sky left above the tallest thing standing on it, so a tall row (shops) doesn't clip at the top of the picture. */
+const isoCam = (W: number, H: number, fx0: number, fx1: number, dir: IsoDir, depth = WORLD, top = 1.6): IsoCam => {
   const vx0 = Math.max(fx0, -ISO_SHOW);
   const vx1 = Math.min(fx1, WORLD + ISO_SHOW);
-  const span = vx1 - vx0 + WORLD;
+  const span = vx1 - vx0 + depth;
   const mx = 20;
   const myTop = 80;
   const myBot = 16;
-  const topH = 1.6; // metres of terrain + billboard allowance above sea level
+  const topH = top; // metres of terrain + billboard allowance above sea level
   const s = Math.min((W - 2 * mx) / (span * ISO_A), (H - myTop - myBot) / (span * ISO_B + topH * ISO_Z));
   const A = ISO_A * s;
   const B = ISO_B * s;
@@ -1111,8 +1123,8 @@ const isoCam = (W: number, H: number, fx0: number, fx1: number, dir: IsoDir): Is
   const sgn = dir === 'ocean' ? 1 : -1;
   // centre the ground diamond on the view window; the land view mirrors it alongshore, so a
   // neighbour that is on the left from the sea is on the right from the land
-  const ox = (W + sgn * (vx0 + vx1 + WORLD) * A) / 2;
-  const oy = myTop + topH * C + (sgn > 0 ? WORLD - vx0 : vx1) * B;
+  const ox = (W + sgn * (vx0 + vx1 + depth) * A) / 2;
+  const oy = myTop + topH * C + (sgn > 0 ? depth - vx0 : vx1) * B;
   return { s, A, B, C, ox, oy, sgn };
 };
 /** world (x alongshore, y offshore→land, h height) → screen, y down */
@@ -1121,9 +1133,30 @@ const isoPt = (cam: IsoCam, x: number, y: number, h: number): Pt => [
   cam.oy + cam.sgn * (x - y) * cam.B - h * cam.C,
 ];
 
-/** screen position of a world point in the iso view (for tests); fx0/fx1 are the strip's ends, 0/32 with no neighbours */
-export function isoScreenPoint(W: number, H: number, dir: IsoDir, x: number, y: number, h: number, fx0 = 0, fx1 = WORLD): Pt {
-  return isoPt(isoCam(W, H, fx0, fx1, dir), x, y, h);
+/** screen position of a world point in the iso view (for tests); fx0/fx1 are the strip's ends, 0/32 with no neighbours. `depth`/`top` are the frame's inland depth and sky allowance (isoRowsFrame): WORLD/1.6 with no rows. */
+export function isoScreenPoint(W: number, H: number, dir: IsoDir, x: number, y: number, h: number, fx0 = 0, fx1 = WORLD, depth = WORLD, top = 1.6): Pt {
+  return isoPt(isoCam(W, H, fx0, fx1, dir, depth, top), x, y, h);
+}
+
+/**
+ * The frame a set of inland rows needs in the 3D view: how far inland the
+ * ground runs, and how much sky to leave above the tallest part standing
+ * on the rows, so nothing clips at the top of the picture. `sections` is
+ * one entry per panel shown (the centre beach and its neighbours).
+ */
+export function isoRowsFrame(allSections: (readonly string[] | undefined)[]): { depth: number; top: number } {
+  let depth = WORLD;
+  let top = 1.6;
+  for (const sections of allSections) {
+    if (!sections?.length) continue;
+    depth = Math.max(depth, WORLD + sections.length * SECTION.depth);
+    for (const type of sections) {
+      for (const [, g] of sectionGeometry(type, false, false, 1)) {
+        for (let v = 1; v < g.P.length; v += 3) top = Math.max(top, g.P[v]);
+      }
+    }
+  }
+  return { depth, top };
 }
 
 interface Panel {
@@ -1136,6 +1169,10 @@ interface Panel {
   start: number;
   things: Thing[];
   pier?: boolean;
+  /** it is linked to the centre beach (the flag lives on the neighbour panel) */
+  linked?: boolean;
+  /** its inland rows, front row first (docs/INLAND_SECTIONS.md) */
+  sections?: string[];
 }
 
 const deltaAt = (delta: Float32Array, nx: number, ny: number, dx: number, dy: number, x: number, y: number): number => {
@@ -1234,13 +1271,15 @@ export function renderIsoBeach(
   dir: IsoDir,
 ): Uint8Array {
   const { width: W, height: H } = opts;
-  const panels: Panel[] = [{ ...toPanel(center.sand, center.location, 0), pier: center.pier }];
+  const panels: Panel[] = [{ ...toPanel(center.sand, center.location, 0), pier: center.pier, linked: center.linked, sections: center.sections }];
   // facing the sea, left is world +x (the game, and the top-down card)
-  if (left) panels.push({ ...toPanel(left.sand, left.location, left.linked ? WORLD : WORLD + ISO_GAP), pier: left.pier });
-  if (right) panels.push({ ...toPanel(right.sand, right.location, right.linked ? -WORLD : -(WORLD + ISO_GAP)), pier: right.pier });
+  if (left) panels.push({ ...toPanel(left.sand, left.location, left.linked ? WORLD : WORLD + ISO_GAP), pier: left.pier, linked: left.linked, sections: left.sections });
+  if (right) panels.push({ ...toPanel(right.sand, right.location, right.linked ? -WORLD : -(WORLD + ISO_GAP)), pier: right.pier, linked: right.linked, sections: right.sections });
   const fx0 = Math.min(...panels.map((p) => p.start));
   const fx1 = Math.max(...panels.map((p) => p.start + WORLD));
-  const cam = isoCam(W, H, fx0, fx1, dir);
+  // the rows run inland past the beach, so the ground — and the frame — runs deeper, with sky above the tallest row
+  const frame = isoRowsFrame(panels.map((p) => p.sections));
+  const cam = isoCam(W, H, fx0, fx1, dir, frame.depth, frame.top);
   const out = new Uint8Array(W * H * 3);
   // billboards are drawn at the ground scale, so things read at the same
   // size relative to the beach whatever the frame fits (13 px/m at least,
@@ -1274,9 +1313,9 @@ export function renderIsoBeach(
     return { h: restHeight(x, y), d: 0, look: panels[0].look };
   };
 
-  // heights on the grid, over exactly the beaches present
+  // heights on the grid, over exactly the beaches present — and their rows, where they have any
   const cols = Math.round((fx1 - fx0) / ISO_CELL);
-  const rows = Math.round(WORLD / ISO_CELL);
+  const rows = Math.round(frame.depth / ISO_CELL);
   const hn = new Float32Array((cols + 1) * (rows + 1));
   for (let j = 0; j <= rows; j++) {
     const y = j * ISO_CELL;
@@ -1316,6 +1355,9 @@ export function renderIsoBeach(
       piers.set(k, at);
     }
   }
+
+  // the inland rows, cut into the same bands so they paint in the same order
+  const secPieces = sectionPieces(panels, rows);
 
   // painter's order: far rows first, then across the row. From the sea the
   // far side is the land (high y) and the row runs low x to high x; from
@@ -1427,6 +1469,15 @@ export function renderIsoBeach(
       const pp = piers.get(j * cols + i);
       if (pp) for (const { piece, shift } of pp) drawPierPiece(out, W, H, cam, piece, shift);
     }
+    // the rows in this band, after its ground: a tall part never covers nearer ground in front of it
+    const sp = secPieces.get(j);
+    if (sp)
+      for (const piece of sp) {
+        const pa = isoPt(cam, piece.a[0], piece.a[1], piece.a[2]);
+        const pb = isoPt(cam, piece.b[0], piece.b[1], piece.b[2]);
+        const pc = isoPt(cam, piece.c[0], piece.c[1], piece.c[2]);
+        fillTri(out, W, H, pa[0], pa[1], pb[0], pb[1], pc[0], pc[1], to8(piece.color[0]), to8(piece.color[1]), to8(piece.color[2]));
+      }
   }
   return out;
 }
@@ -1613,13 +1664,13 @@ function drawIsoThing(img: Uint8Array, W: number, H: number, pl: { t: Thing; bx:
 
 /** One beach's saved bytes (or null: untouched) plus its neighbours → an isometric PNG. */
 export function beachIsoPng(
-  center: { bytes: Uint8Array | null; location?: string | null; pier?: boolean },
-  left: { bytes: Uint8Array | null; location?: string | null; linked: boolean; pier?: boolean } | null,
-  right: { bytes: Uint8Array | null; location?: string | null; linked: boolean; pier?: boolean } | null,
+  center: { bytes: Uint8Array | null; location?: string | null; pier?: boolean; sections?: string[] },
+  left: { bytes: Uint8Array | null; location?: string | null; linked: boolean; pier?: boolean; sections?: string[] } | null,
+  right: { bytes: Uint8Array | null; location?: string | null; linked: boolean; pier?: boolean; sections?: string[] } | null,
   opts: ImageOptions,
   dir: IsoDir,
 ): Buffer {
-  const dec = (b: { bytes: Uint8Array | null; location?: string | null; linked?: boolean; pier?: boolean } | null): IsoPanel | null => {
+  const dec = (b: { bytes: Uint8Array | null; location?: string | null; linked?: boolean; pier?: boolean; sections?: string[] } | null): IsoPanel | null => {
     if (!b) return null;
     let sand: SavedSand | null = null;
     if (b.bytes) {
@@ -1629,7 +1680,7 @@ export function beachIsoPng(
         sand = null;
       }
     }
-    return { sand, location: b.location, linked: b.linked ?? false, pier: b.pier };
+    return { sand, location: b.location, linked: b.linked ?? false, pier: b.pier, sections: b.sections };
   };
   const c = dec(center);
   return encodePng(renderIsoBeach(c ?? { sand: null, linked: false }, dec(left), dec(right), opts, dir), opts.width, opts.height);
@@ -1924,4 +1975,113 @@ function drawPierPiece(img: Uint8Array, W: number, H: number, cam: IsoCam, pc: P
   const xFace = ocean ? xb : xa;
   if (Math.abs(xFace - (ocean ? gx1 : gx0)) < 1e-6) face([P(xFace, ya, ba), P(xFace, yb, bb), P(xFace, yb, tb), P(xFace, ya, ta)], 0.7);
   face([P(xa, ya, ta), P(xb, ya, ta), P(xb, yb, tb), P(xa, yb, tb)], 1);
+}
+
+type Pt3 = [number, number, number];
+
+/** one triangle of a row's shapes, clipped to a y-band (x alongshore, y inland, h height) */
+interface SectionPiece {
+  a: Pt3;
+  b: Pt3;
+  c: Pt3;
+  color: RGB;
+  /** far (high y) first within a band, then low first, so a slab's underside never covers its top */
+  cy: number;
+  mh: number;
+}
+
+/** clip a polygon to one side of a plane on one coordinate: keep the points with coords[axis] >= bound (or <= bound), interpolating the rest */
+function clipSide(poly: Pt3[], axis: 0 | 1 | 2, bound: number, keepAbove: boolean): Pt3[] {
+  const next: Pt3[] = [];
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i];
+    const q = poly[(i + 1) % poly.length];
+    const pin = keepAbove ? p[axis] >= bound : p[axis] <= bound;
+    const qin = keepAbove ? q[axis] >= bound : q[axis] <= bound;
+    if (pin) next.push(p);
+    if (pin !== qin) {
+      const t = (bound - p[axis]) / (q[axis] - p[axis]);
+      next.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t]);
+    }
+  }
+  return next;
+}
+
+/** clip a triangle to one y-band: a convex polygon of 3–4 points, or null when it misses the band */
+function clipToBand(tri: Pt3[], lo: number, hi: number): Pt3[] | null {
+  const poly = clipSide(clipSide(tri, 1, lo, true), 1, hi, false);
+  return poly.length >= 3 ? poly : null;
+}
+
+/**
+ * The inland rows as triangles, cut into the isometric grid's y-bands so
+ * each piece paints with its band, back to front — the same painter's
+ * order as the piers, but by band rather than by cell: a row's slab is
+ * 32 m wide, so cutting it into 0.5 m cells would be thousands of
+ * slivers. The shapes are the app's own (sectionGeometry, as the flat
+ * pictures use them, seed 1 like drawRowsTop). Joins follow the game: a
+ * row joins the neighbour on a side when that neighbour is linked and has
+ * the same type in the same row (the link flag lives on the neighbour
+ * panel). Parts under the ground — the slab's sides, down to its bottom —
+ * are cut off: in the game the flat ground next door buries them, so
+ * they are never seen, and here they would stand as a brown cliff where
+ * the picture's strip ends.
+ */
+function sectionPieces(panels: Panel[], rows: number): Map<number, SectionPiece[]> {
+  const out = new Map<number, SectionPiece[]>();
+  const HALF = WORLD / 2;
+  /** the panel on `p`'s -x side / +x side, if any */
+  const negOf = (p: Panel): Panel | null =>
+    panels.filter((q) => q.start + WORLD <= p.start + 1e-6).sort((a, b) => b.start - a.start)[0] ?? null;
+  const posOf = (p: Panel): Panel | null =>
+    panels.filter((q) => q.start >= p.start + WORLD - 1e-6).sort((a, b) => a.start - b.start)[0] ?? null;
+  /** the link between two panels: the flag lives on the neighbour panel */
+  const linkedTo = (p: Panel, q: Panel | null): boolean => !!q && (p.start === 0 ? !!q.linked : !!p.linked);
+  for (const p of panels) {
+    const sections = p.sections;
+    if (!sections?.length) continue;
+    const neg = negOf(p);
+    const pos = posOf(p);
+    sections.forEach((type, i) => {
+      const y0 = WORLD + i * SECTION.depth;
+      const joinNeg = linkedTo(p, neg) && neg?.sections?.[i] === type;
+      const joinPos = linkedTo(p, pos) && pos?.sections?.[i] === type;
+      for (const [key, g] of sectionGeometry(type, joinNeg, joinPos, 1)) {
+        const c = colorOf(key);
+        for (let t = 0; t + 2 < g.I.length; t += 3) {
+          const vs = [g.I[t], g.I[t + 1], g.I[t + 2]].map(
+            (vi) => [p.start + HALF + g.P[vi * 3], y0 + g.P[vi * 3 + 2], g.P[vi * 3 + 1]] as Pt3,
+          );
+          // the slab's sides drop to its bottom, well under the ground:
+          // in the game the flat ground next door buries them, so they
+          // are never seen — cut them off here, or they stand as a brown
+          // cliff where the picture's strip ends
+          const above = clipSide(vs, 2, SECTION.ground, true);
+          if (above.length < 3) continue;
+          // shade by the triangle's highest point, like the flat pictures
+          const mh = Math.max(above[0][2], above[1][2], above[2][2]);
+          const lift = Math.max(0, Math.min(1, (mh - SECTION.ground) / 4));
+          const shade = 0.88 + 0.24 * lift;
+          const color: RGB = [c[0] * shade, c[1] * shade, c[2] * shade];
+          const yMin = Math.min(...above.map((v) => v[1]));
+          const yMax = Math.max(...above.map((v) => v[1]));
+          const j0 = Math.max(0, Math.floor(yMin / ISO_CELL));
+          const j1 = Math.min(rows - 1, Math.floor((yMax - 1e-9) / ISO_CELL));
+          for (let j = j0; j <= j1; j++) {
+            const poly = clipToBand(above, j * ISO_CELL, (j + 1) * ISO_CELL);
+            if (!poly) continue;
+            for (let k = 1; k + 1 < poly.length; k++) {
+              const tri: [Pt3, Pt3, Pt3] = [poly[0], poly[k], poly[k + 1]];
+              const cy = (tri[0][1] + tri[1][1] + tri[2][1]) / 3;
+              const list = out.get(j) ?? [];
+              list.push({ a: tri[0], b: tri[1], c: tri[2], color, cy, mh });
+              out.set(j, list);
+            }
+          }
+        }
+      }
+    });
+  }
+  for (const list of out.values()) list.sort((a, b) => b.cy - a.cy || a.mh - b.mh);
+  return out;
 }

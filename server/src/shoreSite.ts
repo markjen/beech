@@ -324,14 +324,15 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
     if (rows[0] && (await caughtUp(rows[0].id))) rows = await read();
     const row = rows[0];
     if (!row) return c.text('no such beach on the shore', 404);
-    const inland = kind === 'thumb' || kind === 'plan' ? row.sections?.split(',') ?? [] : [];
+    const inland = kind === 'card' ? [] : row.sections?.split(',') ?? [];
     const v = imageVersion(row.updated_at, row.pier, row.version, inland);
     // The 3D views also show the beaches either side, so their cache key
     // carries their save times too: a neighbour rebuilding changes the
-    // picture even though this beach did not.
+    // picture even though this beach did not. Their rows are in the key
+    // as well, since a neighbour's new row changes the picture too.
     let version = v;
-    let left: { bytes: Uint8Array; location: string | null; linked: boolean; pier: boolean } | null = null;
-    let right: { bytes: Uint8Array; location: string | null; linked: boolean; pier: boolean } | null = null;
+    let left: { bytes: Uint8Array; location: string | null; linked: boolean; pier: boolean; sections?: string[] } | null = null;
+    let right: { bytes: Uint8Array; location: string | null; linked: boolean; pier: boolean; sections?: string[] } | null = null;
     if (kind === 'iso' || kind === 'iso-ocean') {
       const { left: wl, right: wr } = await graph.walk(row, ['left', 'right'], 1, new Set([row.id]), isPublic);
       const fetchOne = async (s: Step | undefined) => {
@@ -339,12 +340,14 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
         await caughtUp(s.id);
         const r = await db.query<NodeRow & { sand: unknown }>(`SELECT ${NODE}, b.sand FROM ${BEACH} WHERE b.code = $1 AND ${PUBLIC}`, [s.code]);
         if (!r[0]) return null; // walked past it, or it went private since
+        const sections = r[0].sections?.split(',') ?? [];
         return {
           bytes: toBytes(r[0].sand),
           location: r[0].location,
           linked: s.linked,
           pier: !!r[0].pier,
-          version: imageVersion(r[0].updated_at, r[0].pier, r[0].version),
+          sections,
+          version: imageVersion(r[0].updated_at, r[0].pier, r[0].version, sections),
         };
       };
       const l = await fetchOne(wl[0]);
@@ -364,9 +367,9 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
       const t0 = Date.now();
       png =
         kind === 'iso'
-          ? beachIsoPng({ bytes: toBytes(row.sand), location: row.location, pier: !!row.pier }, left, right, CARD, 'land')
+          ? beachIsoPng({ bytes: toBytes(row.sand), location: row.location, pier: !!row.pier, sections: inland }, left, right, CARD, 'land')
           : kind === 'iso-ocean'
-            ? beachIsoPng({ bytes: toBytes(row.sand), location: row.location, pier: !!row.pier }, left, right, CARD, 'ocean')
+            ? beachIsoPng({ bytes: toBytes(row.sand), location: row.location, pier: !!row.pier, sections: inland }, left, right, CARD, 'ocean')
             : beachPng(toBytes(row.sand), { ...(kind === 'thumb' ? THUMB : CARD), location: row.location, pier: !!row.pier, sections: inland });
       remember(key, png);
       logEvent('shore_image', { kind, ms: Date.now() - t0, bytes: png.length });
@@ -1019,8 +1022,8 @@ ${
     const thumbHref = href(imgPath(b, 'thumb'));
     // the flat view with the inland rows under the beach (the card stays the link preview)
     const planHref = b.sections?.length ? href(imgPath(b, 'plan')) : cardHref;
-    // the same version the image route works out: each beach's save time and pier
-    const isoVersion = `${imageVersion(b.updatedAt, b.pier, b.version)}.${left[0] ? imageVersion(left[0].updatedAt, left[0].pier, left[0].version) : 0}.${right[0] ? imageVersion(right[0].updatedAt, right[0].pier, right[0].version) : 0}`;
+    // the same version the image route works out: each beach's save time, pier, and rows
+    const isoVersion = `${imageVersion(b.updatedAt, b.pier, b.version, b.sections)}.${left[0] ? imageVersion(left[0].updatedAt, left[0].pier, left[0].version, left[0].sections) : 0}.${right[0] ? imageVersion(right[0].updatedAt, right[0].pier, right[0].version, right[0].sections) : 0}`;
     const isoHref = href(`/img/${b.code}/iso.png?v=${isoVersion}`);
     const oceanHref = href(`/img/${b.code}/iso-ocean.png?v=${isoVersion}`);
     const n = now();
