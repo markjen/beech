@@ -169,6 +169,16 @@ export const BRUSH = {
    * A quick tap never travels that far, so it still digs a dab as before.
    */
   levelDrag: 0.5,
+  /**
+   * hold-and-drag levelling: how long the pointer must sit effectively
+   * still (below moveSpeed) on one spot before a levelling stroke resumes
+   * moving its target elevation. While the pointer is dragging, the stroke
+   * only levels to the last established elevation — it never advances it,
+   * however long the drag lasts. A pause of this long on one spot, and the
+   * target starts moving again at the normal rate, with the whole levelled
+   * section following it together.
+   */
+  levelPause: 0.2,
   /** minimum world radius in grid cells; zoom-in is limited so the brush never goes below this */
   minCells: 2.0,
   /** maximum world radius (m) on the sand; past full zoom-out the brush stops growing on the sand */

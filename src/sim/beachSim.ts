@@ -159,10 +159,18 @@ export class BeachSim {
     anchorY: number;
     /** true once the stroke has left the hold point and is levelling */
     leveling: boolean;
-    /** the elevation (m) the dragged section is levelled to; it keeps moving
-     * in the tool's direction while the stroke is held, and every cell
-     * levelled so far follows it together */
+    /** the elevation (m) the dragged section is levelled to; it only moves
+     * while the pointer is paused on one spot (see `still`), and every
+     * cell levelled so far follows it together */
     target: number;
+    /**
+     * seconds the pointer has been effectively still (below
+     * BRUSH.moveSpeed) without moving. Unlike `hold` it resets to zero
+     * the moment the pointer moves, so a fresh pause on a new spot needs
+     * a full BRUSH.levelPause dwell before a levelling stroke resumes
+     * advancing its target.
+     */
+    still: number;
     /** cells levelled during this stroke (drag phase): they follow `target` */
     leveled: Set<number>;
   } | null = null;
@@ -1156,6 +1164,7 @@ export class BeachSim {
       anchorY: y,
       leveling: false,
       target: NaN,
+      still: 0,
       leveled: new Set(),
     };
   }
@@ -1304,6 +1313,11 @@ export class BeachSim {
     const speed = dist / dt;
     if (speed < BRUSH.moveSpeed) st.hold += dt;
     else st.hold = Math.max(0, st.hold - dt * 3);
+    // A pause is stricter than a hold: any real movement restarts the
+    // dwell from zero, so creeping the pointer along never counts as
+    // pausing on a spot.
+    if (speed < BRUSH.moveSpeed) st.still += dt;
+    else st.still = 0;
     if (dist > 1e-6) {
       st.dirX = st.dirX * 0.5 + (dxm / dist) * 0.5;
       st.dirY = st.dirY * 0.5 + (dym / dist) * 0.5;
@@ -1320,9 +1334,12 @@ export class BeachSim {
     // brush works in place as before, and the elevation it reaches there
     // becomes the stroke's target. Once the brush travels far enough, the
     // stroke paints the dragged path level with that target instead of
-    // digging/building further — and while the stroke is held, the target
-    // keeps moving in the tool's direction at the normal rate, with the
-    // whole levelled section following it together.
+    // digging/building further — and while the brush is dragging, the
+    // target stays exactly where it was: dragging never advances it, so a
+    // long drag can't run away down (or up). Only when the pointer stops
+    // on one spot for BRUSH.levelPause does the target start moving again
+    // in the tool's direction at the normal rate, with the whole levelled
+    // section following it together.
     if ((st.mode === 'dig' || st.mode === 'pile') && !st.leveling) {
       const moved = Math.hypot(st.x - st.anchorX, st.y - st.anchorY);
       if (moved > st.r * BRUSH.levelDrag) {
@@ -1332,7 +1349,7 @@ export class BeachSim {
         st.target = this.sandAt(st.anchorX, st.anchorY);
       }
     }
-    if (st.leveling) {
+    if (st.leveling && st.still >= BRUSH.levelPause) {
       const delta = (st.mode === 'dig' ? -rate * dt : rate * dt);
       st.target += delta;
       this.shiftLeveled(st, delta);

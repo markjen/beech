@@ -359,13 +359,16 @@ accepted the repo's default branch, so the deploy job ran only there.
 
 Holding the dig or build tool in one spot works as before and sets the
 stroke's target elevation; dragging then paints the path level with that
-target instead of digging or piling further, and holding longer while
-dragging moves the whole stroke up or down together at the normal rate.
-A quick tap still digs a dab. Implemented in `BeachSim.applyBrush`
-(`src/sim/beachSim.ts`), so it covers mouse, touch and gamepad, the live
-beach and neighbouring beaches, with no change to the brush protocol
-(same start/move/end/cancel) or undo. Flatten, smooth, bulldozer and
-vacuum are unchanged. Tests in `tests/dragLevel.test.ts`.
+target instead of digging or piling further, and dragging never moves the
+target — a long drag stays at the elevation established at the hold
+point. Only when the pointer stops and pauses on one spot for
+BRUSH.levelPause (0.2 s) does the target start moving again, with the
+whole levelled section following it together. A quick tap still digs a
+dab. Implemented in `BeachSim.applyBrush` (`src/sim/beachSim.ts`), so
+it covers mouse, touch and gamepad, the live beach and neighbouring
+beaches, with no change to the brush protocol (same start/move/end/
+cancel) or undo. Flatten, smooth, bulldozer and vacuum are unchanged.
+Tests in `tests/dragLevel.test.ts`.
 
 ## More state machines and proofs (2026-11-28)
 
