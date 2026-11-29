@@ -1197,6 +1197,21 @@ const MIGRATIONS: string[] = [
   CREATE UNIQUE INDEX inventory_one_unique ON inventory (item_id)
     WHERE item_id IN ('nautilus') AND quantity > 0;
   `,
+  // 52: One saving device per beach (docs/LIVE_SIM.md, "Live beaches, next").
+  // The save lease: which instance (a random per-tab id the app makes at
+  // start) may save this beach's sand, and when that right lapses. One row
+  // per beach; a beach with no row has no lease, and a save from a device
+  // that sends a holder takes it (see liveBeach.ts). The owner's /here
+  // heartbeat renews it; the app gives it up when it leaves the beach.
+  // Old apps send no holder and never touch this table: their saves still
+  // go through the edit token (server/src/app.ts, saveBeach).
+  `
+  CREATE TABLE sim_lease (
+    beach_id UUID PRIMARY KEY REFERENCES beach(id) ON DELETE CASCADE,
+    holder TEXT NOT NULL,
+    expires_at BIGINT NOT NULL
+  );
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

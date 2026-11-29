@@ -161,11 +161,6 @@ picked up.
   the beach's own grid deeper). **Do not start until Mark decides what
   happens to non-sand rows players already own or placed** (trade-in
   value, refund, or auto-return to the bag).
-- [ ] **Live beaches, next**: SSE instead of polling if the 5 s polls show up in
-  Cloud Run costs; one
-  saving device per owner (a lease) if two devices fighting shows up
-  **(model first: extend `specs/tla/BeachEditing.tla`)**. See
-  [LIVE_SIM.md](LIVE_SIM.md).
 - [ ] **Sandcastle designs on the server (model first)**: save a designed
   castle to the server so it follows the player across devices (the v1
   builder keeps it on the device only). New state the server keeps → a new

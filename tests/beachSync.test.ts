@@ -139,3 +139,86 @@ describe('BeachSync fencing', () => {
     expect(calls.some((c) => c.method === 'GET' && c.url.endsWith(SAND))).toBe(true);
   });
 });
+
+describe('BeachSync save lease', () => {
+  const LEASE = '/api/beaches/mine/b1/lease';
+  const LIVE = '/api/beaches/B1/live';
+
+  it('binding takes the beach\'s lease, and a save sends the holder', async () => {
+    const { account, store, sync } = await setup();
+    expect(calls.some((c) => c.method === 'POST' && c.url.endsWith(LEASE))).toBe(true);
+    const take = calls.find((c) => c.method === 'POST' && c.url.endsWith(LEASE))!;
+    expect(take.headers['x-lease-holder']).toBe(account.leaseHolder);
+    // the stub server has no lease endpoint (404): binding carries on, unfenced
+    expect(sync.fenced).toBe(false);
+    handler = (url, init) => {
+      if (url.endsWith(SAND) && init.method === 'PUT') return jsonRes(200, { version: 1, updatedAt: 1, epoch: 0 });
+      return jsonRes(404, { error: 'no handler' });
+    };
+    sync.markDirty(1e9);
+    await sync.flush();
+    const put = calls.find((c) => c.method === 'PUT')!;
+    expect(put.headers['x-lease-holder']).toBe(account.leaseHolder);
+    expect(store.fenced).toBe(false);
+  });
+
+  it('a refused take on bind leaves the beach viewing, and a lease refusal on save fences', async () => {
+    const account = new Account();
+    account.user = { id: 'u1', name: 'Ana' };
+    const store = new BeachStore(grid, rest, beachBackend(account, { saveLocal: false }));
+    store.canSave = () => !!account.user;
+    const sync = new BeachSync(account, store, host);
+    handler = (url, init) => {
+      if (url.endsWith(LEASE) && init.method === 'POST') return jsonRes(409, { error: 'lease' });
+      if (url.endsWith(SAND) && (init.method ?? 'GET') === 'GET') return jsonRes(404, { error: 'no saved beach yet' });
+      return jsonRes(404, { error: 'no handler' });
+    };
+    await sync.bind({ id: 'b1', code: 'B1', owned: true });
+    expect(sync.fenced).toBe(true);
+    expect(sync.state).toBe('fenced');
+
+    // taking over force-takes the lease, then claims the token and reloads
+    let forced: unknown;
+    handler = (url, init) => {
+      if (url.endsWith(LEASE) && init.method === 'POST') {
+        forced = JSON.parse(String(init.body ?? '{}')).force;
+        return jsonRes(200, { ok: true, expiresAt: 1 });
+      }
+      if (url.endsWith('/api/edit-session')) return jsonRes(200, { token: 'tok-2' });
+      if (url.endsWith(SAND) && init.method === 'GET') return jsonRes(404, { error: 'no saved beach yet' });
+      if (url.endsWith(SAND) && init.method === 'PUT') return jsonRes(200, { version: 2, updatedAt: 123, epoch: 0 });
+      return jsonRes(404, { error: 'no handler' });
+    };
+    await sync.takeOver();
+    expect(forced).toBe(true);
+    expect(account.editToken).toBe('tok-2');
+    expect(sync.fenced).toBe(false);
+    sync.markDirty(1e9);
+    await sync.flush();
+    const put = calls.filter((c) => c.method === 'PUT').at(-1)!;
+    expect(put.headers['x-lease-holder']).toBe(account.leaseHolder);
+  });
+
+  it('a viewer polls the holder\'s saves and takes the lease when the holder goes quiet', async () => {
+    const { account, sync } = await setup();
+    handler = (url, init) => {
+      if (url.endsWith(SAND) && init.method === 'PUT') return jsonRes(409, { error: 'lease' });
+      return jsonRes(404, { error: 'no handler' });
+    };
+    sync.markDirty(1e9);
+    await sync.flush();
+    expect(sync.fenced).toBe(true);
+    // the holder is quiet now: the poll takes the lease back and editing resumes
+    handler = (url, init) => {
+      if (url.endsWith(LIVE)) return jsonRes(200, { version: 1, live: false });
+      if (url.endsWith(LEASE) && init.method === 'POST') return jsonRes(200, { ok: true, expiresAt: 1 });
+      if (url.endsWith(SAND) && init.method === 'GET') return jsonRes(404, { error: 'no saved beach yet' });
+      return jsonRes(404, { error: 'no handler' });
+    };
+    await sync.pollViewer();
+    expect(calls.some((c) => c.url.endsWith(LIVE))).toBe(true);
+    expect(calls.some((c) => c.method === 'POST' && c.url.endsWith(LEASE))).toBe(true);
+    expect(sync.fenced).toBe(false);
+    expect(account.leaseHolder).toBeTruthy();
+  });
+});

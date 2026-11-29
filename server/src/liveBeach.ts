@@ -64,6 +64,56 @@ export function liveConfig(env: Record<string, string | undefined> = process.env
 export const HERE_MS = 45000;
 /** how long a viewer's read or poll counts as someone watching (they poll every 5 s) */
 export const VIEW_MS = 15000;
+/**
+ * How long a save lease lasts without a renewal (docs/LIVE_SIM.md). The
+ * /here heartbeat beats every 20 s and every save renews it, so 60 s
+ * survives two missed beats; a crashed holder's lease then lapses on its
+ * own and another device can take the beach.
+ */
+export const LEASE_TTL_MS = 60000;
+
+/**
+ * Take a beach's save lease (POST /beaches/mine/:id/lease): grant it when
+ * there is none, when it lapsed, or when this holder already has it; a
+ * forced take steals a live one. One statement, so two takes at once
+ * cannot both win: the loser gets no row back. The caller holds the
+ * player's lock (as Claim does for the edit token), so a take cannot land
+ * between a save's lease check and its write.
+ */
+export async function takeLease(
+  q: Db,
+  beachId: string,
+  holder: string,
+  force: boolean,
+  now: number,
+): Promise<{ ok: true; expiresAt: number } | { ok: false }> {
+  const rows = await q.query<{ expires_at: string }>(
+    `INSERT INTO sim_lease (beach_id, holder, expires_at) VALUES ($1, $2, $3)
+     ON CONFLICT (beach_id) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at
+     WHERE sim_lease.holder = $2 OR sim_lease.expires_at <= $4 OR $5::boolean
+     RETURNING expires_at`,
+    [beachId, holder, now + LEASE_TTL_MS, now, force],
+  );
+  if (!rows[0]) return { ok: false };
+  return { ok: true, expiresAt: Number(rows[0].expires_at) };
+}
+
+/** Give a beach's save lease up (DELETE .../lease): only its holder can. */
+export async function giveUpLease(q: Db, beachId: string, holder: string): Promise<void> {
+  await q.query('DELETE FROM sim_lease WHERE beach_id = $1 AND holder = $2', [beachId, holder]);
+}
+
+/**
+ * The save's lease check is the same one statement as a take (force off):
+ * a save renews the lease its holder holds, takes it when it is free, and
+ * is refused when another device holds it live. One statement, so the
+ * check and the claim cannot be split by another device's take — the
+ * loser's WHERE sees the winner's row (specs/tla/BeachEditing.tla,
+ * SaveAtomic). The save runs it inside its transaction, which holds the
+ * player's lock, so a forced take (which takes the same lock) cannot land
+ * between the check and the write either. Use {@link takeLease} with
+ * `force: false` for a save.
+ */
 /** "while you were away" events are kept this long */
 const EVENTS_KEPT_MS = 30 * 86400000;
 export const TIDE_CHECKPOINT_NAME = 'Before the tide';
@@ -222,15 +272,30 @@ export function createLiveBeaches(db: Db, now: () => number, cfg: LiveConfig = l
      * The owner's app has the beach open: no catch-ups for a while. Returns
      * its epoch (the app reloads if that moved on) and whether anyone else is
      * watching (then the app saves every few seconds, so they see it live).
+     * With a holder, the beat also renews the lease that holder holds, or
+     * takes it when it is free — and says whether this holder holds it now,
+     * so a device that lost the lease learns it here, not on its next save.
      */
-    async here(beachId: string): Promise<{ epoch: number; watched: boolean } | null> {
+    async here(beachId: string, holder?: string): Promise<{ epoch: number; watched: boolean; leased?: boolean } | null> {
       const t = now();
       const rows = await db.query<{ epoch: number; viewed_until: string | null }>(
         'UPDATE beach SET here_until = $2 WHERE id = $1 RETURNING epoch, viewed_until',
         [beachId, t + HERE_MS],
       );
       if (!rows[0]) return null;
-      return { epoch: Number(rows[0].epoch), watched: rows[0].viewed_until !== null && Number(rows[0].viewed_until) > t };
+      let leased: boolean | undefined;
+      if (holder) {
+        const renewed = await db.query(
+          'UPDATE sim_lease SET expires_at = $3 WHERE beach_id = $1 AND holder = $2 AND expires_at > $4 RETURNING expires_at',
+          [beachId, holder, t + LEASE_TTL_MS, t],
+        );
+        leased = renewed.length > 0 || (await takeLease(db, beachId, holder, false, t)).ok;
+      }
+      return {
+        epoch: Number(rows[0].epoch),
+        watched: rows[0].viewed_until !== null && Number(rows[0].viewed_until) > t,
+        ...(leased === undefined ? {} : { leased }),
+      };
     },
     /** Someone other than the owner is looking at this beach. */
     async viewed(beachId: string): Promise<void> {

@@ -73,13 +73,27 @@ snapshots avoids the whole problem.
 
 - **One authority per beach: a lease.** A beach can be open on several of
   the owner's devices at once (MULTI_BEACH.md), so the server hands out a
-  lease: `sim_lease(beach_id, holder, expires_at)`, 30 s, renewed by a
-  heartbeat every 10 s. Only the holder saves sand. Another device of the
-  owner's is a viewer until the lease lapses, then takes it.
-  - The device you're **touching** should win: a stroke on a device that
-    isn't the holder asks for the lease (`force`), and the old holder drops to
-    viewer on its next heartbeat. Its unsaved strokes are lost; that's why the
-    holder saves soon after each stroke already.
+  lease: `sim_lease(beach_id, holder, expires_at)`, 60 s, renewed by the
+  `/here` heartbeat every 20 s (60 s, not the 30 s this page first said:
+  the beat is every 20 s, so a 30 s lease would lapse on one missed beat).
+  Only the holder saves sand. The lease is per beach, so two devices can
+  each save a different beach at the same time. A save from a device that
+  does not hold the beach's live lease is refused with 409 `lease`; a save
+  when the lease is free takes it (a device whose lease lapsed while it was
+  away resumes by saving), and every save renews it.
+  - Taking over is **explicit, not on every stroke.** A stroke on a device
+    that isn't the holder does not steal the lease (a stray touch shouldn't
+    steal mid-stroke): the app shows a "Take over editing" banner, and
+    only that button asks for the lease with `force`. The old holder drops
+    to viewer on its next heartbeat (`leased: false`) or its next save
+    (409 `lease`). Its unsaved strokes are lost; that's why the holder
+    saves soon after each stroke already.
+  - An old app sends no lease holder at all: its saves still go through
+    the edit token, exactly as before (no token → 426, stale token →
+    409 `fenced`). So an old app holding the current token can still save
+    over a leased beach — the server can't tell it from the holder's own
+    old tab. Acceptable: the token still fences stale tabs, and old apps
+    are already told to reload (backlog "Reload stale tabs").
 - **Saves get more frequent** while anyone else is watching: every 5 s
   (instead of 90 s) when the server says the beach has viewers (the heartbeat
   reply carries a viewer count). Alone, keep today's rhythm.
@@ -115,13 +129,14 @@ it always runs inside the read, before the beach is sent. No
 don't carry sand, and each beach's sand is fetched (and so caught up) on its
 own read.
 
-**The owner's app holds it off (as built, instead of L5's lease for now).**
-While the owner's app shows the beach it posts `/here` every 20 s; the
-server skips catch-ups for 45 s after each. The app saves when it goes to
-the background (as before), which sets `simulated_until`. Coming back after
-more than 10 minutes, it reloads the beach (and so gets the catch-up)
-rather than carry on from what it had. A heartbeat reply with a newer epoch
-also makes it reload.
+**The owner's app holds it off (as built).** While the owner's app shows
+the beach it posts `/here` every 20 s; the server skips catch-ups for 45 s
+after each, and the same beat renews the beach's save lease (section 2),
+so the open beach is both the authority and never caught up under.
+The app saves when it goes to the background (as before), which sets
+`simulated_until`. Coming back after more than 10 minutes, it reloads the
+beach (and so gets the catch-up) rather than carry on from what it had. A
+heartbeat reply with a newer epoch also makes it reload.
 
 The `epoch` bump does what it does for a restore today: an owner device that
 still holds older sand gets 409 `restored` on its next save and reloads. So
@@ -330,9 +345,13 @@ heartbeat reply carries `watched`, and the owner's app then saves every
 5 s. Viewers poll `GET /api/beaches/:code/live` (`{ version, live }`) for
 the beach in front of them: every 5 s while its owner is on it, every 30 s
 otherwise, and refetch on a new version. The new sand eases in over the old
-over 1 s, and moved things glide to their new places. No separate lease: the owner's `/here` heartbeat
-(section 3) does that job, and two of the owner's own devices still both
-save (last write wins, as before).
+over 1 s, and moved things glide to their new places. The save lease
+(section 2) is in, so two of the owner's own devices no longer both
+save the same beach: the one without the lease is a viewer, and its
+viewer poll takes the lease when the holder goes quiet (no beat for a
+while) and editing resumes there. A device that loses the lease drops to
+viewing and must not silently overwrite — its next save is refused
+with 409 `lease`.
 
 - **Transport:** start with polling, then SSE.
   - **First:** viewers of a beach whose lease is live poll
@@ -342,7 +361,9 @@ save (last write wins, as before).
     requests (up to 60 min; the client reconnects). Because instances don't
     share memory, a save notifies other instances with Postgres
     `LISTEN/NOTIFY` on `beach_saved`, and each instance fans out to its own
-    SSE clients.
+    SSE clients. Not built: nothing in the observability notes shows the
+    5 s polls are a cost problem, so SSE stays a follow-up for when that
+    evidence shows up (see BACKLOG.md, "Live beaches, next").
 - **Applying it:** the viewer's worker gets the new sand and objects with
   `setSand`, eased over ~1 s (a `blend` flag on the message) so waves don't
   jump. Objects tween to their new places. Its own water keeps running.
@@ -356,9 +377,9 @@ save (last write wins, as before).
 
 | Case | What happens |
 | --- | --- |
-| Owner's app crashes mid-session | The lease lapses after 30 s; the next read catches up from the last save's `simulated_until` |
-| Owner offline on one device, opens another | The new device reads (catch-up runs if needed), takes the lease |
-| Old app (no lease, no `simulated_until`) | Its saves set `simulated_until = now` on the server side anyway; it never holds a lease, so a catch-up can run under it. The epoch bump makes it reload. Acceptable: old apps are already told to reload (backlog "Reload stale tabs") |
+| Owner's app crashes mid-session | The lease lapses after 60 s; the next read catches up from the last save's `simulated_until` |
+| Owner offline on one device, opens another | The new device reads (catch-up runs if needed); it takes the lease once the old one lapses, or at once with "Take over editing" |
+| Old app (no lease, no `simulated_until`) | Its saves set `simulated_until = now` on the server side anyway, and still go through the edit token (section 2): it never holds a lease, so it can save over a leased beach while it holds the current token. The epoch bump makes it reload. Acceptable: old apps are already told to reload (backlog "Reload stale tabs") |
 | Restore from a checkpoint | Sets `simulated_until = now`: a restored beach starts fresh, it isn't eroded for the time the checkpoint sat |
 | Beach moved to another place | The catch-up uses the place at read time; good enough |
 | Sandbox build (no accounts) | Unchanged: no server, no catch-up. The idea "keep the sandbox beach on the device" could run the same `catchUp` on load later, with no network |
@@ -370,9 +391,9 @@ Schema (appended migrations, never edits):
 
 - `beach.simulated_until BIGINT` (ms; null = never, treated as `updated_at`),
   `beach.owner_seen_at BIGINT`.
-- `sim_lease (beach_id BIGINT PRIMARY KEY REFERENCES beach(id) ON DELETE
+- `sim_lease (beach_id UUID PRIMARY KEY REFERENCES beach(id) ON DELETE
   CASCADE, holder TEXT NOT NULL, expires_at BIGINT NOT NULL)`. `holder` is a
-  random per-tab id the app makes at start.
+  random per-tab id the app makes at start. (Migration 51, 2026-11-29.)
 - `beach_events` and the `tide` checkpoint kind (section 6).
 
 Endpoints:
@@ -380,9 +401,10 @@ Endpoints:
 | Endpoint | Change |
 | --- | --- |
 | `GET /api/beach`, `/api/neighbors/:side/beach`, visits | May run a catch-up first; new headers `X-Beach-Simulated-Until`, `X-Beach-Catching-Up` |
-| `PUT /api/beach` | Requires the lease when one is live and held by someone else (409 `lease`); sets `simulated_until`; recounts items (as now) |
-| `POST /api/beaches/mine/:id/lease { holder, force? }` | Take or renew; `{ ok, expiresAt, viewers }`, or 409 with who holds it |
-| `DELETE /api/beaches/mine/:id/lease` | Give it up (app to background) |
+| `PUT /api/beach`, `PUT /api/beaches/mine/:id/sand` | Requires the lease when one is live and held by someone else (409 `lease`); a save with no lease holder still goes through the edit token (426 / 409 `fenced`); sets `simulated_until`; recounts items (as now) |
+| `POST /api/beach/lease`, `POST /api/beaches/mine/:id/lease` | Take or renew; holder travels as `X-Lease-Holder`, `{ force }` in the body; `{ ok, expiresAt }`, or 409 `lease`; 400 without the header |
+| `DELETE /api/beach/lease`, `DELETE /api/beaches/mine/:id/lease` | Give it up (app to background, or leaving the beach); holder as `X-Lease-Holder`; 204 |
+| `POST /api/beach/here`, `POST /api/beaches/mine/:id/here` | Heartbeat; renews the holder's lease (or takes it when free) and replies `{ epoch, watched, leased? }` |
 | `GET /api/beach/:code/sand?since=` | Viewers' poll; 304 when unchanged |
 | `GET /api/beach/:code/live` | SSE stream of saves (L5) |
 | `GET /api/beaches/mine/:id/away` | Unseen `beach_events` (kept for the API; the app no longer shows the card); `POST …/away/seen` sets `owner_seen_at` |
@@ -429,7 +451,7 @@ Endpoints:
 | **L2** ✅ | **The catch-up model.** `src/sim/catchup.ts`, `CATCHUP` constants, fitted against the live sim; perf line | `tests/catchup.test.ts` passes; `catchup14d` within budget |
 | **L3** ✅ | **Server catch-up on read.** Bundle into the server, migrations (`simulated_until`, `beach_events`, `owner_seen_at`, `tide` checkpoints), configurable cap, lock + CAS + epoch, "Before the tide" checkpoint, background queue for the shore, items recount | server tests; e2e: 2 days on the test clock erodes a waterline castle and leaves a "Before the tide" checkpoint |
 | **L4** ✅ | **While you were away.** The tide inbox row, `/away` endpoints, "Before the tide" in Checkpoints | e2e finds the tide row in the inbox and no card over the beach; restoring the checkpoint brings the castle back |
-| **L5** ✅ (polling) | **Live viewers.** Lease, faster saves while watched, viewer polling with blend, then SSE with `LISTEN/NOTIFY` | e2e: a viewer sees the owner's dig within 6 s; two owner tabs never both save |
+| **L5** ✅ (polling) | **Live viewers.** Lease, faster saves while watched, viewer polling with blend, then SSE with `LISTEN/NOTIFY` | e2e: a viewer sees the owner's dig within 6 s; two owner tabs never both save. Lease built 2026-11-29 (one saving device per beach, explicit takeover, per `BeachEditing.tla`); SSE not built — no evidence the 5 s polls are a cost problem (see "Live beaches, next" in BACKLOG.md) |
 
 L1–L4 are useful on their own (the sea works while you're away) and don't
 need L5. L5 is what makes visits live.

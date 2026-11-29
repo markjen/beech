@@ -110,19 +110,30 @@ owner saved stays with the pet through Stow and Place).
 ## Editing beaches (`BeachEditing.tla`)
 
 State: whose edit token is current, each beach's epoch and how many of a
-bag item it holds, the epoch each device loaded, and saves and restores in
-flight.
+bag item it holds, the epoch each device loaded, saves and restores in
+flight, and each beach's save lease (`lease: [Beaches -> Devices ∪ {None}]`,
+`sim_lease`). Time is abstracted: a lease lapses by a `LeaseLapse` step,
+not a clock — the 60 s TTL and the heartbeat renewal are server timing,
+covered by the server tests, not the model.
 
 | Action | Route | Code |
 | --- | --- | --- |
 | `Claim` | `POST /edit-session` | replaces the token in a transaction holding the same player row lock as saves and restores |
 | `Load` | `GET /beaches/mine/:id/sand` | `X-Beach-Epoch` in the reply |
-| `SaveStart` .. `SaveUpd` / `SaveAtomic` | `PUT /beaches/mine/:id/sand` | `saveBeach`: `requireEditToken`, `overBag`, the `UPDATE ... WHERE epoch <= $seen`, now inside `asEditor` |
+| `LeaseTake` | `POST /beaches/mine/:id/lease` | `takeLease`: one statement, under the player lock; takes a free or lapsed lease, or steals a live one with `force` |
+| `LeaseGiveUp` | `DELETE /beaches/mine/:id/lease` | `giveUpLease`: only the holder gives it up |
+| `LeaseLapse` | — (the clock) | a live lease lapses on its own; the holder learns on its next heartbeat or save |
+| `SaveStart` .. `SaveUpd` / `SaveAtomic` | `PUT /beaches/mine/:id/sand` | `saveBeach`: the lease check (or the edit token, when the save sends no holder), `overBag`, the `UPDATE ... WHERE epoch <= $seen`, in one transaction under the player lock; a save takes or renews the lease when it is free |
 | `RestoreStart` .. `RestoreFitWrite` / `RestoreAtomic` | `POST /beaches/mine/:id/restore` | `requireEditToken`, `oneAtATime`, `fitOf`, the `UPDATE ... epoch + 1`, now inside `asEditor` |
 
 Invariants: `WithinBag` (never more placed across all beaches than owned),
 `OnlyEditorWrites` (only the current token's device changes a beach),
-`RestoreKept` (a save from before a restore never overwrites it).
+`OnlyLeaseHolderWrites` (only the device holding a beach's live lease saves
+it — a save may take a free lease, never one another device holds),
+`RestoreKept` (a save from before a restore never overwrites it). The
+three-statement form breaks `OnlyLeaseHolderWrites`: a forced takeover
+between the lease check and the write lets the old holder's save land; it
+is replayed in `editing.test.ts`.
 
 ## Neighbor links (`Neighbors.tla`)
 

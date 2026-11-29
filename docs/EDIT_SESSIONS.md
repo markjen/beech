@@ -6,6 +6,14 @@ tests in `server/test/editSessions.test.ts`, client in
 `src/net/beachSync.ts` (`fenced` state, heartbeat, takeover) and
 `src/main.ts` (view-only banner and input gates).
 
+**Since 2026-11-29, saves are gated by a per-beach lease instead of the
+token** (docs/LIVE_SIM.md §2, `specs/tla/BeachEditing.tla`): one saving
+device per beach. The token still gates restores, dig finds and the beach
+roster, and still fences stale tabs; the lease gates saves. The two are
+independent on purpose: claiming the token on a second tab no longer
+fences the first tab's saves — only its restores — so a tab that holds a
+beach's lease keeps saving it while another tab edits a different beach.
+
 ## The problem it fixes
 
 Saves were last-write-wins, and the checkpoint epoch only refused saves
@@ -38,12 +46,15 @@ fence anything — opening the beach for editing does.
   so a stored token could not tell them apart. A reloaded tab claims
   again on load, and fences the tab it replaces.
 - Every beach edit carries the token as `X-Edit-Token`. The server checks
-  it before the edit lands; a missing or stale token never writes.
-- The holder also asks every 30 s whether its token is still current
-  (`GET /api/edit-session`, the heartbeat), so an older instance learns
-  promptly it is view-only even while idle — it does not have to try a
-  save first. The heartbeat updates `last_seen_at`; a failed heartbeat
-  (offline) changes nothing, and the next save decides.
+  it before the edit lands; a missing or stale token never writes — except
+  a save, which since 2026-11-29 is gated by the beach's save lease
+  instead (see below).
+- The holder no longer polls whether its token is still current: token
+  loss is learned from the next save (409 `fenced`) or the next
+  `/here` beat, and the token is re-checked on demand before a restore,
+  a dig roll or a roster change (`ensureEditToken`). The 30 s
+  `GET /api/edit-session` heartbeat is gone — it used to fence saves,
+  and saves no longer go through the token.
 - There is no expiry: a token never times out on its own. An instance
   that goes offline and comes back hours later can still save, as long as
   nobody else claimed in between — the token, not a clock, decides. A
@@ -54,13 +65,17 @@ fence anything — opening the beach for editing does.
 ## What is fenced, and what is not
 
 Fenced (409 `{ error: 'fenced' }` without the current token, 426 for an
-app too old to send one — see below):
+app too old to send one — see below). Saves are the exception: since
+2026-11-29 they are gated by the beach's save lease, 409
+`{ error: 'lease' }` when another device holds it live, and only fall
+back to the token when the save sends no lease holder at all (an old
+app).
 
 | Endpoint | Why |
 |---|---|
-| `PUT /api/beach`, `PUT /api/beaches/mine/:id/sand` | the save itself |
+| `PUT /api/beach`, `PUT /api/beaches/mine/:id/sand` | the save itself — lease-gated (token fallback for old apps) |
 | `POST /api/beaches/mine/:id/restore` | a restore replaces the beach |
-| `POST /api/dig-finds` | digging changes the beach (and the roll grants a find) |
+| `POST /api/dig-finds` | digging changes the beach (and the roll grants a find) — lease or token |
 | `POST /api/beaches/mine`, `PATCH /api/beaches/mine/:id`, `DELETE /api/beaches/mine/:id` | the beach roster: a view-only tab must not delete the beach being edited elsewhere |
 
 Not fenced — they do not touch beach sand, and blocking them in a second
@@ -92,29 +107,35 @@ tab would surprise people:
   settings panel's save status reads "view-only: another tab or device
   is editing this beach". Trying to dig or undo while fenced shows the
   banner again, so it is reachable even after being dismissed.
-- **Take over editing** claims a fresh token (fencing the other
-  instances in turn) and reloads the beach, because what is on screen is
-  not necessarily what is saved any more. The other instances then learn
-  they are fenced from their heartbeat (within 30 s) or their next save.
-- Editing an adjacent beach you own goes through the same token: the
-  fence is per person, not per beach, so a fenced instance cannot edit
-  any of its beaches. Its neighbor saves are refused the same way (409
-  `fenced`); the neighbor view drops the unsaved edit, refetches, and
-  reports `fenced`, which turns the whole instance view-only with the
-  same banner — it does not tell the player the beach was restored.
+- **Take over editing** force-takes the bound beach's save lease (the
+  other instance drops to viewing on its next `/here` beat), claims a
+  fresh token (fencing the other instances' restores in turn) and reloads
+  the beach, because what is on screen is not necessarily what is saved
+  any more. The other instances then learn they are fenced from their
+  heartbeat (within 20 s) or their next save.
+- Editing an adjacent beach you own goes through the same token for
+  restores and the roster — but saves are per beach, so a fenced instance
+  can still save a beach whose lease it holds, and two instances can each
+  save a different beach at the same time. Its neighbor saves are refused
+  the same way (409 `lease`); the neighbor view drops the unsaved edit,
+  refetches, and reports `fenced`, which turns the whole instance view-only
+  with the same banner — it does not tell the player the beach was restored.
 
 ## The no-epoch-header hole, closed
 
-A save now requires the edit token. No token → 426 ("this app is out of
-date: reload to save"), the same refusal other out-of-date apps get, so an
-old app left open can no longer silently overwrite anything. A stale
-token → 409 `fenced`. The epoch check stays as a second guard for saves
-that carry it (every current app does): a save whose epoch is older than
-the beach's is still 409 `restored`, and that device reloads the restored
-beach. A save with a valid token but no epoch header is accepted — the
-token already proves this instance is the editor, and a restore elsewhere
-fences its token first, so there is nothing left for the missing epoch to
-protect. `server/test/checkpoints.test.ts` covers the three cases.
+A save now requires the beach's save lease, or — for an app too old to
+send a lease holder — the edit token. No holder and no token → 426
+("this app is out of date: reload to save"), the same refusal other
+out-of-date apps get, so an old app left open can no longer silently
+overwrite anything. A stale token → 409 `fenced`; a live lease held by
+another device → 409 `lease`. The epoch check stays as a second guard for
+saves that carry it (every current app does): a save whose epoch is older
+than the beach's is still 409 `restored`, and that device reloads the
+restored beach. A save with a valid lease but no epoch header is accepted
+— the lease already proves this instance is the editor for that beach,
+and a restore elsewhere bumps the epoch first, so there is nothing left
+for the missing epoch to protect. `server/test/checkpoints.test.ts`
+covers the three cases.
 
 ## The daily auto-save and the restore-undo copy
 
@@ -140,12 +161,12 @@ single-instance by construction.
 
 | Case | Handling |
 |---|---|
-| Same user, two tabs | The second tab claims on load and fences the first; the first's banner offers to take it back. |
-| Phone + web | Same: whichever claimed last edits; the other is view-only. |
+| Same user, two tabs | The second tab claims on load and fences the first's restores; for the beach it binds it also takes the lease (the first drops to viewing there), or stays a viewer if the first still holds it. |
+| Phone + web | Same: whichever holds a beach's lease edits that beach; the other is view-only for it. |
 | Stale tab reopened after hours | Still the editor if nobody claimed since (it just works); fenced if someone did (view-only from load). |
-| Offline, then reconnect | No expiry: the token is still current if nobody claimed meanwhile, so the queued save lands. If someone did claim, the save is 409 `fenced`. |
-| Offline heartbeat | A failed heartbeat never fences: only a successful "not active" answer, or a refused save, does. |
-| Two instances saving at once | Both need the current token; only one holds it, so only one save lands. |
+| Offline, then reconnect | No expiry: the token is still current if nobody claimed meanwhile, so the queued restore lands. A save needs the lease, which lapses after 60 s without a beat — a device back after hours takes it again by saving. If someone else holds it live, the save is 409 `lease`. |
+| Offline heartbeat | A failed `/here` beat never fences: only a successful "not the lease holder" answer, or a refused save, does. |
+| Two instances saving at once | Both need the same beach's lease; only one holds it, so only one save lands. Two instances can still each save a *different* beach. |
 | Sign-out / account delete | The bearer session ends; the edit row stays (harmless — the token is useless without a live session), and the next sign-in claims a new one. |
 | Old app (no token, no epoch) | 426 on any beach edit: it must reload/update to save again. |
 
@@ -156,7 +177,10 @@ All behind `requireUser`.
 | | |
 |---|---|
 | `POST /api/edit-session` | claim (or take over) editing: `{ token }`. Replaces the stored token. |
-| `GET /api/edit-session` (`X-Edit-Token`) | heartbeat: `{ active: boolean }`. No token → `{ active: false }`. |
+| `GET /api/edit-session` (`X-Edit-Token`) | `{ active: boolean }`. No token → `{ active: false }`. Checked on demand before a restore, a dig roll or a roster change — no longer polled on a timer. |
+| `POST /api/beach/lease`, `POST /api/beaches/mine/:id/lease` | take (or renew) a beach's save lease: holder as `X-Lease-Holder`, `{ force }` in the body; `{ ok, expiresAt }` or 409 `lease` |
+| `DELETE /api/beach/lease`, `DELETE /api/beaches/mine/:id/lease` | give a beach's save lease up: holder as `X-Lease-Holder`; 204 |
+| `POST /api/beach/here`, `POST /api/beaches/mine/:id/here` | heartbeat: renews the holder's lease (or takes it when free); `{ epoch, watched, leased? }` |
 
 `X-Edit-Token` is in the CORS allow-list (the phone apps send it
 cross-origin).
