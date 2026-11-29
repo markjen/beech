@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Scope manual iOS signing to the App target's Release configuration.
 
-Command-line CODE_SIGN_STYLE / PROVISIONING_PROFILE_SPECIFIER propagate
-to every target in the scheme, including the Swift Package dependencies
-(AppAuth, GoogleSignIn, GTMSessionFetcher, ...), which fail the archive
-with "does not support provisioning profiles". This script injects both
-settings into the App target's Release XCBuildConfiguration only, at CI
-time, so the checked-in project stays generic (no profile name in the
-repo) and the package targets keep their default automatic signing.
+Command-line CODE_SIGN_STYLE / PROVISIONING_PROFILE_SPECIFIER /
+CODE_SIGN_IDENTITY propagate to every target in the scheme, including
+the Swift Package dependencies (AppAuth, GoogleSignIn,
+GTMSessionFetcher, ...), which fail the archive with "does not support
+provisioning profiles" (style/specifier) or "conflicting provisioning
+settings" (identity). This script injects all three settings into the
+App target's Release XCBuildConfiguration only, at CI time, so the
+checked-in project stays generic (no profile name in the repo) and the
+package targets keep their default automatic signing.
 
 Usage:
     python3 scripts/scope-ios-signing.py --profile-name "Beech App Store"
@@ -125,11 +127,18 @@ def main():
     new_settings = set_setting(
         new_settings, "PROVISIONING_PROFILE_SPECIFIER", f'"{args.profile_name}"'
     )
+    new_settings = set_setting(
+        new_settings, "CODE_SIGN_IDENTITY", '"Apple Distribution"'
+    )
 
     new_text = text[:start] + new_settings + text[i - 1 :]
 
     # Verify: exactly one specifier in the whole file, in the App
     # target's Release configuration, and the style is Manual there.
+    # The identity is verified inside the Release block too: the
+    # checked-in project already has CODE_SIGN_IDENTITY = "iPhone
+    # Developer" in the project-level configurations, so a file-wide
+    # count would be meaningless for it.
     if new_text.count("PROVISIONING_PROFILE_SPECIFIER") != 1:
         fail("expected exactly one PROVISIONING_PROFILE_SPECIFIER after edit")
     check = re.search(
@@ -142,6 +151,10 @@ def main():
         fail("CODE_SIGN_STYLE = Manual not found in App Release settings")
     if f'PROVISIONING_PROFILE_SPECIFIER = "{args.profile_name}";' not in check.group(1):
         fail("PROVISIONING_PROFILE_SPECIFIER not found in App Release settings")
+    if 'CODE_SIGN_IDENTITY = "Apple Distribution";' not in check.group(1):
+        fail('CODE_SIGN_IDENTITY = "Apple Distribution" not found in App Release settings')
+    if check.group(1).count("CODE_SIGN_IDENTITY") != 1:
+        fail("expected exactly one CODE_SIGN_IDENTITY in App Release settings")
 
     if new_text == text:
         print("scope-ios-signing: App Release signing already scoped; no change")
@@ -150,8 +163,9 @@ def main():
     with open(args.pbxproj, "w") as f:
         f.write(new_text)
     print(
-        f"scope-ios-signing: set CODE_SIGN_STYLE = Manual and "
-        f'PROVISIONING_PROFILE_SPECIFIER = "{args.profile_name}" '
+        f"scope-ios-signing: set CODE_SIGN_STYLE = Manual, "
+        f'PROVISIONING_PROFILE_SPECIFIER = "{args.profile_name}", and '
+        f'CODE_SIGN_IDENTITY = "Apple Distribution" '
         f"in App target Release configuration ({release_id})"
     )
 
