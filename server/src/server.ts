@@ -248,6 +248,8 @@ const api = createApp(db, {
   steamStore,
   allowedOrigins: list(env.ALLOWED_ORIGINS ?? 'capacitor://localhost,https://localhost,app://beech'),
   devAuth,
+  // this deployment's build id (the short commit SHA; deploy-gcp.yml sets it)
+  build: env.BEECH_BUILD || undefined,
   appleBundleId: env.APPLE_BUNDLE_ID || undefined,
   androidPackage: env.ANDROID_PACKAGE || undefined,
   googleRtdn: env.GOOGLE_RTDN_AUDIENCE && env.GOOGLE_RTDN_SERVICE_ACCOUNT ? { audience: env.GOOGLE_RTDN_AUDIENCE, email: env.GOOGLE_RTDN_SERVICE_ACCOUNT } : undefined,

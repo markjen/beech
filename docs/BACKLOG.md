@@ -543,7 +543,13 @@ picked up.
   when it comes back to the front, and offers "a new version is ready ·
   Reload". A save refused as out of date (426) offers the same (in the
   phone apps: "update from the store"). Saves send `X-App-Build`, and the
-  server logs which build was refused (`stale_app_save`).
+  server logs which build was refused (`stale_app_save`). Server half
+  (2026-11-29): the server knows its own build (`BEECH_BUILD`, the short
+  commit SHA, on `GET /api/version`) and refuses saves from a hosted client
+  on an older build (426 `stale build`, `X-App-Hosted: 1`); packaged apps
+  are never refused for their build. The deploy workflow stamps the same
+  SHA into the web bundle (`BUILD_ID`) and the server, and the smoke test
+  checks the two agree.
 - [x] **One active editor** (2026-11-24): after an older instance overwrote
   Riley's beach over a restore, only one tab/device/app edits at a time.
   A per-user edit token (`edit_sessions`, migration 25), claimed when a

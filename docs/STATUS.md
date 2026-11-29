@@ -75,7 +75,12 @@ and vending prize cards can be closed while keeping the prize in the bag.
   non-square saves (426, "reload to save"), and `fitWorld` doesn't shift
   objects that are already past the old world's edge, and folds any object
   still off the beach back on in 8 m steps. Sand already squeezed by an old
-  tab can't be recovered, but it heals as the waves rework it.
+  tab can't be recovered, but it heals as the waves rework it. Since
+  2026-11-29 the server also knows its own build (`BEECH_BUILD`, the short
+  commit SHA, on `GET /api/version`) and refuses saves from a hosted client
+  on any older build (426 `stale build`); packaged apps are never refused
+  for their build, since they only update through their store. The deploy
+  workflow stamps the same SHA into the web bundle, so the two agree.
 - **Water stability:** with 2 substeps per 30 Hz tick, a checkerboard mode
   grew in deep water. The fix is linear flux damping 0.5/s plus capping the
   depth used for wave speed at 0.9 m (wave speed ≤ 3 m/s). A unit test guards

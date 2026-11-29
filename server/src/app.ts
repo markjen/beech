@@ -6,6 +6,7 @@
 //   POST   /api/auth/logout                                -> 204
 //   GET    /api/weather                                    -> { at, places: { [placeId]: weather } }  (public, cached)
 //   GET    /api/me                                         -> { user }
+//   GET    /api/version                                    -> { build } (this deployment's build id; 'dev' when unset)
 //   GET    /api/beach                                      -> sand bytes + X-Beach-* headers | 404
 //   PUT    /api/beach            sand bytes, X-Beach-Location/Nx/Ny -> { version, updatedAt } (+ largeEdit / largeEditCheckpoint when the save reshaped the beach)
 //   DELETE /api/account                                    -> 204 (user, sessions, beach, neighbor links)
@@ -235,6 +236,13 @@ export interface AppConfig {
   push?: { config: PushConfig; send?: PushSender; tick?: { audience: string; email: string } };
   /** the shore site's public origin (SHORE_URL): where a top-up from your account page comes back to */
   shoreUrl?: string;
+  /**
+   * This deployment's build id (BEECH_BUILD, the short commit SHA the deploy
+   * workflow sets): the server refuses saves from a hosted client running an
+   * older build (426), and answers it on GET /version. Unset: 'dev', and no
+   * save is ever refused for its build.
+   */
+  build?: string;
   /** the merch store's orders (docs/MERCH_STORE.md, merch.ts), mounted at /merch; unset: the catalog only */
   merch?: Merch;
 }
@@ -257,7 +265,7 @@ class CopyShort extends Error {
 }
 const BEACH_HEADERS = ['X-Beach-Location', 'X-Beach-Nx', 'X-Beach-Ny', 'X-Beach-Version', 'X-Beach-Updated', 'X-Beach-Epoch', 'X-Beach-Simulated-Until'];
 /** request-only headers the app sends cross-origin (the phone apps) */
-const REQUEST_HEADERS = ['X-Beach-Items', 'X-Beach-Max', 'X-Beach-Deep', 'X-Checkpoint-Name', 'X-App-Build', 'X-Edit-Token'];
+const REQUEST_HEADERS = ['X-Beach-Items', 'X-Beach-Max', 'X-Beach-Deep', 'X-Checkpoint-Name', 'X-App-Build', 'X-App-Hosted', 'X-Edit-Token'];
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I
 
 const fail = (status: 400 | 401 | 403 | 404 | 409 | 413 | 426 | 429 | 500, message: string): never => {
@@ -465,6 +473,15 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   // ---------------------------------------------------------------- auth
   app.get('/health', (c) => c.json({ ok: true }));
+
+  /**
+   * This deployment's build id: the short commit SHA the deploy workflow sets
+   * (BEECH_BUILD), or 'dev' when it doesn't know (local dev, tests). A hosted
+   * client compares it with its own build; a mismatch means a newer deploy
+   * landed while the tab was open.
+   */
+  const serverBuild = cfg.build ?? 'dev';
+  app.get('/version', (c) => c.json({ build: serverBuild }));
 
   // ---------------------------------------------------------------- weather
   // The same for everyone and public: the weather at every place, cached on
@@ -1124,6 +1141,23 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // old 32 x 24 world): its save would squeeze the sand and shift the
     // things on it, so refuse it until the app reloads.
     if (ny < nx) outdated(c, 'non-square grid');
+    // A hosted client (a web tab, or the Android shell loading the site) can
+    // pick up a deploy by reloading, so a save from a build older than this
+    // deployment is refused outright (426, the app offers a reload) instead
+    // of letting old code write over a newer server. Packaged apps (the phone
+    // apps, Steam) only update through their store, so a build mismatch never
+    // refuses them — the shape checks are what catch their stale saves. A
+    // build that isn't a short commit SHA ('dev', a local build, an old app
+    // that doesn't send one) is never refused for its build.
+    const clientBuild = c.req.header('X-App-Build') ?? '';
+    if (
+      c.req.header('X-App-Hosted') === '1' &&
+      /^[0-9a-f]{12}$/.test(serverBuild) &&
+      /^[0-9a-f]{12}$/.test(clientBuild) &&
+      clientBuild !== serverBuild
+    ) {
+      outdated(c, 'stale build');
+    }
     if (Number(c.req.header('Content-Length') ?? 0) > MAX_BEACH_BYTES) fail(413, 'beach too large');
     const bytes = new Uint8Array(await c.req.arrayBuffer());
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_BEACH_BYTES) fail(413, 'beach too large');

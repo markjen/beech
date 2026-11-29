@@ -20,7 +20,12 @@ COPY src ./src
 COPY server/src/community.ts server/src/notifyKinds.ts ./server/src/
 ARG VITE_GOOGLE_CLIENT_ID=""
 ARG VITE_APPLE_CLIENT_ID=""
-ENV VITE_ACCOUNTS=1 VITE_API_URL="" VITE_GOOGLE_CLIENT_ID=${VITE_GOOGLE_CLIENT_ID} VITE_APPLE_CLIENT_ID=${VITE_APPLE_CLIENT_ID}
+# The commit this image was built from: Vite stamps it in as the app's build
+# id (__APP_BUILD__ / version.json) so a tab can tell it is stale, and the
+# server compares saves against it (deploy-gcp.yml passes the short SHA).
+# Without it the build id is a timestamp, which no server can compare.
+ARG BUILD_ID=""
+ENV VITE_ACCOUNTS=1 VITE_API_URL="" VITE_GOOGLE_CLIENT_ID=${VITE_GOOGLE_CLIENT_ID} VITE_APPLE_CLIENT_ID=${VITE_APPLE_CLIENT_ID} BUILD_ID=${BUILD_ID}
 RUN npx tsc --noEmit && npx vite build
 
 # ---- API server

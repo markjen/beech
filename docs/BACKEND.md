@@ -27,10 +27,11 @@ Migrations live in `src/migrations.ts` and are applied at startup.
 | `POST /api/shore-auth/apple { identityToken, name?, authorizationCode?, redirectUri? }` | beechshore.com sign-in with Apple → `{ token, user }` (shore token; the authorization code is exchanged, as on `/api/auth/apple`) |
 | `POST /api/shore-account/identities` | link a Google/Apple sign-in from beechshore.com, under the shore token (same checks as `POST /api/account/identities`) |
 | `GET /api/me` | `{ user }` |
+| `GET /api/version` | `{ build }`: this deployment's build id (the short commit SHA; `'dev'` when unset) |
 | `POST /api/edit-session` | claim this instance as the one editor: `{ token }` (fences older instances; docs/EDIT_SESSIONS.md) |
 | `GET /api/edit-session` (`X-Edit-Token`) | heartbeat: `{ active }` — whether this instance is still the editor |
 | `GET /api/beach` | your compressed sand, with `X-Beach-Location/Nx/Ny/Version/Updated/Epoch` headers; 404 if none |
-| `PUT /api/beach` | save it (body = sand bytes, plus `X-Beach-Location/Nx/Ny`); only the current editor's token saves (409 `fenced`, 426 with no token at all). Before it overwrites: the daily auto-save (once a day) and the large-edit checkpoint (a tenth of the sand, fifty things, a new grid — even within the day), both into the beach's one auto slot; a large save answers `largeEdit` / `largeEditCheckpoint` |
+| `PUT /api/beach` | save it (body = sand bytes, plus `X-Beach-Location/Nx/Ny`); only the current editor's token saves (409 `fenced`, 426 with no token at all). A hosted client (a web tab, or the Android shell loading the site) saving from a build older than this deployment is also refused (426 `stale build`, `X-App-Build` vs the server's `BEECH_BUILD`, `X-App-Hosted: 1`); packaged apps are never refused for their build, only for the save's shape. Before it overwrites: the daily auto-save (once a day) and the large-edit checkpoint (a tenth of the sand, fifty things, a new grid — even within the day), both into the beach's one auto slot; a large save answers `largeEdit` / `largeEditCheckpoint` |
 | `DELETE /api/account` | deletes you, your sessions and beach, and you from other people's neighbor slots |
 | `GET /api/neighbors` | `{ code, left, right, asked: { left, right }, requests: [{ code, name, location, side }] }` |
 | `PUT /api/neighbors/:side { code }` | ask them to be on your `side` (`status: asked`); if they'd already asked for the matching sides, `linked` at once. 409 if either side is taken |
@@ -74,7 +75,11 @@ Every request from a client IP (Cloud Run's `x-forwarded-for`) is rate
 limited: 300 a minute on the API, 20 sign-ins a minute; the stores'
 webhooks are exempt (429 with `Retry-After: 60`, logged as `rate_limited`).
 Saves from an app too old for the data (426) are logged as `stale_app_save`
-with the app's `X-App-Build`.
+with the app's `X-App-Build` — including a hosted client saving from a build
+older than this deployment (`stale build`). The deploy workflow stamps the
+same short commit SHA into the web bundle (`BUILD_ID`) and the server
+(`BEECH_BUILD`), and the smoke test checks `GET /api/version` and
+`version.json` agree.
 
 Sessions are 60-day random bearer tokens, and only their SHA-256 is stored.
 We keep the provider's user id, a first name (neighbors see it), your neighbor

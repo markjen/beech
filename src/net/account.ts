@@ -1,5 +1,5 @@
 import type { PetSpecies } from '../world/pets';
-import { isPackagedApp } from '../platform/runtime';
+import { isPackagedApp, usesHostedClient } from '../platform/runtime';
 import { nativeSignOut, SignInCancelled } from './nativeAuth';
 import { MAX_OBJECTS } from '../sim/sandCodec';
 import { APP_BUILD } from '../platform/version';
@@ -565,6 +565,12 @@ export class Account {
         // this app keeps sand rows inland (a grid deeper than it is wide)
         'X-Beach-Deep': '1',
         'X-App-Build': APP_BUILD,
+        // a hosted client (a web tab, or the Android shell loading the site)
+        // can pick up a deploy by reloading: the server refuses its saves
+        // from an older build (426) instead of letting old code write over a
+        // newer server. Packaged apps only update through their store, so
+        // they never send '1' and are never refused for their build.
+        'X-App-Hosted': usesHostedClient() ? '1' : '0',
       },
       body: bytes as BodyInit,
       // keepalive lets a save finish while the page is closing (64 KB limit)

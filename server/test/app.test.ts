@@ -13,11 +13,13 @@ let skew = 0;
 /** the server's dice in these tests: a test can force them (a miss), then put them back */
 let forcedRand: (() => number) | null = null;
 let app: ReturnType<typeof createApp>;
+/** the same app, but this deployment's build is known: a hosted client saving from any other build is refused */
+let appWithBuild: ReturnType<typeof createApp>;
 
 beforeAll(async () => {
   db = await openTestDb();
   await migrate(db); // idempotent
-  app = createApp(db, {
+  const cfg = {
     googleClientIds: ['web'],
     appleClientIds: [],
     allowedOrigins: ['capacitor://localhost'],
@@ -43,7 +45,9 @@ beforeAll(async () => {
       if (t !== 'good-google-token') throw new Error('bad token');
       return { provider: 'google', sub: 'g-1', name: 'Grace' };
     },
-  });
+  };
+  app = createApp(db, cfg);
+  appWithBuild = createApp(db, { ...cfg, build: '0123456789ab' });
 });
 
 afterAll(() => db.close());
@@ -164,6 +168,68 @@ describe('accounts', () => {
     expect(pre.headers.get('Access-Control-Allow-Origin')).toBe('capacitor://localhost');
     const evil = await req('/health', { headers: { Origin: 'https://evil.example' } });
     expect(evil.headers.get('Access-Control-Allow-Origin')).toBeNull();
+  });
+});
+
+describe('stale hosted builds', () => {
+  const reqB = (path: string, init: RequestInit = {}, token?: string) =>
+    appWithBuild.request(path, { ...init, headers: { ...(init.headers as Record<string, string>), ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+  const signInB = async (name: string) => {
+    const r = await reqB('/auth/dev', json('POST', { name }));
+    expect(r.status).toBe(200);
+    return (await r.json()) as { token: string; user: { id: string; name: string } };
+  };
+  /** a save from the current editor, from a client on `build` that says whether it is hosted */
+  const putB = async (token: string, build: string | null, hosted: string | null) => {
+    const edit = await reqB('/edit-session', { method: 'POST' }, token);
+    expect(edit.status).toBe(200);
+    const { token: editToken } = (await edit.json()) as { token: string };
+    return reqB(
+      '/beach',
+      {
+        method: 'PUT',
+        body: beachBlob([], 3),
+        headers: {
+          'X-Beach-Location': 'bondi',
+          'X-Beach-Nx': '256',
+          'X-Beach-Ny': '256',
+          'X-Edit-Token': editToken,
+          ...(build === null ? {} : { 'X-App-Build': build }),
+          ...(hosted === null ? {} : { 'X-App-Hosted': hosted }),
+        },
+      },
+      token,
+    );
+  };
+
+  it('GET /version says which build this deployment is', async () => {
+    expect(((await (await reqB('/version')).json()) as { build: string }).build).toBe('0123456789ab');
+    // an app that doesn't know its build (local dev, tests) says 'dev'
+    expect(((await (await req('/version')).json()) as { build: string }).build).toBe('dev');
+  });
+
+  it('a hosted client on the deployed build saves; one on an older build is refused (426)', async () => {
+    const { token } = await signInB('stale-web');
+    expect((await putB(token, '0123456789ab', '1')).status).toBe(200);
+    expect((await putB(token, 'fedcba987654', '1')).status).toBe(426);
+    // the refused save wrote nothing: the beach is still the first save
+    expect((await reqB('/beach', {}, token)).headers.get('X-Beach-Version')).toBe('1');
+  });
+
+  it('a stale build is refused only for hosted clients', async () => {
+    const { token } = await signInB('stale-native');
+    // a packaged app (the phone apps, Steam) can't reload to pick up a
+    // deploy, so its saves go through on an older build
+    expect((await putB(token, 'fedcba987654', '0')).status).toBe(200);
+    // and a client that doesn't say whether it is hosted isn't refused either
+    expect((await putB(token, 'fedcba987654', null)).status).toBe(200);
+  });
+
+  it('a build that is not a commit SHA is never refused for its build', async () => {
+    const { token } = await signInB('stale-dev');
+    // a dev client, or an old app that sends no build at all
+    expect((await putB(token, 'dev', '1')).status).toBe(200);
+    expect((await putB(token, null, '1')).status).toBe(200);
   });
 });
 
