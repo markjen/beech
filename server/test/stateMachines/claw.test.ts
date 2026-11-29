@@ -1,7 +1,7 @@
 // The claw and vending machines, against specs/tla/Claw.tla
 // (docs/STATE_MACHINES.md). Fast: the real server in-process, no rendering.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CLAW_EXTRA_GO_BUCKS } from '../../src/paidPulls.js';
+import { CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS } from '../../src/paidPulls.js';
 import { STARTER } from '../../src/pulls.js';
 import { currentSet } from '../../src/vending.js';
 import { ClawModel, type Machine, type Prize } from './clawModel.js';
@@ -125,6 +125,69 @@ describe('claw: transitions', () => {
     expect(await uniqueOwner()).toBe(winner.id);
     expect((await pulled(winner.id)).get(UNIQUE)).toBe(1);
     await resetUnique();
+  });
+});
+
+describe('claw: paid tries, country check (docs/PRICING.md)', () => {
+  /** a paid try that declares its country (current clients send it) */
+  async function paidAs(token: string, m: Machine, country: string | undefined) {
+    const r = await s.post(`/pulls/${m}/paid`, token, country === undefined ? {} : { country });
+    return { status: r.status, body: (await r.json()) as { error?: string; bucks?: number } };
+  }
+  async function pullsStatus(country?: string) {
+    const r = await s.req(country ? `/pulls?country=${country}` : '/pulls', {}, (await person()).token);
+    return (await r.json()) as { pools: { id: string; paidTry?: { bucks: number } }[] };
+  }
+
+  it('a Belgian paid go is refused before anything is drawn or charged (403)', async () => {
+    rand = () => 0.5;
+    const u = await person(CLAW_EXTRA_GO_BUCKS);
+    const got = await paidAs(u.token, 'daily', 'BE');
+    expect(got.status).toBe(403);
+    expect(got.body.error).toMatch(/aren't available in your country/i);
+    expect(await bucks(u.id)).toBe(CLAW_EXTRA_GO_BUCKS);
+    expect(await pulled(u.id)).toEqual(new Map());
+  });
+
+  it('a Belgian paid ball is refused too, and a lowercase code counts', async () => {
+    rand = () => 0.5;
+    const u = await person(CLAW_EXTRA_GO_BUCKS);
+    const got = await paidAs(u.token, 'vending', 'be');
+    expect(got.status).toBe(403);
+    expect(await bucks(u.id)).toBe(CLAW_EXTRA_GO_BUCKS);
+    expect(await pulled(u.id)).toEqual(new Map());
+  });
+
+  it('the Netherlands is not blocked: paid random items integrated in the game are lawful there', async () => {
+    rand = () => 0.5;
+    const u = await person(CLAW_EXTRA_GO_BUCKS);
+    const got = await paidAs(u.token, 'daily', 'NL');
+    expect(got.status).toBe(200);
+    expect(await bucks(u.id)).toBe(0);
+  });
+
+  it('no country (an old client) still pays: the gate binds what clients declare', async () => {
+    rand = () => 0.5;
+    const u = await person(CLAW_EXTRA_GO_BUCKS);
+    const got = await paidAs(u.token, 'daily', undefined);
+    expect(got.status).toBe(200);
+    expect(await bucks(u.id)).toBe(0);
+  });
+
+  it('a malformed country is a 400, not a silent pass', async () => {
+    const u = await person(CLAW_EXTRA_GO_BUCKS);
+    const got = await paidAs(u.token, 'daily', 'BEL');
+    expect(got.status).toBe(400);
+    expect(await bucks(u.id)).toBe(CLAW_EXTRA_GO_BUCKS);
+  });
+
+  it('GET /pulls offers no paid try to a Belgian country, and does to others', async () => {
+    const be = await pullsStatus('BE');
+    expect(be.pools.map((p) => p.paidTry)).toEqual([undefined, undefined]);
+    const nl = await pullsStatus('NL');
+    expect(nl.pools.map((p) => p.paidTry?.bucks)).toEqual([CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS]);
+    const unknown = await pullsStatus();
+    expect(unknown.pools.map((p) => p.paidTry?.bucks)).toEqual([CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS]);
   });
 });
 

@@ -3,6 +3,7 @@ import { registerNavLayer } from '../input/focusNav';
 import { itemById, prizeName, type Rarity } from '../world/items';
 import { GUIDE_URL } from '../config';
 import { itemIcon } from './hud';
+import { formatPaidOdds } from './pullOdds';
 
 /** Ball colours by rarity (UI only). */
 const BALL: Record<string, string> = {
@@ -17,12 +18,12 @@ type Phase = 'idle' | 'dispense' | 'open' | 'done';
 
 /**
  * The vending machine: one free ball a day, from a set of items that
- * changes every week. The ball is drawn on the server (this week's set and
- * odds are in the guide on the website, GUIDE_URL#vending); the machine is
- * the fun part. Press the button, a ball
- * drops into the tray, and it opens to show what's inside. When today's
- * ball is gone, one more ball costs beech bucks — the price comes from the
- * server, and the odds are on the guide link below, before the price.
+ * changes every week. The ball is drawn on the server (this week's set is
+ * in the guide on the website, GUIDE_URL#vending); the machine is the fun
+ * part. Press the button, a ball drops into the tray, and it opens to show
+ * what's inside. When today's ball is gone, one more ball costs beech
+ * bucks — the price comes from the server, and the odds are on the machine,
+ * before the price (Apple 3.1.1, Google Play Payments).
  */
 export class VendingMachine {
   private readonly root: HTMLDivElement;
@@ -30,6 +31,7 @@ export class VendingMachine {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly btn: HTMLButtonElement;
   private readonly paidBtn: HTMLButtonElement;
+  private readonly oddsEl: HTMLParagraphElement;
   private readonly note: HTMLParagraphElement;
   private readonly reveal: HTMLDivElement;
   private pool: PullPool | null = null;
@@ -62,6 +64,7 @@ export class VendingMachine {
         <canvas width="300" height="300"></canvas>
         <button type="button" class="vending-go">Get a ball</button>
         <button type="button" class="vending-paid" hidden></button>
+        <p class="vending-odds" hidden></p>
         <p class="vending-note"></p>
         <a class="guide-link" href="${GUIDE_URL}#vending" target="_blank" rel="noopener">this week’s set and odds</a>
         <div class="vending-reveal" hidden></div>
@@ -71,6 +74,7 @@ export class VendingMachine {
     this.ctx = this.canvas.getContext('2d')!;
     this.btn = this.root.querySelector('.vending-go')!;
     this.paidBtn = this.root.querySelector('.vending-paid')!;
+    this.oddsEl = this.root.querySelector('.vending-odds')!;
     this.note = this.root.querySelector('.vending-note')!;
     this.reveal = this.root.querySelector('.vending-reveal')!;
     this.root.querySelector('.vending-close')!.addEventListener('click', () => this.close());
@@ -132,18 +136,25 @@ export class VendingMachine {
     const free = !!this.pool?.free;
     this.btn.disabled = !free || this.phase !== 'idle';
     // an extra ball for beech bucks, once today's free ball is gone — the
-    // odds are on the guide link below, before the price
+    // odds are on the machine, before the price. No paid try on offer means
+    // the server withholds it where paid random items are restricted.
     const price = this.pool?.paidTry?.bucks;
     const showPaid = !free && price !== undefined;
     this.paidBtn.hidden = !showPaid;
     if (showPaid) {
       this.paidBtn.textContent = `Buy another ball · ${price} beech bucks`;
       this.paidBtn.disabled = (this.phase !== 'idle' && this.phase !== 'done') || this.balance < price;
+      this.oddsEl.hidden = false;
+      this.oddsEl.textContent = formatPaidOdds(this.pool!.odds);
+    } else {
+      this.oddsEl.hidden = true;
     }
-    // status only: an error, too few beech bucks for an extra ball, or when the next ball is ready
+    // status only: an error, paid tries not sold in your country, too few
+    // beech bucks for an extra ball, or when the next ball is ready
     this.note.textContent =
       this.error ||
-      (showPaid && this.balance < price ? `Not enough beech bucks — you have ${this.balance}.` : this.pool && !free ? `Your next ball is in ${until(this.nextFree)}.` : '');
+      (this.pool && !free && !this.pool.paidTry ? `Paid extra tries aren't available in your country.` :
+      showPaid && this.balance < price ? `Not enough beech bucks — you have ${this.balance}.` : this.pool && !free ? `Your next ball is in ${until(this.nextFree)}.` : '');
   }
 
   private dispense(paid: boolean): void {

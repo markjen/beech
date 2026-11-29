@@ -50,6 +50,113 @@ in one statement with the grant (`claimPaidPull` in
 and nothing is deducted or granted. The odds are shown in the machine and
 in the guide before the player buys.
 
+## Paid random items: the country check (2026-11-29)
+
+A paid try is a paid random item (a loot box): the player pays — in beech
+bucks, which are bought with real money — for a random prize. The stores
+treat that as a purchase, not as free play, and one country bans it
+outright. Researched 2026-11-29; this is a summary, not legal advice.
+
+### What the stores require
+
+- **Apple, App Store Review Guidelines §3.1.1** (in force since Dec 2017,
+  unchanged since): "Apps offering 'loot boxes' or other mechanisms that
+  provide randomized virtual items for purchase must disclose the odds of
+  receiving each type of item to customers prior to purchase."
+  (https://developer.apple.com/app-store/review/guidelines/). Apple bans
+  paid random items nowhere itself — guideline §5.2 puts local-law
+  compliance on the developer: "it is your responsibility to understand
+  and make sure your app conforms with all local laws."
+- **Google Play, Payments policy** (since May 2019, wording unchanged):
+  apps "offering mechanisms to receive randomized virtual items from a
+  purchase including, but not limited to, 'loot boxes' must clearly
+  disclose the odds of receiving those items in advance of, and in close
+  and timely proximity to, that purchase."
+  (https://support.google.com/googleplay/android-developer/answer/9858738).
+  Google's "close and timely proximity" is stricter than Apple's: the odds
+  belong on the machine, next to the price — not only behind a link to the
+  guide. That is why the claw and vending machines now print the odds
+  (`src/ui/pullOdds.ts`, from the server's published pool odds) under the
+  paid button. Google does not geo-block loot boxes itself either.
+
+### Where paid random items are restricted
+
+- **Belgium — banned, and blocked here.** The Gaming Commission's April
+  2018 report held paid loot boxes to be games of chance under the
+  Gambling Act of 7 May 1999 (Belgian law does not require the prize to
+  have real-world value), so selling them is unlicensed gambling, a
+  criminal offence. On 16 January 2025 the Enterprise Court of Antwerp
+  (*LS v Apple*) confirmed it, holding paid loot boxes in a mobile game
+  illegal games of chance. Enforcement against small developers is rare —
+  the Commission itself has said the ban is hard to enforce — but the
+  legal position is stronger now than in 2018, not weaker.
+- **The Netherlands — not blocked.** The Kansspelautoriteit fined EA in
+  2019–2020 for FIFA packs, but on 9 March 2022 the Council of State
+  (the highest administrative court) overturned the fine: loot boxes that
+  are part of a larger skill-based game are not a standalone game of
+  chance and generally need no licence. That is Beech's design, and the
+  prizes are non-transferable — nothing can be traded or cashed out —
+  which was the regulator's own test. Revisit if trading or cash-out is
+  ever added.
+- **Elsewhere — disclosure or ratings, not blocks.** China (odds
+  disclosure since 2017) and South Korea (statutory odds disclosure since
+  22 March 2024, actively enforced) require the odds, which the machines
+  now show. Australia rates games with paid random items M (not
+  recommended under 15) since 22 September 2024. PEGI gives new games
+  with paid random items a minimum PEGI 16 from June 2026, and the UK
+  Advertising Standards Authority requires store listings to disclose
+  loot-box presence (enforcement notice 26 February 2026, monitoring from
+  26 May 2026). Brazil's Law 15.211/2025, in force 17 March 2026, bans
+  loot boxes in games aimed at or likely accessed by under-18s — Beech
+  has no reliable age signal, so this is an open question for the owner
+  (see below), not a block today.
+- **Watch, don't comply yet:** the European Commission proposed the
+  Digital Fairness Act on 11 November 2026, which would ban paid loot
+  boxes for under-18s EU-wide and require an off-switch. It is a proposal
+  only; rules would apply roughly a year after entry into force
+  (realistically 2028–2029).
+
+### The rule as built
+
+- **Blocked: `BE` only** (`PAID_RANDOM_BLOCKED_COUNTRIES` in
+  `server/src/paidRandomCountries.ts`). The server refuses a paid try
+  that declares a blocked country with a 403, before anything is drawn or
+  charged — no bucks move, no prize is granted, no pull is logged — and
+  `GET /pulls?country=BE` offers no paid try, so the machines hide the
+  button and say paid tries aren't available in your country. Free pulls
+  are unaffected everywhere: the ban is on *paid* random items.
+- **The country signal is the client's locale region**
+  (`navigator.language`, `src/net/country.ts`) — the same signal the web
+  checkout already sends to Xsolla. The client sends it with `GET /pulls`
+  and in the paid-pull body; the server validates it as a two-letter code
+  (400 when malformed) and enforces the block server-side, so an old or
+  tampered client can't buy past the gate by hiding the button.
+- **Known gaps, deliberately left open.** There is no server-verified
+  country source today: the server sees only the client's declaration
+  (a locale can be spoofed) and the request IP, with no geo-IP lookup.
+  A request that declares no country — an old app version, which sends no
+  body — is allowed through, so the gate never breaks a working install;
+  the day a geo-IP source lands (e.g. a country header from the edge, or
+  a MaxMind lookup on `x-forwarded-for`), the unknown case can flip to
+  refused. Two harder signals exist for later: Google Play's purchase
+  verification returns a `countryCode` for native pack purchases (Apple's
+  signed transactions carry none), and the stores' own storefront country
+  could be recorded at pack-purchase time. Neither covers web buyers, so
+  neither replaces the declared country yet.
+- **Open for the owner:** Brazil's under-18 ban needs an age signal Beech
+  doesn't have; the store ratings (PEGI 16, Australia M) need declaring
+  in the listings, which is a store-listing step, not a code step; and
+  the EU Digital Fairness Act proposal is worth re-checking if it becomes
+  law.
+- **No model change.** The gate is a request-level guard before the claw
+  machine is entered — the same class as auth or a 404 for an unknown
+  pool, which `specs/tla/Claw.tla` doesn't model either. It adds no
+  persisted state and changes no transition: a refused try never draws,
+  never charges, and never claims a unique item, so the model's
+  invariants (a paid try is charged exactly its price, a unique item is
+  never stranded) still hold. The behavior is covered by server tests in
+  `server/test/stateMachines/claw.test.ts` instead.
+
 ## The price list
 
 Real money buys beech-bucks packs only (`bucks_10` … `bucks_200`,
@@ -112,11 +219,9 @@ entirely server-side.
   machine stays free, and the paid *extra* tries on the claw and vending
   machines are the exception: they are priced from expected value (see
   above), the odds are shown in the machine and in the guide before buying,
-  and a paid try never takes a starter gift. Paid random items are
-  restricted or banned in some countries (Belgium, the Netherlands at
-  times; age rules elsewhere) — a country check before selling extra tries
-  in those markets is still open, as is a review of the current
-  Apple/Google paid-random-item policies. There are no separate mystery
+  and a paid try is refused in Belgium, where paid random items are banned
+  (see "Paid random items: the country check" above for the policy review,
+  the Netherlands' position, and the gaps left open). There are no separate mystery
   boxes: the vending machine's paid balls are the mystery box (Mark,
   2026-11-27).
 - **No subscriptions** for now. A later "Beach club" ($2.99/month: a monthly

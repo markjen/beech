@@ -817,6 +817,15 @@
   font-size: 13px;
 }
 
+/* the odds of a paid try, on the machine next to the price (Apple 3.1.1,
+   Google Play Payments): the same size as the note, quieter */
+.claw-odds,
+.vending-odds {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  opacity: 0.8;
+}
+
 /* the one link in the claw and vending machines: odds and rules live in the
    guide on the website, not in the game */
 .guide-link {
@@ -961,9 +970,6 @@
   margin: 8px 0 4px;
   font-size: 13px;
 }
-
-
-
 
 
 

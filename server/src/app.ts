@@ -71,6 +71,7 @@ import { NOTIFY_PREFS, PUSH_DEVICES, lockPush, makeSender, pushTick, validEndpoi
 import { POOLS, GRAB_CHANCE, COOLDOWN_MAX_MS, COOLDOWN_MIN_MS, cooldownAfter, cryptoRandom, draw, grab, pullDay, starterPrize, STARTER, type Rarity } from './pulls.js';
 import { currentSet, drawVending, nextUtcMidnight } from './vending.js';
 import { CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS, claimPaidPull, paidTryPrice } from './paidPulls.js';
+import { countryCode, paidRandomBlocked } from './paidRandomCountries.js';
 import { DIG_FIND_DAILY_CAP, DIG_FIND_ROLL_COOLDOWN_MS, digDraw, qualifiesForFind } from './digFinds.js';
 import {
   adoptPet,
@@ -1724,6 +1725,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   app.get('/pulls', requireUser, async (c) => {
     const now = clock();
+    // a paid try is not offered where paid random items are restricted: the
+    // client declares its locale region (?country=BE), the same signal the
+    // web checkout sends to Xsolla. Absent or malformed: unknown, and the
+    // offer stays — the paid endpoint enforces the check for what is
+    // declared (server/src/paidRandomCountries.ts).
+    const rawCountry = c.req.query('country');
+    const country = rawCountry === undefined ? undefined : (countryCode(rawCountry) ?? undefined);
+    const blocked = paidRandomBlocked(country);
     const state = await freeAt(c.get('user').id);
     const daily = state.get('daily');
     type PoolStatus = {
@@ -1753,7 +1762,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         // how often the claw holds on to a ball of each rarity (a miss spends the go)
         grab: GRAB_CHANCE,
         free: !st || st.at <= now,
-        paidTry: { bucks: CLAW_EXTRA_GO_BUCKS },
+        paidTry: blocked ? undefined : { bucks: CLAW_EXTRA_GO_BUCKS },
         // the rest after a go is random (5 min to 3 h); older apps show this
         // one number, so it's the longest it can be
         nextCooldown: COOLDOWN_MAX_MS,
@@ -1778,7 +1787,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         odds: { ...set.odds, legendary: 0 },
         items: { ...set.items, legendary: [] },
         free: !st || st.at <= now,
-        paidTry: { bucks: VENDING_EXTRA_BALL_BUCKS },
+        paidTry: blocked ? undefined : { bucks: VENDING_EXTRA_BALL_BUCKS },
         nextCooldown: nextUtcMidnight(now) - now,
         nextFree: st && st.at > now ? st.at : now,
         set: { week: set.week, name: set.name },
@@ -1918,6 +1927,19 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (!pool && !set) fail(404, 'no such machine');
     const poolId = pool?.id ?? 'vending';
     const price = paidTryPrice(poolId) ?? fail(404, 'no paid tries for this machine');
+    // paid random items are restricted in some countries (Belgium): a paid
+    // try that declares one is refused before anything is drawn or charged
+    // — no bucks move, no prize is granted, no pull is logged. A request
+    // that declares no country (an old client, which sends no body) is
+    // allowed through; see server/src/paidRandomCountries.ts.
+    const rawCountry = await c.req.json().then(
+      (b) => (b as { country?: unknown } | null)?.country,
+      () => undefined,
+    );
+    const country = countryCode(rawCountry);
+    if (country === null) fail(400, 'country must be a two-letter code');
+    if (paidRandomBlocked(country))
+      fail(403, `paid extra tries aren't available in your country: paid random items are restricted in ${country}`);
     const me = c.get('user').id;
     const now = clock();
     // a paid try is exactly one draw, same as a free one — but it never gets
