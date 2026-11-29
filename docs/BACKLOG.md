@@ -174,12 +174,13 @@ picked up.
   plot is pointer-first — arrow keys nudge a selected tower and Delete
   removes it, but adding the first tower needs a tap. Presets give keyboard
   users a full castle to place for now.
-- [ ] **Little figure walking the waterline**: from the footprints
+- [x] **Little figure walking the waterline** (2026-11-29, PR #236): from the footprints
   line (Rose, Discord #feedback 2026-11-23). A small ambient figure
   strolling the waterline in chair view, leaving fading footprints
-  behind it. Did not ship with the free footprints item: there is no
-  character mesh, walk animation, or fading-decal system in the app,
-  so it needs a new render subsystem rather than an item.
+  behind it. A new render subsystem, not an item: pure-TS steering
+  (`src/world/waterlineFigure.ts`), one merged low-poly mesh driven by
+  the animal shader's gait weights plus a shader-faded print pool
+  (`src/render/waterlineFigure.ts`), 2 draw calls, lazily imported.
 - [ ] **Steam S6 (Storefront & launch)**: 2024+ Steam capsule & library
   assets, 1080p screenshots/trailer, Coming Soon page (≥14 days), and Valve
   Build Review (`public/privacy.html` already updated). See
