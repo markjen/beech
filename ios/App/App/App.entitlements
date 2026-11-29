@@ -6,5 +6,12 @@
 	<array>
 		<string>Default</string>
 	</array>
+	<!-- Universal Links: invite + visit links open in the app (server/src/appLinks.ts) -->
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>applinks:play.beech.games</string>
+		<string>applinks:beech.markjen.com</string>
+		<string>applinks:beechshore.com</string>
+	</array>
 </dict>
 </plist>

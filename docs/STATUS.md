@@ -370,6 +370,26 @@ beaches, with no change to the brush protocol (same start/move/end/
 cancel) or undo. Flatten, smooth, bulldozer and vacuum are unchanged.
 Tests in `tests/dragLevel.test.ts`.
 
+## Invite and visit links open in the apps (2026-11-29)
+
+An invite (`?invite=CODE`) or visit (`?visit=CODE`) link, or a short
+beechshore.com/CODE link, opens in the phone app when it is installed
+instead of in the browser. The server serves the association files
+(`server/src/appLinks.ts`, wired in `server/src/rootApp.ts`):
+`apple-app-site-association` on the game hosts for `?visit=` / `?invite=`
+and on beechshore.com for `/CODE` beach pages (its own six-letter pages
+excluded on iOS), and `assetlinks.json` with the Play app signing
+certificates' SHA-256 fingerprints on both. iOS claims the three hosts in
+`App.entitlements`; Android has an `autoVerify` intent filter on
+`MainActivity`. The Capacitor App plugin hands the URL to the web code
+(`src/net/appLinks.ts`), which reads the same codes (`appLinkCodes` in
+`src/net/share.ts`), so the invite is kept in `localStorage` and claimed
+after sign-in exactly like a web link's. Tests in `tests/share.test.ts`
+and `server/test/appLinks.test.ts`. The Android 6-letter patterns can't
+exclude, so `/rising`, `/random` and `/submit` match there too — the app
+ignores those codes and opens at home. Still open: try it on a real
+device (MOBILE.md, "App links").
+
 ## More state machines and proofs (2026-11-28)
 
 Four more machines are modelled in TLA+ and tested against the real

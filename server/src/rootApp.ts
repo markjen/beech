@@ -13,6 +13,7 @@ import path from 'node:path';
 
 import { guideHtml, releaseNotesHtml } from './guide.js';
 import { storyHtml } from './story.js';
+import { appleAppSiteAssociation, assetLinks } from './appLinks.js';
 import { createRateLimiter, httpLogger, logEvent } from './observability.js';
 import { createLiveBeaches, liveConfig, type LiveBeaches } from './liveBeach.js';
 import { landingHtml } from './landingSite.js';
@@ -109,6 +110,27 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
   const shoreUnder = createShoreSite(db, {
     base: '/shore', gameUrl: shore.gameUrl, imageLimiter, canonicalOrigin: new URL(shore.url).origin, publicDir, api, googleClientId: shore.googleClientId, appleClientId: shore.appleClientId, catchUp,
   });
+  // Universal Links / App Links (server/src/appLinks.ts): the association
+  // files live on the hosts the links use, with no redirect — so these
+  // routes run before the shore middleware below, which would otherwise
+  // swallow them (and redirect www). The game hosts claim ?visit= /
+  // ?invite=; beechshore.com claims its /CODE beach pages. The landing
+  // page and the merch store claim nothing, so their requests fall
+  // through to their own handlers below.
+  const noAppLinkHosts = new Set([
+    ...(opts.landing ?? DEFAULT_LANDING).hosts,
+    ...(opts.store ?? DEFAULT_STORE).hosts,
+  ].map((h) => h.toLowerCase()));
+  const wellKnown = (file: 'apple' | 'assetlinks') => async (c: Context, next: () => Promise<void>) => {
+    const host = (c.req.header('host') ?? '').toLowerCase().replace(/:\d+$/, '');
+    if (noAppLinkHosts.has(host)) return next();
+    const body = file === 'apple' ? appleAppSiteAssociation(shoreHosts.has(host) ? 'shore' : 'game') : assetLinks();
+    c.header('Content-Type', 'application/json');
+    c.header('Cache-Control', 'no-cache');
+    return c.body(body);
+  };
+  root.get('/.well-known/apple-app-site-association', wellKnown('apple'));
+  root.get('/.well-known/assetlinks.json', wellKnown('assetlinks'));
   root.use('*', async (c, next) => {
     const host = (c.req.header('host') ?? '').toLowerCase().replace(/:\d+$/, '');
     if (!shoreHosts.has(host)) return next();

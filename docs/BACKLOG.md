@@ -118,6 +118,11 @@ The single list of what's left to do, for the owner and for agents.
 
 ## In progress
 
+- [ ] **Invites: open in the apps** (2026-11-29, agent): Universal Links /
+  App Links so `?invite=` and `?visit=` links open the phone apps (the
+  invite code is kept in `localStorage`, so the claim works the same once
+  it lands).
+
 ## Up next (engineering)
 
 - [x] **Apple sign-in on the web** (2026-11-26): added Apple JS SDK popup sign-in (`webAppleSignIn` in `src/net/account.ts`) to the web sign-in screen and Settings → connected sign-ins when `VITE_APPLE_CLIENT_ID` is set (`Dockerfile`, `deploy-gcp.yml`). Owner setup: create a Sign in with Apple Services ID for `play.beech.games` and set `vars.APPLE_CLIENT_ID` + include it in `vars.APPLE_CLIENT_IDS`.
@@ -202,9 +207,6 @@ picked up.
 - [ ] **Push follow-ups**: try a real device on each platform once the
   owner setup is done (headless Chromium can't subscribe, so delivery is
   tested against a fake push service only).
-- [ ] **Invites: open in the apps**: Universal Links / App Links so
-  `?invite=` and `?visit=` links open the phone apps (the invite code is
-  kept in `localStorage`, so the claim works the same once it lands).
 
 ## Ideas
 

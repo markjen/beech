@@ -26,6 +26,19 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <!-- App Links: invite + visit links open in the app (server/src/appLinks.ts).
+                 The game hosts claim ?visit= / ?invite= (the path is "/"); beechshore.com
+                 claims its /CODE beach pages. Android patterns can't exclude, so the
+                 shore's own six-letter pages (/rising, /random, /submit) match too —
+                 the app ignores those codes and just opens at home (src/net/share.ts). -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="play.beech.games" android:path="/" />
+                <data android:scheme="https" android:host="beech.markjen.com" android:path="/" />
+                <data android:scheme="https" android:host="beechshore.com" android:pathPattern="/......" />
+            </intent-filter>
         </activity>
 
         <provider

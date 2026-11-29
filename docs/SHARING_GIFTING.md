@@ -39,11 +39,12 @@ same build works on the production domain and on any other host
 
 - **Web:** the link opens the production site, which is the full app with
   the same account. That's the whole of v1.
-- **Phone apps:** a link opens in the browser, not in the app. Routing
-  links into the native shell needs Universal Links (iOS) / App Links
-  (Android) plus the Capacitor App plugin to hand the URL to the web code —
-  a follow-up, not part of this change. The account is the same either
-  way, so nothing is lost by landing in the browser.
+- **Phone apps:** with the app installed, a link opens in the app, not the
+  browser — Universal Links (iOS) / App Links (Android), see
+  [MOBILE.md](MOBILE.md), "App links". The app reads the same `?visit=`
+  code from the link (or the code in a beechshore.com/CODE path) and lands
+  on that beach once signed in, exactly like opening the link on the web.
+  Without the app installed, the link opens in the browser as before.
 
 ### Privacy
 
@@ -172,7 +173,6 @@ see [INVITES_GUIDE.md](INVITES_GUIDE.md).)
 - A "gifts received" list, or a way to return/decline a gift.
 - Sharing a beach you're *visiting* (the copy-link button is on your own
   code; the shore bar has no share button yet).
-- Universal Links / App Links so a shared link opens in the phone apps.
 - A 1200×630 `og:image` for previews.
 - Gifting a whole beach as a place (as opposed to the `beach` inventory
   row that buys the allowance for one) — that's part of multi-beach,

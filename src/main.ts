@@ -52,7 +52,8 @@ import { ACCOUNTS_ENABLED, Account, AnimalsApi, ApiError, CheckpointApi, CopyApi
 import type { InboxPanel } from './ui/inbox';
 import type { VisitorCard } from './ui/visitorCard';
 import type { IconName } from './ui/hud';
-import { beachShareText, copyRequested, inviteCodeFromUrl, shoreAccountUrl, shoreBeachUrl, SHORE_URL, visitCodeFromUrl, withoutInviteParam, withoutVisitParam } from './net/share';
+import { beachShareText, copyRequested, inviteCodeFromUrl, shoreAccountUrl, shoreBeachUrl, SHORE_URL, visitCodeFromUrl, withoutInviteParam, withoutVisitParam, appLinkCodes } from './net/share';
+import { launchUrl, onAppUrl } from './net/appLinks';
 import { shareLink } from './ui/shareSheet';
 import { BeachGuide, type GuideHost } from './ui/guide';
 import { extraById, itemById, prizeName } from './world/items';
@@ -112,6 +113,8 @@ const writeInvite = (code: string | null) => {
 let inviteCode: string | null = null;
 /** the invite came in this page load's link (it also lands you on their beach) */
 let inviteFromLink: string | null = null;
+/** a visit code from a Universal / App Link that opened the phone app (src/net/appLinks.ts) */
+let appLinkVisit: string | null = null;
 if (ACCOUNTS_ENABLED) {
   inviteCode = inviteFromLink = inviteCodeFromUrl(location.search);
   if (inviteCode) {
@@ -159,6 +162,20 @@ async function chooseTier(s: Settings, worker: Worker): Promise<{ tier: QualityT
 const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
 
 async function boot() {
+  // a Universal / App Link that opened the phone app (native only): the
+  // same ?invite= / ?visit= codes as a web link, plus a beechshore.com/CODE
+  // share link. Resolved before the visit logic below reads them, and the
+  // invite is kept on the device like a web link's, so the claim works
+  // the same once the friend signs in.
+  const launched = await launchUrl();
+  if (launched) {
+    const codes = appLinkCodes(launched);
+    if (codes.invite) {
+      inviteCode = inviteFromLink = codes.invite;
+      writeInvite(codes.invite);
+    }
+    if (codes.visit) appLinkVisit = codes.visit;
+  }
   let settings = loadSettings();
   const canvas = document.getElementById('scene') as HTMLCanvasElement;
   const uiRoot = document.getElementById('ui')!;
@@ -2993,7 +3010,7 @@ async function boot() {
     });
     const acct = account;
     // a share link (?visit=CODE) waits for sign-in, then lands on that beach
-    let pendingVisit: string | null = visitCode ?? inviteFromLink;
+    let pendingVisit: string | null = visitCode ?? inviteFromLink ?? appLinkVisit;
     const applyPendingVisit = async () => {
       const me = account;
       if (!pendingVisit || !me?.user) return;
@@ -3011,6 +3028,20 @@ async function boot() {
         showToast(uiRoot, 'No beach has that code');
       }
     };
+    // a link tapped while the app is running (Universal Links / App Links):
+    // the same codes as a fresh link, applied on the spot — or kept pending
+    // for sign-in, like a web link, if nobody is signed in yet
+    onAppUrl((url) => {
+      const codes = appLinkCodes(url);
+      if (codes.invite) {
+        inviteCode = codes.invite;
+        writeInvite(codes.invite);
+      }
+      const code = codes.invite ?? codes.visit;
+      if (!code) return;
+      pendingVisit = code;
+      void applyPendingVisit();
+    });
     /** ?visit=CODE&copy=1: the copy sheet, once that beach is in view */
     let copyAfterVisit: string | null = null;
     // a device remembers which beach of yours was in front of it (a view bookmark, not a "current" beach)
@@ -4048,8 +4079,9 @@ async function boot() {
       if (u || acct.user) return;
       setSignInVisible(true);
       // a sign-up from a plain visit link counts as an invite of that beach's owner
-      if (visitCode && !readInvite()) writeInvite(visitCode);
-      const code = visitCode ?? inviteFromLink;
+      const linkVisit = visitCode ?? inviteFromLink ?? appLinkVisit;
+      if (linkVisit && !readInvite()) writeInvite(linkVisit);
+      const code = linkVisit;
       if (!code) {
         void nv.refresh();
         return;

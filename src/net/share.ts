@@ -90,3 +90,42 @@ export function beachShareText(owner: string | undefined, beachName?: string, yo
   if (yours) return beachName?.trim() ? `Come and see “${beachName.trim()}”, my beach on the shore 🏖️` : 'Come and see my beach on the shore 🏖️';
   return beachName?.trim() ? `Look at “${beachName.trim()}”, ${who}’s beach on the shore 🏖️` : `Look at ${who}’s beach on the shore 🏖️`;
 }
+
+// ---------------------------------------------------------------- app links
+// A Universal Link / App Link that opened the phone app (docs/INVITES_GUIDE.md,
+// "Follow-ups"): the same codes as a web link, read from the URL the native
+// shell hands over (src/net/appLinks.ts).
+
+/** The shore's own six-letter pages, which are not beaches. */
+const SHORE_PAGES = new Set(['rising', 'random', 'submit']);
+
+/**
+ * The invite / visit codes in a URL that opened the app, or none.
+ * `?invite=` and `?visit=` read like a web link (an invite also lands
+ * you on the inviter's beach); a beechshore.com/CODE share link carries
+ * its code in the path.
+ */
+export function appLinkCodes(url: string): { visit: string | null; invite: string | null } {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return { visit: null, invite: null };
+  }
+  const invite = inviteCodeFromUrl(u.search);
+  if (invite) return { visit: invite, invite };
+  const visit = visitCodeFromUrl(u.search);
+  if (visit) return { visit, invite: null };
+  let shoreHost = 'beechshore.com';
+  try {
+    shoreHost = new URL(SHORE_URL).hostname;
+  } catch {
+    /* keep the default */
+  }
+  const host = u.hostname.toLowerCase();
+  if (host === shoreHost || host === `www.${shoreHost}`) {
+    const code = u.pathname.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (code.length === 6 && !SHORE_PAGES.has(code.toLowerCase())) return { visit: code, invite: null };
+  }
+  return { visit: null, invite: null };
+}
