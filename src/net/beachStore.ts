@@ -3,6 +3,7 @@ import type { BeachSim } from '../sim/beachSim';
 import { applyRockCover, type PlacedObject } from '../sim/objects';
 import { decodeSand, encodeSand, fitDepth, fitWorld, objectsToSave, resampleWidth } from '../sim/sandCodec';
 import type { UndoHistory } from '../sim/undoStack';
+import { idbOutdatedSaveStore, type OutdatedSave, type OutdatedSaveStore } from './outdatedSaves';
 import { BeachGrids } from '../world/beachGrids';
 import { itemById } from '../world/items';
 
@@ -182,6 +183,8 @@ export class BeachStore {
     private backend: StoreBackend,
     private readonly seed = 1,
     readonly capacity = BEACH_STORE.capacity,
+    /** where saves refused as out of date (426) are kept for the reload */
+    private readonly outdated: OutdatedSaveStore = idbOutdatedSaveStore,
   ) {
     this.grids = new BeachGrids(grid, seed, rest);
   }
@@ -351,9 +354,14 @@ export class BeachStore {
     const reload = this.states.has(ref.id);
     const p = (async () => {
       const needSim = ref.owned && ref.id !== LOCAL_BEACH && !this.sources.has(ref.id);
-      let saved: Saved | null;
+      let serverSaved: Saved | null;
+      let kept: OutdatedSave | null = null;
       try {
-        [saved] = await Promise.all([this.backend.load(ref, { reload }), needSim ? loadEditSimCtor() : Promise.resolve(null)]);
+        [serverSaved, kept] = await Promise.all([
+          this.backend.load(ref, { reload }),
+          ref.owned ? this.outdated.get(ref.id).catch(() => null) : Promise.resolve(null),
+          needSim ? loadEditSimCtor() : Promise.resolve(null),
+        ]);
       } catch {
         return gen === this.generation ? this.states.get(ref.id) ?? null : null;
       }
@@ -361,11 +369,29 @@ export class BeachStore {
       const rows = this.sandRows(ref.id);
       let n = this.grid.nx * this.grids.withSand(rows ?? 0).ny;
       let sand: Sand = { delta: new Float32Array(n), objects: [] };
+      // A save this app's older build couldn't send (426) is kept on the
+      // device: it holds edits the server never got, so try it before the
+      // server's copy — unless the server moved on since it was kept
+      // (another device saved, or a restore), when it's no longer the
+      // newest work and is dropped. An unreadable kept save falls back to
+      // the server's copy instead of an empty beach.
+      const keptSaved: Saved | null =
+        kept &&
+        !(
+          (serverSaved !== null && (kept.baseUpdatedAt === null || serverSaved.updatedAt > kept.baseUpdatedAt)) ||
+          (serverSaved !== null && serverSaved.epoch !== undefined && kept.epoch !== undefined && serverSaved.epoch !== kept.epoch)
+        )
+          ? { location: kept.location, nx: kept.nx, ny: kept.ny, bytes: kept.bytes, updatedAt: serverSaved?.updatedAt ?? kept.baseUpdatedAt ?? 0, epoch: kept.epoch, version: serverSaved?.version }
+          : null;
+      if (kept && !keptSaved) void this.outdated.delete(ref.id);
+      const candidates = [...(keptSaved ? [keptSaved] : []), ...(serverSaved ? [serverSaved] : [])];
       /** the save was another depth than the beach's rows now: save it as it is now */
       let refit = false;
-      if (saved) {
+      let saved: Saved | null = null;
+      let fromKept = false;
+      for (const candidate of candidates) {
         try {
-          let d = resampleWidth(fitWorld(await decodeSand(saved.bytes)), this.grid.nx);
+          let d = resampleWidth(fitWorld(await decodeSand(candidate.bytes)), this.grid.nx);
           // as deep as its sand rows (a layout changed since the save), else as saved
           if (rows !== null && d.ny !== this.grids.withSand(rows).ny) {
             d = fitDepth(d, this.grids.withSand(rows).ny);
@@ -374,10 +400,19 @@ export class BeachStore {
           else if (d.ny < this.grid.ny) d = fitDepth(d, this.grid.ny);
           n = d.nx * d.ny;
           sand = { delta: d.delta, objects: d.objects, ...(d.cover ? { cover: d.cover } : {}) };
+          saved = candidate;
+          fromKept = candidate === keptSaved;
+          break;
         } catch {
-          // never make an unreadable save of yours editable as an empty beach
-          if (ref.owned) return this.states.get(ref.id) ?? null;
+          // an unreadable candidate falls through to the next one
+          if (candidate === keptSaved) void this.outdated.delete(ref.id);
+          continue;
         }
+      }
+      if (candidates.length > 0 && !saved) {
+        // never make an unreadable save of yours editable as an empty beach
+        if (ref.owned) return this.states.get(ref.id) ?? null;
+        saved = serverSaved;
       }
       if (gen !== this.generation) return null;
       const held = this.states.get(ref.id);
@@ -413,7 +448,8 @@ export class BeachStore {
       if (st.sim) st.sim.loadDelta(sand.delta, sand.objects, sand.cover);
       this.states.set(ref.id, st);
       if (held) for (const fn of this.listeners.reloaded) fn(ref.id);
-      if (refit && ref.owned) this.markDirty(ref.id);
+      // a kept save (or a refit) is newer than the server's copy: save it
+      if ((refit || fromKept) && ref.owned) this.markDirty(ref.id);
       this.changed(ref.id);
       return st;
     })().finally(() => {
@@ -601,12 +637,15 @@ export class BeachStore {
     const gen = this.generation;
     const revision = st.revision;
     this.set('saving');
+    // the save as encoded, so a refusal (426) can keep it on the device
+    let pending: { bytes: Uint8Array; ny: number } | null = null;
     try {
       const sand = await this.current(id);
       if (!sand || gen !== this.generation) return;
       const ny = sand.delta.length / this.grid.nx;
       const bytes = await encodeSand(sand.delta, this.grid.nx, ny, sand.objects, sand.cover);
       if (gen !== this.generation) return;
+      pending = { bytes, ny };
       const items = countItems(sand.objects);
       const ref: BeachRef = { id, code: st.code, owned: true, location: st.location };
       const r = await this.backend.save(ref, bytes, {
@@ -619,6 +658,8 @@ export class BeachStore {
       });
       if (gen !== this.generation) return;
       this.shortRetry.delete(id);
+      // the server has it now: nothing kept is owed anymore
+      void this.outdated.delete(id);
       st.savedRevision = Math.max(st.savedRevision, revision);
       st.updatedAt = r.updatedAt;
       st.fresh = false;
@@ -669,6 +710,27 @@ export class BeachStore {
         return;
       }
       if (status === 426) {
+        // the server won't take this build's saves: keep the refused save
+        // on the device, so the reload the app now offers doesn't lose
+        // what's unsaved. Awaited, so a reload straight after this save
+        // still finds it kept; a kept save that can't be written just
+        // means the reload loses the edits, as before.
+        if (pending) {
+          try {
+            await this.outdated.set({
+              beachId: id,
+              bytes: pending.bytes,
+              location: st.location || 'santa-monica',
+              nx: this.grid.nx,
+              ny: pending.ny,
+              epoch: st.epoch,
+              baseUpdatedAt: st.updatedAt,
+              stashedAt: Date.now(),
+            });
+          } catch {
+            // keeping it is best effort
+          }
+        }
         this.set('outdated');
         for (const fn of this.listeners.problem) fn(id, 'outdated');
         return;

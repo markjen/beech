@@ -640,7 +640,11 @@ picked up.
   on an older build (426 `stale build`, `X-App-Hosted: 1`); packaged apps
   are never refused for their build. The deploy workflow stamps the same
   SHA into the web bundle (`BUILD_ID`) and the server, and the smoke test
-  checks the two agree.
+  checks the two agree. Extended 2026-11-29 (PR #256): a refused save is
+  kept on the device (`src/net/outdatedSaves.ts`) and the next load restores
+  it and saves it again under the new build, and the Reload button saves
+  first — so the reload no longer loses unsaved edits. A kept save is
+  dropped when the server moved on since (another save, or a restore).
 - [x] **One active editor** (2026-11-24): after an older instance overwrote
   Riley's beach over a restore, only one tab/device/app edits at a time.
   A per-user edit token (`edit_sessions`, migration 25), claimed when a
