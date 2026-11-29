@@ -72,6 +72,21 @@ Read these first:
   test is still required; the TLA+ step is skipped only then, and the
   PR must say why no model change was needed. **No prod fix lands
   without its regression test.**
+- **Plan first.** When a work item is large enough to need a plan —
+  multi-part, cross-cutting, or touching shared state / public behavior
+  — write the plan before writing code: what, why, steps, risks,
+  verification. Get the plan reviewed (same route as code: an outside
+  agent, never yourself) before implementing it. For really big
+  changes, propose mockups + the plan for Mark's review first and do
+  not implement anything until he approves them. The live example is
+  custom lots (Nov 29): no static inland rows anymore, only beach sand
+  extension; shops, boardwalks, playgrounds, sidewalks and roads become
+  purchasable items players place on the sand to build custom lots. It
+  is going mockups-first — plan + mockups in a PR (#244), no
+  development until Mark approves the mockups. The earlier attempt to
+  reintroduce static inland rows in the 3D views (#231) was closed
+  Nov 29 for exactly this reason: it built the old direction before
+  the new one was agreed.
 - **Review and land a PR:** Use the shared [review-pr skill](.agents/skills/review-pr/SKILL.md). Invoke it as `$review-pr 123` in Codex or `/review-pr 123` in Claude Code. Follow it through the verified merge unless the request narrows the scope.
 - **Git & PR workflow:** All changes land via pull request — no direct
   commits to `main`, no exceptions for small or high-confidence
