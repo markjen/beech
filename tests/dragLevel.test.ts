@@ -128,4 +128,35 @@ describe('hold-and-drag levelling', () => {
     for (let k = 0; k < sim.n; k++) maxErr = Math.max(maxErr, Math.abs(sim.sand[k] - before[k]));
     expect(maxErr).toBeLessThan(0.02);
   });
+
+  it('a levelling dig never fills a hollow, and a levelling build never shaves a bump', () => {
+    for (const mode of ['dig', 'pile'] as const) {
+      // the same beach, stepped the same way, with and without the stroke:
+      // the sand slumps on its own, so compare against the untouched run
+      const run = (stroke: boolean): BeachSim => {
+        const sim = new BeachSim(grid, 1, quiet);
+        // a wide, deep hollow (for the dig) or a wide, tall plateau (for the
+        // build) across the far half of the path
+        for (let j = Math.floor(18.5 / sim.dx); j <= Math.floor(21.5 / sim.dx); j++) {
+          for (let i = Math.floor(17.6 / sim.dx); i <= Math.floor(20.5 / sim.dx); i++) sim.sand[j * sim.nx + i] += mode === 'dig' ? -0.6 : 0.6;
+        }
+        if (stroke) sim.beginStroke(16, 20, 0.5, mode);
+        hold(sim, 12);
+        if (stroke) drag(sim, 16, 19, 20, 0.5, 10);
+        else hold(sim, 10);
+        hold(sim, 5);
+        if (stroke) sim.endStroke();
+        return sim;
+      };
+      const control = run(false);
+      const sim = run(true);
+      const k = Math.floor(20 / sim.dx) * sim.nx + Math.floor(18.8 / sim.dx);
+      for (let i = 0; i < sim.n; i++) {
+        expect(Number.isFinite(sim.sand[i])).toBe(true);
+        expect(sim.sand[i]).toBeGreaterThanOrEqual(sim.bottom[i] - 1e-9);
+      }
+      if (mode === 'dig') expect(sim.sand[k]).toBeLessThanOrEqual(control.sand[k] + 1e-6);
+      else expect(sim.sand[k]).toBeGreaterThanOrEqual(control.sand[k] - 1e-6);
+    }
+  });
 });

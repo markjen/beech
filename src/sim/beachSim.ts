@@ -1382,7 +1382,8 @@ export class BeachSim {
 
   /**
    * One levelling dab: move the sand under the brush toward `target` (m),
-   * with the brush's usual soft edge, and remember the cells touched so
+   * in the tool's direction only (a dig lowers, a build raises), with the
+   * brush's usual soft edge, and remember the cells touched so
    * they follow the target while the stroke is held. Unlike a dig it makes
    * no rim: the dragged section comes out level. `amount` is the same
    * per-dab depth the incremental stamp uses, so one pass reaches the
@@ -1405,8 +1406,13 @@ export class BeachSim {
         const q = Math.sqrt((i - ci) * (i - ci) + (j - cj) * (j - cj)) / rc;
         if (q >= 1) continue;
         const k = j * nx + i;
-        const w = (1 - q * q) * (1 - q * q);
         const t = dig ? Math.max(target, bottom[k]) : target;
+        // A dig only ever takes sand away and a build only ever adds it:
+        // dragging a dig over lower ground (a hollow, the sea) doesn't fill
+        // it up to the target, and dragging a build over a dune doesn't
+        // shave it down. Those cells aren't part of the levelled section.
+        if (dig ? sand[k] <= t : sand[k] >= t) continue;
+        const w = (1 - q * q) * (1 - q * q);
         sand[k] += (t - sand[k]) * Math.min(1, w * amount * BRUSH.flattenRate);
         st.leveled.add(k);
       }
