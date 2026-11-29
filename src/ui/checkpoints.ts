@@ -13,11 +13,13 @@ import { unlockSteamAchievement } from '../platform/steamFeatures';
 
 /** A checkpoint's thumbnail from its saved bytes: a small top-down map, drawn on a canvas. */
 export async function thumbnailCanvas(bytes: Uint8Array, size = 72): Promise<HTMLCanvasElement> {
-  // No thumbnails when rendering is off (?norender, the e2e path): drawing
-  // the map is cheap, but the panel works fine without the picture. Callers
-  // already treat a missing thumbnail as optional, and thumbnails are
-  // covered by scripts/sandbox-e2e.mjs on a real device.
-  if (new URLSearchParams(location.search).has('norender')) throw new Error('thumbnails off with ?norender');
+  // Drawn even when rendering is off (?norender, the e2e path): the map is
+  // a 72x72 2D canvas (putImageData), not a WebGL draw, so it costs nothing
+  // on software rendering — and the old reason to skip it, reading the
+  // pixels back (toBlob, ~25 s a thumbnail), is gone since the canvas
+  // itself became the thumbnail (#188). Skipping it here used to break
+  // scripts/sandbox-e2e.mjs in its default mode, which waits for the drawn
+  // thumbnail.
   const b = fitWorld(await decodeSand(bytes));
   const c = document.createElement('canvas');
   c.width = c.height = size;

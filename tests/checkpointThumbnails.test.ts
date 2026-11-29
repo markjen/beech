@@ -32,4 +32,14 @@ describe('checkpoint thumbnails', () => {
     expect(read('src/ui/checkpoints.ts')).toContain("dataset.drawn = '1'");
     expect(read('scripts/sandbox-e2e.mjs')).toContain('.cp-thumb[data-drawn]');
   });
+
+  it('draws even with ?norender (the e2e default)', () => {
+    // The thumbnail is a 72x72 2D canvas, not a WebGL draw and never a
+    // pixel readback, so there is no reason to skip it when rendering is
+    // off — and the sandbox e2e runs with ?norender by default and waits
+    // for the drawn thumbnail. A guard here used to fail that script.
+    const src = read('src/ui/checkpoints.ts');
+    expect(src).not.toContain("has('norender')");
+    expect(src).not.toContain('thumbnails off');
+  });
 });
