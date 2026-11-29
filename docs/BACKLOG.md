@@ -118,11 +118,6 @@ The single list of what's left to do, for the owner and for agents.
 
 ## In progress
 
-- [ ] **Invites: open in the apps** (2026-11-29, agent): Universal Links /
-  App Links so `?invite=` and `?visit=` links open the phone apps (the
-  invite code is kept in `localStorage`, so the claim works the same once
-  it lands).
-
 ## Up next (engineering)
 
 - [x] **Apple sign-in on the web** (2026-11-26): added Apple JS SDK popup sign-in (`webAppleSignIn` in `src/net/account.ts`) to the web sign-in screen and Settings → connected sign-ins when `VITE_APPLE_CLIENT_ID` is set (`Dockerfile`, `deploy-gcp.yml`). Owner setup: create a Sign in with Apple Services ID for `play.beech.games` and set `vars.APPLE_CLIENT_ID` + include it in `vars.APPLE_CLIENT_IDS`.
@@ -237,6 +232,14 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Invites: open in the apps** (2026-11-29; agent): Universal Links /
+  App Links so `?invite=` and `?visit=` links open the phone apps — the
+  server serves `apple-app-site-association` and `assetlinks.json` on the
+  game hosts (`?visit=` / `?invite=`) and beechshore.com (`/CODE`); iOS
+  claims the hosts in `App.entitlements`, Android has an `autoVerify`
+  intent filter, and the Capacitor App plugin hands the URL to the web
+  code, which reads the same codes (invite kept in `localStorage`, claimed
+  after sign-in like a web link's). PR #240, awaiting outside review.
 - [x] **Pet Builder: make it yours, never make it ugly** (2026-11-28; agent):
   a small builder for every pet — Body × Face × Detail × Palette, 108
   combinations per species, all valid by construction, Monument Valley style
