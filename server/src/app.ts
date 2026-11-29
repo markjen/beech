@@ -696,7 +696,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, $2, $3, 'gift', $4)", [
         c.get('user').id,
         item,
-        Math.max(1, Math.min(10, Number(quantity) || 1)),
+        release ? 1 : Math.max(1, Math.min(10, Number(quantity) || 1)),
         cfg.now?.() ?? Date.now(),
       ]);
     } catch (e) {
