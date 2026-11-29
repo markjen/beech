@@ -1,5 +1,6 @@
 import type { GridSpec } from '../config';
 import type { BrushMode, CastleShape, SimFlags, SimStats } from './beachSim';
+import type { CastleDesign } from '../world/castleDesign';
 import type { ObjectState, PlacedObject } from './objects';
 import type { UndoHistory } from './undoStack';
 
@@ -12,6 +13,7 @@ export type ToWorker =
   | { type: 'brush'; phase: 'start' | 'move'; x: number; y: number; r: number; mode: BrushMode }
   | { type: 'brush'; phase: 'end' | 'cancel' }
   | { type: 'castle'; x: number; y: number; shape: CastleShape }
+  | { type: 'castle-design'; x: number; y: number; design: CastleDesign }
   | { type: 'undo' }
   | { type: 'redo' }
   | { type: 'reset' }

@@ -1,5 +1,6 @@
 import {
   BRUSH,
+  CASTLE_DESIGN,
   EROSION,
   PROFILE,
   SAND,
@@ -9,6 +10,14 @@ import {
   WAVES,
   type GridSpec,
 } from '../config';
+import {
+  castleDesignRadiusM,
+  moatRingRadiusM,
+  towerCenterM,
+  towerHeightM,
+  towerRadiusM,
+  type CastleDesign,
+} from '../world/castleDesign';
 import { buildRestProfile } from './profile';
 import { makeSwell, swellAt, swellEnvelope, tideAt, type Swell } from './waves';
 import { UndoStack, type UndoEntry, type UndoHistory } from './undoStack';
@@ -1179,17 +1188,116 @@ export class BeachSim {
   moldCastle(x: number, y: number, shape: CastleShape): void {
     const [ci, cj] = this.toCell(x, y);
     const radius = SANDCASTLE.radius / this.dx;
+    const before = this.sand.slice();
+    this.addTower(ci, cj, radius, SANDCASTLE.height, shape);
+    const entry = this.diffRegion(
+      before,
+      Math.max(0, Math.floor(ci - radius)),
+      Math.max(0, Math.floor(cj - radius)),
+      Math.min(this.nx - 1, Math.ceil(ci + radius)),
+      Math.min(this.ny - 1, Math.ceil(cj + radius)),
+    );
+    if (entry) this.undo.push(entry);
+  }
+
+  /** Raise one tower out of the sand, with the mold's flat-topped profile. */
+  private addTower(ci: number, cj: number, radius: number, height: number, shape: CastleShape): void {
     const i0 = Math.max(0, Math.floor(ci - radius));
     const i1 = Math.min(this.nx - 1, Math.ceil(ci + radius));
     const j0 = Math.max(0, Math.floor(cj - radius));
     const j1 = Math.min(this.ny - 1, Math.ceil(cj + radius));
-    const before = this.sand.slice();
     for (let j = j0; j <= j1; j++) {
       for (let i = i0; i <= i1; i++) {
         const dx = Math.abs(i - ci);
         const dy = Math.abs(j - cj);
         const distance = shape === 'square' ? Math.max(dx, dy) : Math.hypot(dx, dy);
-        this.sand[j * this.nx + i] += SANDCASTLE.height * (1 - smoothstep(SANDCASTLE.flatTop, 1, distance / radius));
+        this.sand[j * this.nx + i] += height * (1 - smoothstep(SANDCASTLE.flatTop, 1, distance / radius));
+      }
+    }
+  }
+
+  /**
+   * Stamp a designed sandcastle (Dirt → Build a sandcastle) in one tap:
+   * the moat dug first, then crenellated wall ridges between towers, then
+   * the towers themselves, the flagged one taller with a spire on top. One
+   * undo step for the whole castle, like a single mold. A design with no
+   * towers stamps nothing.
+   */
+  moldCastleDesign(x: number, y: number, design: CastleDesign): void {
+    if (design.towers.length === 0) return;
+    const [ccx, ccy] = this.toCell(x, y);
+    const radius = castleDesignRadiusM(design) / this.dx;
+    const i0 = Math.max(0, Math.floor(ccx - radius));
+    const i1 = Math.min(this.nx - 1, Math.ceil(ccx + radius));
+    const j0 = Math.max(0, Math.floor(ccy - radius));
+    const j1 = Math.min(this.ny - 1, Math.ceil(ccy + radius));
+    const before = this.sand.slice();
+    // the moat first, so towers and walls stand on its inner edge; never
+    // below the floor, like the dig brush
+    const ringM = moatRingRadiusM(design);
+    if (ringM !== null) {
+      const ring = ringM / this.dx;
+      const width = CASTLE_DESIGN.moatWidth / this.dx;
+      for (let j = j0; j <= j1; j++) {
+        for (let i = i0; i <= i1; i++) {
+          const d = Math.abs(Math.hypot(i - ccx, j - ccy) - ring);
+          if (d >= width) continue;
+          const k = j * this.nx + i;
+          const dug = CASTLE_DESIGN.moatDepth * (1 - smoothstep(0.5, 1, d / width));
+          this.sand[k] = Math.max(this.bottom[k], this.sand[k] - dug);
+        }
+      }
+    }
+    // walls: a ridge between two towers, breathing along its length so the
+    // top reads as battlements
+    const halfW = CASTLE_DESIGN.wallHalfWidth / this.dx;
+    for (const w of design.walls) {
+      const a = design.towers[w.a];
+      const b = design.towers[w.b];
+      if (!a || !b) continue;
+      const ca = towerCenterM(a);
+      const cb = towerCenterM(b);
+      const ax = ccx + ca.x / this.dx;
+      const ay = ccy + ca.y / this.dx;
+      const bx = ccx + cb.x / this.dx;
+      const by = ccy + cb.y / this.dx;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-6) continue;
+      const wi0 = Math.max(0, Math.floor(Math.min(ax, bx) - halfW));
+      const wi1 = Math.min(this.nx - 1, Math.ceil(Math.max(ax, bx) + halfW));
+      const wj0 = Math.max(0, Math.floor(Math.min(ay, by) - halfW));
+      const wj1 = Math.min(this.ny - 1, Math.ceil(Math.max(ay, by) + halfW));
+      for (let j = wj0; j <= wj1; j++) {
+        for (let i = wi0; i <= wi1; i++) {
+          const px = i - ax;
+          const py = j - ay;
+          const t = Math.min(1, Math.max(0, (px * dx + py * dy) / (len * len)));
+          const d = Math.hypot(px - t * dx, py - t * dy);
+          if (d >= halfW) continue;
+          const alongM = t * len * this.dx;
+          const crenel =
+            1 - CASTLE_DESIGN.crenelDepth * (0.5 + 0.5 * Math.cos((2 * Math.PI * alongM) / CASTLE_DESIGN.crenelPeriod));
+          this.sand[j * this.nx + i] +=
+            CASTLE_DESIGN.wallHeight * (1 - smoothstep(0.6, 1, d / halfW)) * crenel;
+        }
+      }
+    }
+    // towers, the flagged one taller with a narrow spire on top
+    for (let ti = 0; ti < design.towers.length; ti++) {
+      const t = design.towers[ti];
+      const c = towerCenterM(t);
+      const height = towerHeightM(t.size) + (design.flag === ti ? CASTLE_DESIGN.flagExtra : 0);
+      this.addTower(ccx + c.x / this.dx, ccy + c.y / this.dx, towerRadiusM(t.size) / this.dx, height, t.shape);
+      if (design.flag === ti) {
+        this.addTower(
+          ccx + c.x / this.dx,
+          ccy + c.y / this.dx,
+          CASTLE_DESIGN.spireRadius / this.dx,
+          CASTLE_DESIGN.spireHeight,
+          'round',
+        );
       }
     }
     const entry = this.diffRegion(before, i0, j0, i1, j1);

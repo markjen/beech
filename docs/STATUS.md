@@ -2046,3 +2046,23 @@ https://beech.games/story (`server/src/story.ts`) tells how beech was built in a
 
 Players can choose a screen name instead of using their real name from Google/Apple/Steam. Migration 49 adds `users.name_chosen` (`BOOLEAN NOT NULL DEFAULT false`); once set via `PATCH /api/me` (in-game Manage → Settings, `src/ui/accountPanel.ts`) or `PATCH /account/api/name` (beechshore `/account`, `server/src/accountPage.ts`), subsequent sign-ins keep the chosen name instead of overwriting it with the provider's name (`WHERE NOT name_chosen`). Account merges (`server/src/accountMerge.ts`) preserve a chosen screen name when the survivor hasn't chosen one. Validation (`checkScreenName` in `server/src/inbox.ts`) allows 1–30 characters and blocks links, handles, phone numbers, and blocked words. No TLA+ model: single-row user profile attribute updated atomically.
 
+## Sandcastle builder (2026-11-29)
+
+- Dirt → Build a sandcastle opens a builder sheet (`src/ui/castleBuilder.ts`,
+  lazily loaded like the Pet Builder): a top-down plot where towers
+  (round/square, three sizes) are tapped in, walls join two towers, a moat
+  ring and a flag toggle on. Two presets (Keep, Fort) and New; arrow keys
+  nudge a selected tower, Delete takes it away. The design is kept on this
+  device (`localStorage`, `src/world/castleDesign.ts`) as it is built, and
+  Place arms it as the castle tool; the next tap stamps the whole castle
+  into the sand (`BeachSim.moldCastleDesign`, one undo step), through the
+  worker like the molds and on linked beaches through
+  `NeighborView.moldCastleDesign`.
+- A stamped castle is sand, not an object: it erodes, saves and undoes with
+  the beach, and the shop's legendary sandcastle item is untouched. No TLA+
+  model: no new server state — the design lives on the device and the stamp
+  is the existing sand save (BeachEditing). Server-saved designs (so they
+  follow the player across devices) stay a backlog follow-up, model first.
+- Not done: adding the first tower from the keyboard (the plot is
+  pointer-first; presets give keyboard users a full castle to place).
+

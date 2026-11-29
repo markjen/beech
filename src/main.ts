@@ -40,6 +40,8 @@ import type { SocialHub } from './ui/socialHub';
 import { SettingsSheet, StartScreen, showActionToast, showPaneToast, showToast } from './ui/overlays';
 import { InventoryTray, PlaceBar, sd } from './ui/inventory';
 import type { PetBuilder } from './ui/petBuilder';
+import type { CastleBuilder } from './ui/castleBuilder';
+import type { CastleDesign } from './world/castleDesign';
 import type { PetAppearance } from './world/petAppearance';
 import type { ClawMachine } from './ui/clawMachine';
 import type { DigFind } from './ui/digFind';
@@ -1189,6 +1191,7 @@ async function boot() {
     { id: 'dozer', icon: 'dozer', label: 'Bulldozer' },
     { id: 'round', icon: 'castleRound', label: 'Round sandcastle', sep: true },
     { id: 'square', icon: 'castleSquare', label: 'Square sandcastle' },
+    { id: 'castle-builder', icon: 'castleRound', label: 'Build a sandcastle', sep: true },
   ];
   /** number keys 1-5: look, dig, build, blend, bulldozer */
   const KEY_TOOLS = ['look', 'dig', 'pile', 'smooth', 'dozer'] as const;
@@ -1196,13 +1199,15 @@ async function boot() {
   let sandMode: SandMode = 'dig';
   let clearingMode: ClearingMode = 'dozer';
   let castleShape: CastleShape = 'round';
+  /** the designed castle the castle tool stamps (null until the builder places one) */
+  let castleDesign: CastleDesign | null = null;
   /** the dirt tool the Dirt button picks up again */
   let lastDirt = 'dig';
   /** Minimal: the rail is closed, only the palm shows (and the view only moves) */
   let collapsed = true;
   /** highlight the active tool: the hand, the bag (an item in hand), or a dirt tool */
   const syncToolUI = () =>
-    hud.setTool(placing || snackInHand || petInHand ? 'place' : tool === 'sand' ? sandMode : tool === 'clearing' ? clearingMode : tool === 'castle' ? castleShape : tool);
+    hud.setTool(placing || snackInHand || petInHand ? 'place' : tool === 'sand' ? sandMode : tool === 'clearing' ? clearingMode : tool === 'castle' ? castleShape : tool === 'castle-design' ? 'castle-builder' : tool);
   const syncLookOnly = () => {
     gestures.tapToPlace = feedSpot !== null;
     gestures.lookOnly = !feedSpot && (collapsed || (!placing && !snackInHand && !petInHand && tool === 'look'));
@@ -1219,6 +1224,10 @@ async function boot() {
     } else if (id === 'round' || id === 'square') {
       tool = 'castle';
       castleShape = id;
+    } else if (id === 'castle-builder') {
+      // opening the builder leaves the current tool alone; Place arms the design
+      lastDirt = 'castle-builder';
+      openCastleBuilder();
     } else {
       tool = 'look';
     }
@@ -1266,6 +1275,34 @@ async function boot() {
       petBuilderP = null;
       throw e;
     }));
+
+  // the Sandcastle Builder (Dirt → Build a sandcastle): design a castle on
+  // a plot, then stamp it onto the sand. Loaded on first open, like the Pet
+  // Builder; the module is small (a 2D canvas preview, no Babylon), so the
+  // main bundle doesn't need it (perf/budget.json).
+  let castleBuilderP: Promise<CastleBuilder> | null = null;
+  const loadCastleBuilder = () =>
+    (castleBuilderP ??= import('./ui/castleBuilder').then((m) => new m.CastleBuilder(hud.root)).catch((e: unknown) => {
+      castleBuilderP = null;
+      throw e;
+    }));
+  const openCastleBuilder = () => {
+    void loadCastleBuilder()
+      .then((builder) =>
+        builder.open({
+          onPlace: (design) => {
+            castleDesign = design;
+            tool = 'castle-design';
+            lastDirt = 'castle-builder';
+            placing = null;
+            syncLookOnly();
+            syncToolUI();
+            haptics.impact('light');
+          },
+        }),
+      )
+      .catch(() => showToast(uiRoot, 'Could not open the sandcastle builder.'));
+  };
 
   // beach files (docs/BEACH_FILE.md): export what's here, import a designed beach
   const loadBeachFileMods = () => Promise.all([import('./ui/beachFileDialog'), import('./world/beachFile')]);
@@ -1349,6 +1386,20 @@ async function boot() {
       markDirty();
     } else {
       neighbors?.moldCastle(hit.target.beachId, s.x, s.y, castleShape);
+    }
+    recordEditTarget(hit.target);
+    haptics.impact('medium');
+  };
+
+  /** Stamp the designed castle (Dirt → Build a sandcastle → Place castle). */
+  const stampCastleDesign = (hit: Hit | null) => {
+    if (!hit || !castleDesign) return;
+    const s = toSim(hit);
+    if (isLive(hit.target.beachId)) {
+      send({ type: 'castle-design', ...s, design: castleDesign });
+      markDirty();
+    } else {
+      neighbors?.moldCastleDesign(hit.target.beachId, s.x, s.y, castleDesign);
     }
     recordEditTarget(hit.target);
     haptics.impact('medium');
@@ -1946,7 +1997,11 @@ async function boot() {
         press = {
           sx,
           sy,
-          ...(tool === 'castle' ? { mold: () => moldCastle(hit) } : {}),
+          ...(tool === 'castle'
+            ? { mold: () => moldCastle(hit) }
+            : tool === 'castle-design'
+              ? { mold: () => stampCastleDesign(hit) }
+              : {}),
           timer: window.setTimeout(() => {
             press = null;
             if (snackAt(hit)) pickUpSnack('hand');
@@ -1956,6 +2011,10 @@ async function boot() {
       }
       if (tool === 'castle') {
         moldCastle(hit);
+        return;
+      }
+      if (tool === 'castle-design') {
+        stampCastleDesign(hit);
         return;
       }
       // pressing on a thing: hold still to pick it up (a move or a quick tap digs)
@@ -2175,6 +2234,10 @@ async function boot() {
       }
       if (tool === 'castle') {
         moldCastle(hit);
+        return;
+      }
+      if (tool === 'castle-design') {
+        stampCastleDesign(hit);
         return;
       }
       startDig(sx, sy);

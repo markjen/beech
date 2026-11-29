@@ -118,6 +118,14 @@ The single list of what's left to do, for the owner and for agents.
 
 ## In progress
 
+- [ ] **Sandcastle mini-game: customize detailed sandcastles**
+  **(model first, if castles are saved, unlocked or spent)** (2026-11-29,
+  agent): Rose asked for more sandcastle shapes (Discord #feedback,
+  2026-11-23); Mark (2026-11-24) chose a mini-game instead — let users
+  build and customize a detailed sandcastle (towers, walls, moat,
+  decorations) rather than adding more preset shapes. The shop sandcastle
+  (20-beech-buck legendary) stays as is.
+
 ## Up next (engineering)
 
 - [x] **Apple sign-in on the web** (2026-11-26): added Apple JS SDK popup sign-in (`webAppleSignIn` in `src/net/account.ts`) to the web sign-in screen and Settings → connected sign-ins when `VITE_APPLE_CLIENT_ID` is set (`Dockerfile`, `deploy-gcp.yml`). Owner setup: create a Sign in with Apple Services ID for `play.beech.games` and set `vars.APPLE_CLIENT_ID` + include it in `vars.APPLE_CLIENT_IDS`.
@@ -146,13 +154,14 @@ picked up.
   saving device per owner (a lease) if two devices fighting shows up
   **(model first: extend `specs/tla/BeachEditing.tla`)**. See
   [LIVE_SIM.md](LIVE_SIM.md).
-- [ ] **Sandcastle mini-game: customize detailed sandcastles**
-  **(model first, if castles are saved, unlocked or spent)**: Rose
-  asked for more sandcastle shapes (Discord #feedback, 2026-11-23);
-  Mark (2026-11-24) chose a mini-game instead — let users build and
-  customize a detailed sandcastle (towers, walls, moat, decorations)
-  rather than adding more preset shapes. The shop sandcastle (20 beech
-  bucks, legendary) stays as is.
+- [ ] **Sandcastle designs on the server (model first)**: save a designed
+  castle to the server so it follows the player across devices (the v1
+  builder keeps it on the device only). New state the server keeps → a new
+  `specs/tla/Sandcastles.tla` first (STATE_MACHINES.md, model-first).
+- [ ] **Sandcastle builder: place towers from the keyboard**: the builder's
+  plot is pointer-first — arrow keys nudge a selected tower and Delete
+  removes it, but adding the first tower needs a tap. Presets give keyboard
+  users a full castle to place for now.
 - [ ] **Little figure walking the waterline**: from the footprints
   line (Rose, Discord #feedback 2026-11-23). A small ambient figure
   strolling the waterline in chair view, leaving fading footprints

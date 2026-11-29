@@ -179,8 +179,9 @@ entry.
 Things you own that aren't placed on the sand: **Extra beach**
 (`EXTRAS` in `src/world/items.ts`) — a whole second beach of your own.
 
-Not here: the sandcastle mini-game stays a backlog to-do
-(`docs/BACKLOG.md`) — it is not an item.
+Not here: the sandcastle builder (Dirt → Build a sandcastle) stamps a
+designed castle into the sand — it is not an item. The shop sandcastle
+above is the separate bought item.
 
 ## Renders
 
