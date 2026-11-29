@@ -422,7 +422,7 @@ picked up.
   to an *i*); the Inbox hub (Inbox, Leaderboard, Starred, Visit by
   code); the Bag as a modal; Manage tabs Beaches, Checkpoints, Settings,
   Help; four-step wave strength; reverse isometric view. See STATUS.md.
-- [x] **Palm-first UI, follow-ups** (2026-11-29, PR #NNN): stars and
+- [x] **Palm-first UI, follow-ups** (2026-11-29, PR #233): stars and
   finds-today chips done 2026-11-27; no credit/sand-bucks chip (Mark,
   2026-11-26, the balance is only useful in the shop). Tap-the-sand-to-close
   done: a tap on the sand closes the rail like the × — unless that tap
