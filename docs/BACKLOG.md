@@ -589,10 +589,13 @@ picked up.
 - [x] **API rate limiting** (2026-11-24): per client IP, 300 requests a
   minute on the API and 20 sign-ins; the stores' webhooks are exempt. 429
   with `Retry-After`.
-- [x] **Unique items** (2026-11-24): one owner in the whole game
-  (`unique_items`, migration 16). A draw of one that's taken gives a rare
-  instead; a gift moves the owner; an owner who deletes their account frees
-  it. The bag shows "one of a kind · found by …".
+- [x] **Unique items** (2026-11-24, finished 2026-11-29, PR #239): one owner
+  in the whole game (`unique_items`, migration 16). A draw of one that's
+  taken gives a rare instead; a gift moves the owner; an owner who deletes
+  their account frees it. The bag shows "one of a kind · found by …", and
+  the guide catalog names the first finder (or "never found yet"). A partial
+  unique index on `inventory` (migration 51) is the backstop: at most one
+  live row per unique item.
 - [x] **Already built, tidied from the queue** (2026-11-24): more than one
   beach (MULTI_BEACH.md), the shop with App Store / Play billing and web
   checkout (PRICING.md, WEB_PAYMENTS.md), and keeping a beach off the shore
