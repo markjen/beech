@@ -20,6 +20,7 @@ import {
   addCastleTower,
   blankCastleDesign,
   CASTLE_PRESETS,
+  cycleCastleTowerSelection,
   keepCastleDesign,
   loadCastleDesign,
   moatRingRadiusM,
@@ -86,7 +87,7 @@ export class CastleBuilder {
       <div class="castle-builder-card">
         <button type="button" class="castle-builder-close" aria-label="Close">×</button>
         <h2>Build a sandcastle</h2>
-        <canvas width="${CANVAS}" height="${CANVAS}" tabindex="0" data-own-arrows role="img" aria-label="Top-down preview of your sandcastle. Press Space to add a tower, arrow keys to move the selected tower."></canvas>
+        <canvas width="${CANVAS}" height="${CANVAS}" tabindex="0" data-own-arrows role="img" aria-label="Top-down preview of your sandcastle. Press Space to add a tower, [ and ] to move between towers, arrow keys to move the selected tower."></canvas>
         <p class="castle-builder-hint" role="status"></p>
         <div class="castle-builder-row" role="group" aria-label="Build mode">
           <button type="button" class="castle-builder-opt" data-mode="tower">Tower</button>
@@ -301,7 +302,18 @@ export class CastleBuilder {
     this.changed();
   }
 
-  /** Space adds a tower at the plot centre; arrow keys nudge the selected tower, Delete takes it away */
+  /** [ and ] move the selection between towers, wrapping at either end — like a tap, so the shape and size buttons follow the newly selected tower */
+  private cycleSelection(dir: 'prev' | 'next'): void {
+    const next = cycleCastleTowerSelection(this.working.towers.length, this.selected, dir);
+    if (next === null || next === this.selected) return;
+    this.selected = next;
+    const t = this.working.towers[next];
+    this.nextShape = t.shape;
+    this.nextSize = t.size;
+    this.sync();
+  }
+
+  /** Space adds a tower at the plot centre; [ and ] move the selection between towers; arrow keys nudge the selected tower, Delete takes it away */
   private onPlotKey(e: KeyboardEvent): void {
     if (e.key === ' ') {
       // Space, not Enter: the D-pad navigator takes Enter to activate the
@@ -309,6 +321,13 @@ export class CastleBuilder {
       if (e.repeat) return;
       e.preventDefault();
       this.addTowerAtCentre();
+      return;
+    }
+    if (e.key === '[' || e.key === ']') {
+      // [ and ] are not arrows or Enter, so the D-pad navigator leaves
+      // them alone — they reach the plot like Space does
+      e.preventDefault();
+      this.cycleSelection(e.key === '[' ? 'prev' : 'next');
       return;
     }
     if (this.selected === null) return;
@@ -369,7 +388,7 @@ export class CastleBuilder {
             : 'Now tap the tower to join it to.'
           : this.working.towers.length === 0
             ? 'Press Space to add a tower in the middle, or tap the sand.'
-            : 'Tap the sand — or press Space — to add a tower, or tap a tower to select it and change it. Arrow keys nudge the selected tower; Delete removes it.';
+            : 'Tap the sand — or press Space — to add a tower, or tap a tower to select it and change it. Arrow keys nudge the selected tower; [ and ] move between towers; Delete removes it.';
     this.modeTowerBtn.classList.toggle('on', this.mode === 'tower');
     this.modeWallBtn.classList.toggle('on', this.mode === 'wall');
     this.modeTowerBtn.setAttribute('aria-pressed', String(this.mode === 'tower'));
