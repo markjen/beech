@@ -37,6 +37,11 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="play.beech.games" android:path="/" />
                 <data android:scheme="https" android:host="beech.markjen.com" android:path="/" />
+            </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="beechshore.com" android:pathPattern="/......" />
             </intent-filter>
         </activity>
