@@ -331,8 +331,10 @@ void main() {
   float shade = 0.0;
   for (int i = 0; i < 8; i++) {
     vec4 s = shadows[i];
-    float d = length(vWorld.xz - s.xy);
-    shade += s.w * (1.0 - smoothstep(s.z * 0.7, s.z, d));
+    if (s.w > 0.0) {
+      float d = length(vWorld.xz - s.xy);
+      shade += s.w * (1.0 - smoothstep(s.z * 0.7, s.z, d));
+    }
   }
   col *= 1.0 - clamp(shade, 0.0, 0.55);
   float d = length(vWorld.xz - brush.xy);
