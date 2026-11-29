@@ -186,3 +186,58 @@ describe('migration 29: checkpoint source beach', () => {
     }
   });
 });
+
+describe('migration 51: one live row per unique item', () => {
+  it('keeps the earliest holder, then refuses a second live copy', async () => {
+    const db = await openEmptyTestDb();
+    try {
+      await migrate(db, 50);
+      const [a, b, c] = ['a1', 'b2', 'c3'].map(
+        (x, i) => `0000000${i}-0000-4000-8000-0000000000${x}`,
+      );
+      for (const [id, code] of [
+        [a, 'AAAAAA'],
+        [b, 'BBBBBB'],
+        [c, 'CCCCCC'],
+      ] as const)
+        await db.query(
+          "INSERT INTO users (id, provider, provider_sub, name, neighbor_code, created_at) VALUES ($1, 'dev', $2, $2, $3, 1)",
+          [id, code, code],
+        );
+      // two live copies from before the claim, and a spent (quantity 0) row
+      // left by a gift — only the earliest live one survives the migration
+      await db.query(
+        `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES
+          ($1, 'nautilus', 1, 'pull', 10), ($2, 'nautilus', 1, 'pull', 20), ($3, 'nautilus', 0, 'pull', 5)`,
+        [a, b, c],
+      );
+      await migrate(db);
+      const live = await db.query<{ user_id: string; quantity: number }>(
+        "SELECT user_id, quantity FROM inventory WHERE item_id = 'nautilus' AND quantity > 0",
+      );
+      expect(live.map((r) => [r.user_id, Number(r.quantity)])).toEqual([[a, 1]]);
+      // a second live copy is refused, whoever would hold it
+      await expect(
+        db.query(
+          "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'nautilus', 1, 'pull', 30)",
+          [b],
+        ),
+      ).rejects.toThrow(/duplicate key value violates unique constraint/);
+      // ... but a non-unique item still stacks, and spending the live row
+      // (a gift leaves the giver at 0) frees the item for a new live row
+      await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'conch', 1, 'pull', 30)", [b]);
+      await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'conch', 1, 'pull', 31)", [b]);
+      await db.query("UPDATE inventory SET quantity = 0 WHERE user_id = $1 AND item_id = 'nautilus'", [a]);
+      await db.query(
+        "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'nautilus', 1, 'gift', 40)",
+        [b],
+      );
+      const after = await db.query<{ user_id: string }>(
+        "SELECT user_id FROM inventory WHERE item_id = 'nautilus' AND quantity > 0",
+      );
+      expect(after.map((r) => r.user_id)).toEqual([b]);
+    } finally {
+      await db.close();
+    }
+  });
+});

@@ -43,6 +43,16 @@ Unique items glow violet on the beach (rare glows blue, legendary gold).
 `src/world/items.ts` holds the shared `Rarity` type; the claw never draws
 uncommon or unique (odds 0).
 
+A unique item has one owner in the whole game: the first draw claims it
+(`unique_items`, migration 16), and a later draw of it — from the machine,
+a paid ball, or a dig — gives a rare from the same set instead (the
+re-roll rule, `claimUnique` in `server/src/app.ts`). A partial unique
+index on `inventory` (migration 51) is the backstop: at most one live row
+per unique item, so no grant path can put a second copy in another bag.
+Gifting moves the owner with the item; trading one in is refused. The
+guide's catalog and the bag say who found each one first, or that nobody
+has found it yet.
+
 ## Sets
 
 A set is data in `server/src/vending.ts` (`VENDING_SETS`): week number,

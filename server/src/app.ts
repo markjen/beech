@@ -47,7 +47,7 @@ import { HTTPException } from 'hono/http-exception';
 
 import { PACKS, PRODUCTS, bucksIn, copyBasket, packById, productById, realMoneyProductById, storeProductById, type Product } from './products.js';
 import { ledgerOf } from './ledger.js';
-import { displayName } from './prizeNames.js';
+import { displayName, itemRarity } from './prizeNames.js';
 import { createWeather } from './weather.js';
 import { creditBalance, grantPurchase } from './bucksDb.js';
 import { autoSlotFits, BEACH_CAP, beachAllowance, checkpointLimit, checkpointRoom } from './limits.js';
@@ -672,12 +672,37 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (!cfg.devAuth) fail(404, 'not found');
     const { item, quantity } = await body<{ item?: string; quantity?: number }>(c);
     if (!item || !/^[a-z0-9-]{1,32}$/.test(item)) fail(400, 'bad item');
-    await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, $2, $3, 'gift', $4)", [
-      c.get('user').id,
-      item,
-      Math.max(1, Math.min(10, Number(quantity) || 1)),
-      cfg.now?.() ?? Date.now(),
-    ]);
+    // a one-of-a-kind item can only be granted while nobody owns it, and
+    // the grant claims it: without the claim a later draw would claim it
+    // for someone else and then crash on the inventory index (migration 51)
+    let release: (() => Promise<void>) | null = null;
+    if (item && itemRarity(item) === 'unique') {
+      const me = c.get('user').id;
+      const now = cfg.now?.() ?? Date.now();
+      const name = (await db.query<{ name: string }>('SELECT name FROM users WHERE id = $1', [me]))[0]?.name ?? '';
+      const won = await db.query(
+        `INSERT INTO unique_items (item_id, owner_id, found_by, found_at) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (item_id) DO UPDATE SET owner_id = EXCLUDED.owner_id, found_by = EXCLUDED.found_by, found_at = EXCLUDED.found_at
+          WHERE unique_items.owner_id IS NULL
+         RETURNING item_id`,
+        [item, me, name, now],
+      );
+      if (!won[0]) return c.json({ error: 'someone already owns that' }, 409);
+      release = async () => {
+        await db.query('UPDATE unique_items SET owner_id = NULL WHERE item_id = $1 AND owner_id = $2 AND found_at = $3', [item, me, now]);
+      };
+    }
+    try {
+      await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, $2, $3, 'gift', $4)", [
+        c.get('user').id,
+        item,
+        release ? 1 : Math.max(1, Math.min(10, Number(quantity) || 1)),
+        cfg.now?.() ?? Date.now(),
+      ]);
+    } catch (e) {
+      await release?.();
+      throw e;
+    }
     return c.body(null, 204);
   });
 
@@ -1870,8 +1895,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       missed = !starter && !grab(drawn.rarity, rand);
       got = drawn;
     }
-    // one of a kind: claim it first (someone else has it: a rare instead)
-    const unique = !missed && set ? await claimUnique(me, got, now, rareFrom(set)) : { got, release: async () => {} };
+    // one of a kind: claim it first (someone else has it: a rare instead).
+    // Today only the vending set can draw one (the claw's pool has unique
+    // odds 0), but the guard is on the draw, not the machine, so a pool
+    // that gains a unique item can't duplicate-grant it — the fallback is
+    // a rare from whichever pool was drawn.
+    const unique = !missed ? await claimUnique(me, got, now, rareFrom(set ?? pool!)) : { got, release: async () => {} };
     got = unique.got;
     const wait = set ? nextUtcMidnight(now) - now : cooldownAfter(missed, rand);
     // one statement: claim the go (only if it's free and nobody claimed it
@@ -1957,8 +1986,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       missed = !grab(drawn.rarity, rand);
       got = drawn;
     }
-    // one of a kind: claim it first (someone else has it: a rare instead)
-    const unique = !missed && set ? await claimUnique(me, got, now, rareFrom(set)) : { got, release: async () => {} };
+    // one of a kind: claim it first (someone else has it: a rare instead) —
+    // same guard as the free go, so a pool that gains a unique item can't
+    // duplicate-grant it on a paid try either.
+    const unique = !missed ? await claimUnique(me, got, now, rareFrom(set ?? pool!)) : { got, release: async () => {} };
     got = unique.got;
     const paid = await claimPaidPull(db, {
       userId: me,

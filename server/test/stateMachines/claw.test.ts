@@ -43,8 +43,11 @@ const bucks = async (id: string) =>
   Number((await s.db.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [id]))[0].credit_cents) / 10;
 const uniqueOwner = async () =>
   (await s.db.query<{ owner_id: string | null }>('SELECT owner_id FROM unique_items WHERE item_id = $1', [UNIQUE]))[0]?.owner_id ?? null;
-/** free the unique item again between tests */
-const resetUnique = () => s.db.query('DELETE FROM unique_items WHERE item_id = $1', [UNIQUE]);
+/** free the unique item again between tests: the claim and any live copy in a bag (the inventory index refuses a second one) */
+const resetUnique = async () => {
+  await s.db.query('DELETE FROM unique_items WHERE item_id = $1', [UNIQUE]);
+  await s.db.query('DELETE FROM inventory WHERE item_id = $1', [UNIQUE]);
+};
 /** two requests, the first paused just before `re` while the second runs */
 async function interleave<T>(re: RegExp, first: () => Promise<T>, second: () => Promise<T>, between?: () => void) {
   const g = s.gate.pauseBefore(re);

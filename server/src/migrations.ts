@@ -1173,6 +1173,30 @@ const MIGRATIONS: string[] = [
   ALTER TABLE beach_pets ADD COLUMN appearance TEXT;
   ALTER TABLE pet_bag ADD COLUMN appearance TEXT;
   `,
+
+  // 51: one live row per unique item in inventory (BACKLOG "Unique items").
+  // unique_items already names the one owner; this is the backstop in the
+  // table itself, so no grant path can ever put a second live copy in two
+  // bags. The quantity > 0 keeps gifting working: a gift leaves the giver's
+  // row at 0 while the recipient's row is the live one. The list is the
+  // unique-rarity items today — a new unique item needs its id added to the
+  // list in a new migration.
+  `
+  -- two holders from before the claim (migration 16): the earliest find
+  -- keeps it, the later rows go (their owners never owned it in
+  -- unique_items); a folded row (an account merge summed two live copies)
+  -- is one copy again
+  DELETE FROM inventory i
+   WHERE i.item_id IN ('nautilus') AND i.quantity > 0
+     AND EXISTS (
+       SELECT 1 FROM inventory j
+        WHERE j.item_id = i.item_id AND j.quantity > 0
+          AND (j.acquired_at, j.id) < (i.acquired_at, i.id)
+     );
+  UPDATE inventory SET quantity = 1 WHERE item_id IN ('nautilus') AND quantity > 1;
+  CREATE UNIQUE INDEX inventory_one_unique ON inventory (item_id)
+    WHERE item_id IN ('nautilus') AND quantity > 0;
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

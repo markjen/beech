@@ -59,6 +59,17 @@ describe('the guide catalog', () => {
     expect(extras).toContain('30 beech bucks');
   });
 
+  it('names who first found a one-of-a-kind item, or that nobody has', () => {
+    const catalog = catalogSection(guideHtml(GUIDE_NOW));
+    expect(catalog).toContain('Nautilus</b> — One of a kind · never found yet');
+    const found = catalogSection(guideHtml(GUIDE_NOW, new Map([['nautilus', 'Una']])));
+    expect(found).toContain('Nautilus</b> — One of a kind · first found by Una');
+    expect(found).not.toContain('never found yet');
+    // a finder's name is their words, not markup
+    const tricky = catalogSection(guideHtml(GUIDE_NOW, new Map([['nautilus', '<b>Una</b>']])));
+    expect(tricky).toContain('first found by &lt;b&gt;Una&lt;/b&gt;');
+  });
+
   it('never mentions the claw’s starter gifts', () => {
     expect(guideHtml(GUIDE_NOW).toLowerCase()).not.toContain('starter');
   });

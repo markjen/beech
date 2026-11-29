@@ -17,6 +17,7 @@
 // prizeNames.ts, kept in step by tests/items.test.ts.
 
 import { BEACH_CAP } from './app.js';
+import type { Db } from './db.js';
 import { INSTAGRAM_PROFILE_URL, X_PROFILE_URL } from './community.js';
 import { PLACES } from './beachImage.js';
 import { CHECKPOINTS_PER_BEACH, FREE_ITEMS } from './checkpoints.js';
@@ -89,8 +90,20 @@ const BEHAVIOUR_WORDS: Record<ItemBehaviour, string> = {
 const byName = (a: string, b: string) => displayName(a).localeCompare(displayName(b));
 const byTierThenName = (a: string, b: string) => ORDER.indexOf(itemRarity(a)) - ORDER.indexOf(itemRarity(b)) || byName(a, b);
 
-/** One catalog row: name, rarity, and a line on how it behaves — plus the shop price and the shop's own line where there is one. */
-function catalogRow(id: string): string {
+/**
+ * Who first found each one-of-a-kind item that has an owner right now
+ * (unique_items): for the guide catalog. An item nobody owns — never found,
+ * or freed when its owner left — isn't in the map, and the catalog says so.
+ */
+export async function uniqueFinders(db: Db): Promise<Map<string, string>> {
+  const rows = await db.query<{ item_id: string; found_by: string }>(
+    'SELECT item_id, found_by FROM unique_items WHERE owner_id IS NOT NULL',
+  );
+  return new Map(rows.map((r) => [r.item_id, r.found_by]));
+}
+
+/** One catalog row: name, rarity, and a line on how it behaves — plus the shop price and the shop's own line where there is one. A one-of-a-kind item also names who found it first, or that nobody has yet. */
+function catalogRow(id: string, foundBy: ReadonlyMap<string, string> = new Map()): string {
   const behaviour = behaviourOfKind(itemKind(id));
   const single = PRODUCTS.find((p) => p.grants.length === 1 && p.grants[0].item === id);
   const price = single && !single.offSale ? ` · ${bucks(single.bucks)}` : '';
@@ -100,11 +113,13 @@ function catalogRow(id: string): string {
     .filter(Boolean)
     .map(sentence)
     .join(' ');
-  return `<li><b>${esc(displayName(id))}</b> — ${RARITY[itemRarity(id)]}${price}${words ? `. ${words}` : ''}</li>`;
+  const finder = itemRarity(id) === 'unique' ? (foundBy.get(id) ?? null) : undefined;
+  const uniqueNote = finder === undefined ? '' : finder === null ? ' · never found yet' : ` · first found by ${esc(finder)}`;
+  return `<li><b>${esc(displayName(id))}</b> — ${RARITY[itemRarity(id)]}${uniqueNote}${price}${words ? `. ${words}` : ''}</li>`;
 }
 
 /** The full catalog, grouped by how you get each thing. Every group is built at runtime from the pools, sets, products and free items, so a new item joins its group on its own. */
-function catalogSection(now: number): string {
+function catalogSection(now: number, foundBy: ReadonlyMap<string, string> = new Map()): string {
   const free = [...FREE_ITEMS].sort(byName);
   const wash = [...WASH_ASHORE_ITEMS].sort(byName);
   const clawIds = [...new Set(Object.values(POOLS).flatMap((p) => Object.values(p.items).flat()))].sort(byTierThenName);
@@ -125,28 +140,28 @@ function catalogSection(now: number): string {
 
 <h3>Free, from your bag</h3>
 <p>Yours from the start. Pick one, choose its size, and set it down.</p>
-<ul>${free.map(catalogRow).join('')}</ul>
+<ul>${free.map((id) => catalogRow(id, foundBy)).join('')}</ul>
 
 <h3>Washed ashore</h3>
 <p>The sea brings these in on its own, a few at a time. Pick one up and put it down and it's yours; your bag lists what you've kept under Found.</p>
-<ul>${wash.map(catalogRow).join('')}</ul>
+<ul>${wash.map((id) => catalogRow(id, foundBy)).join('')}</ul>
 
 <h3>From the vending machine</h3>
 <p>One free ball a day, from the week's set — the odds are in the vending machine section above. Past sets' items stay yours, and stay placeable, after the week ends.</p>
 ${sets
   .map(
     (set) =>
-      `<h3>Week ${set.week}: ${esc(set.name)}${set === current ? ' (this week)' : ''}</h3><ul>${[...new Set(Object.values(set.items).flat())].sort(byTierThenName).map(catalogRow).join('')}</ul>`,
+      `<h3>Week ${set.week}: ${esc(set.name)}${set === current ? ' (this week)' : ''}</h3><ul>${[...new Set(Object.values(set.items).flat())].sort(byTierThenName).map((id) => catalogRow(id, foundBy)).join('')}</ul>`,
   )
   .join('')}
 
 <h3>From the claw machine</h3>
 <p>Won from the free claw machine — the odds are in the claw machine section above.</p>
-<ul>${clawIds.map(catalogRow).join('')}</ul>
+<ul>${clawIds.map((id) => catalogRow(id, foundBy)).join('')}</ul>
 
 <h3>From the shop</h3>
 <p>Bought in the shop with beech bucks (see <a href="#shop">Shop</a>); what you buy is yours on every device you sign in on, and can be traded back in.</p>
-<ul>${shopIds.map(catalogRow).join('')}</ul>
+<ul>${shopIds.map((id) => catalogRow(id, foundBy)).join('')}</ul>
 ${founder ? `<p>The <b>${esc(founder.name)}</b> (${bucks(founder.bucks)}) — ${esc(sentence(founder.blurb))}</p>` : ''}
 
 <h3>Extras</h3>
@@ -232,8 +247,8 @@ const NAV_SECTIONS: [string, string][] = [
   ['limits', 'Limits'],
 ];
 
-/** The guide page, with the live numbers as of `now`. */
-export function guideHtml(now: number): string {
+/** The guide page, with the live numbers as of `now`. `foundBy` names who first found each one-of-a-kind item (uniqueFinders); without it every one is "never found yet". */
+export function guideHtml(now: number, foundBy: ReadonlyMap<string, string> = new Map()): string {
   const claw = POOLS.daily;
   const set: VendingSet | null = currentSet(now);
   const nav = `<p class="sub">How to play, how everything works, and <a href="/guide/releases">what’s new</a>.</p>
@@ -331,7 +346,7 @@ ${
 }
 <p>Past sets’ items stay yours, and stay placeable, after the week ends.</p>
 <p>When today’s ball is gone, one more ball from this week’s set costs ${bucks(VENDING_EXTRA_BALL_BUCKS)} — the same set, the same odds, and your free ball tomorrow is still free.</p>
-${catalogSection(now)}
+${catalogSection(now, foundBy)}
 
 <h2 id="beaches">Your beaches</h2>
 <p>You start with one beach. Each extra beach you own (from the shop or the claw machine) lets you make one more, up to ${BEACH_CAP}. Open Manage → <b>Beaches</b> to pick which beach you’re configuring (its name, real-world place, code, checkpoints, or to jump to it), or make a new one. Removing a beach frees its slot for a new one, but its sand, placed things and neighbor links are gone; its checkpoints stay.</p>

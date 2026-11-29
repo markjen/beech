@@ -30,6 +30,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'The connected sign-ins list in the account panel works again — it was showing “could not load connected sign-ins” instead of your Google, Apple and Steam sign-ins, so linking another sign-in from the game didn’t work either.',
       'If part of the game is slow to load on a shaky connection, it now tries again instead of giving up and showing the “couldn’t start the beach” page.',
       'If you leave a tab open while a new version goes out, it now asks you to reload before it saves, instead of saving from the old version.',
+      'One-of-a-kind finds now name their finder: the guide says who found the Nautilus first — or that nobody has found it yet — and your bag says the same on the tile.',
     ],
   },
   {
