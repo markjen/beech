@@ -150,7 +150,7 @@ All twelve go to `markjen@gmail.com` (var `alert_email`):
 | beech: site or API down | any uptime check fails for 2 minutes — web, API, and (once their checks exist) admin, shore and landing |
 | beech: server errors (5xx) | any 5xx in 10 minutes |
 | beech-admin: server errors (5xx) | any 5xx on the admin console in 10 minutes |
-| beech: client errors | more than 3 `client_error` events in 10 minutes (web, Android, or iOS) |
+| beech: client errors | more than 10 `client_error` events in 10 minutes, sustained for 5 minutes (web, Android, or iOS); only errors from shipped 12-hex-SHA builds count |
 | beech: slow responses (p95 latency) | p95 latency over 1 s for 5 minutes |
 | beech: database errors | any `db_error` in 10 minutes |
 | beech: slow database queries | more than 5 queries over 500 ms in 10 minutes |
@@ -161,9 +161,20 @@ All twelve go to `markjen@gmail.com` (var `alert_email`):
 | beech: Cloud SQL connections high | over 20 backends for 5 minutes (the db-f1-micro allows 25; each Cloud Run instance pools at most 5) |
 
 The thresholds of the original six policies are unchanged. The
-client-errors alert is intentionally unchanged too: most of its firings
-are known noise (audio-device failures, Google Sign-In `[16]` reauth
-failures) and classifying client errors by kind is a separate follow-up.
+client-errors alert was retuned 2026-11-29 (was: more than 3 in 10
+minutes, firing instantly — one flaky phone tripped it): more than 10 in
+10 minutes, sustained for 5 minutes, and the metric now counts only
+errors whose build id is a shipped 12-hex git SHA
+(`jsonPayload.build=~"^[0-9a-f]{12}$"`). In the 24 hours before the
+change, 50 of 62 `client_error` lines carried bare base36-timestamp
+build ids — copies built outside CI (no BUILD_ID, no GITHUB_SHA, no
+.git), which `vite.config.ts` stamps with a bare timestamp — while the
+other 12 were real shipped builds (iOS sign-in failures, "Worker is not
+defined"). Local/dev builds ("dev", "sha-timestamp") are excluded too,
+by design. The Nov 28 sections-chunk bug itself made 497 errors in 24
+hours from shipped builds, so a real regression still trips the higher
+bar; the excluded lines stay in Logs Explorer. Which external system
+builds the timestamped copies is not established — do not assert one.
 
 Uptime checks hit `https://beech.markjen.com/` and
 `https://beech.markjen.com/api/health` every minute from the USA region
