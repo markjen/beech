@@ -165,10 +165,11 @@ picked up.
   castle to the server so it follows the player across devices (the v1
   builder keeps it on the device only). New state the server keeps → a new
   `specs/tla/Sandcastles.tla` first (STATE_MACHINES.md, model-first).
-- [ ] **Sandcastle builder: place towers from the keyboard**: the builder's
-  plot is pointer-first — arrow keys nudge a selected tower and Delete
-  removes it, but adding the first tower needs a tap. Presets give keyboard
-  users a full castle to place for now.
+- [ ] **Sandcastle builder: cycle tower selection from the keyboard**: Space
+  adds a tower and selects it, but a keyboard-only player still cannot
+  select an earlier tower — selection changes only by tapping, so the towers
+  added first cannot be nudged or removed without a pointer. Add a key
+  (e.g. [ and ]) to move the selection between towers.
 - [x] **Little figure walking the waterline** (2026-11-29, PR #236): from the footprints
   line (Rose, Discord #feedback 2026-11-23). A small ambient figure
   strolling the waterline in chair view, leaving fading footprints
@@ -252,6 +253,15 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Sandcastle builder: place towers from the keyboard** (2026-11-29;
+  PR #249): Space adds a tower at the plot centre (or the nearest free spot
+  to it) with the chosen shape and size, selected so the arrow keys can
+  nudge it straight away; Delete removes it. The keyboard edits are pure
+  functions in `src/world/castleDesign.ts` (`addCastleTower`,
+  `nudgeCastleTower`, `removeCastleTower`, `findFreeTowerSpot`), tested in
+  `tests/castleDesign.test.ts`. Also fixes the arrows never reaching the
+  plot: the D-pad navigator (#219) swallowed them, so the canvas now
+  carries `data-own-arrows` like the shop's tabs. Awaiting outside review.
 - [x] **Sand 404 on /api/beaches/mine/<uuid>/sand** (2026-11-29; PR #248):
   not a stale/deleted/other-user ID — the beach was owned all along, it
   just had never been saved: a beach row is created with sand NULL

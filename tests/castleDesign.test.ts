@@ -1,12 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addCastleTower,
+  blankCastleDesign,
+  CASTLE_NUDGE_STEP,
   CASTLE_PRESETS,
   emptyCastleDesign,
+  findFreeTowerSpot,
   fortCastleDesign,
   isCastleDesign,
   keepCastleDesign,
   moatRingRadiusM,
+  nudgeCastleTower,
   parseCastleDesign,
+  removeCastleTower,
   sameCastleDesign,
   sanitizeCastleDesign,
   towerHeightM,
@@ -136,5 +142,80 @@ describe('castle design geometry', () => {
       expect(validateCastleDesign(p.design())).toEqual([]);
     }
     expect(sameCastleDesign(CASTLE_PRESETS[0].design(), CASTLE_PRESETS[1].design())).toBe(false);
+  });
+});
+
+describe('castle design keyboard editing', () => {
+  it('adds a tower at the requested spot, then the nearest free spot when it is taken', () => {
+    const blank = blankCastleDesign();
+    const one = addCastleTower(blank, 0.5, 0.5, 'round', 2);
+    expect(one).not.toBeNull();
+    expect(one!.towers).toEqual([{ x: 0.5, y: 0.5, shape: 'round', size: 2 }]);
+    expect(blank.towers).toEqual([]); // the input is untouched
+    const two = addCastleTower(one!, 0.5, 0.5, 'square', 1);
+    expect(two!.towers).toHaveLength(2);
+    expect(two!.towers[1].shape).toBe('square');
+    expect(two!.towers[1].size).toBe(1);
+    // the second tower sits a tower-gap away from the first, not on it
+    expect(Math.hypot(two!.towers[1].x - 0.5, two!.towers[1].y - 0.5)).toBeGreaterThanOrEqual(
+      CASTLE_DESIGN.minTowerGap,
+    );
+    expect(validateCastleDesign(two!)).toEqual([]);
+  });
+
+  it('six Space presses fill a blank plot with a valid castle, then refuse a seventh', () => {
+    let d: CastleDesign | null = blankCastleDesign();
+    for (let i = 0; i < CASTLE_DESIGN.maxTowers; i++) {
+      d = addCastleTower(d!, 0.5, 0.5, 'round', 2);
+      expect(d).not.toBeNull();
+    }
+    expect(d!.towers).toHaveLength(CASTLE_DESIGN.maxTowers);
+    expect(validateCastleDesign(d!)).toEqual([]);
+    expect(addCastleTower(d!, 0.5, 0.5, 'round', 2)).toBeNull();
+  });
+
+  it('finds a free spot near the request, or null when the plot is full', () => {
+    expect(findFreeTowerSpot(blankCastleDesign(), 0.5, 0.5)).toEqual({ x: 0.5, y: 0.5 });
+    const one = addCastleTower(blankCastleDesign(), 0.5, 0.5, 'round', 2)!;
+    const spot = findFreeTowerSpot(one, 0.5, 0.5)!;
+    expect(spot).not.toEqual({ x: 0.5, y: 0.5 });
+    expect(Math.hypot(spot.x - 0.5, spot.y - 0.5)).toBeGreaterThanOrEqual(CASTLE_DESIGN.minTowerGap);
+    const full = fortCastleDesign(); // six towers: the limit
+    expect(full.towers).toHaveLength(CASTLE_DESIGN.maxTowers);
+    expect(findFreeTowerSpot(full, 0.5, 0.5)).toBeNull();
+  });
+
+  it('nudges a tower one step in each direction and clamps it to the plot', () => {
+    const d = emptyCastleDesign(); // one tower in the middle
+    expect(nudgeCastleTower(d, 0, 'left').towers[0].x).toBeCloseTo(0.5 - CASTLE_NUDGE_STEP);
+    expect(nudgeCastleTower(d, 0, 'right').towers[0].x).toBeCloseTo(0.5 + CASTLE_NUDGE_STEP);
+    expect(nudgeCastleTower(d, 0, 'up').towers[0].y).toBeCloseTo(0.5 - CASTLE_NUDGE_STEP);
+    expect(nudgeCastleTower(d, 0, 'down').towers[0].y).toBeCloseTo(0.5 + CASTLE_NUDGE_STEP);
+    const edge = { ...d, towers: [{ x: 0, y: 1, shape: 'round' as const, size: 2 as const }] };
+    expect(nudgeCastleTower(edge, 0, 'left').towers[0].x).toBe(0);
+    expect(nudgeCastleTower(edge, 0, 'down').towers[0].y).toBe(1);
+    expect(nudgeCastleTower(d, 9, 'left')).toBe(d); // unknown tower: untouched
+    expect(d.towers[0]).toEqual({ x: 0.5, y: 0.5, shape: 'round', size: 2 }); // input untouched
+  });
+
+  it('removes a tower, drops its walls, renumbers the rest, and moves the flag', () => {
+    const keep = keepCastleDesign(); // five towers, walls round the square, flag on tower 1
+    const gone = removeCastleTower(keep, 1);
+    expect(gone.towers).toHaveLength(4);
+    expect(gone.walls).toEqual([
+      { a: 1, b: 3 },
+      { a: 3, b: 2 },
+    ]);
+    expect(gone.flag).toBe(0);
+    const flagged = removeCastleTower(keep, 0);
+    expect(flagged.flag).toBeNull();
+    expect(flagged.walls).toEqual([
+      { a: 0, b: 1 },
+      { a: 1, b: 3 },
+      { a: 3, b: 2 },
+      { a: 2, b: 0 },
+    ]);
+    expect(removeCastleTower(keep, 9)).toBe(keep); // unknown tower: untouched
+    expect(keep.towers).toHaveLength(5); // input untouched
   });
 });
