@@ -32,6 +32,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'If part of the game is slow to load on a shaky connection, it now tries again instead of giving up and showing the “couldn’t start the beach” page.',
       'If you leave a tab open while a new version goes out, it now asks you to reload before it saves, instead of saving from the old version.',
       'One-of-a-kind finds now name their finder: the guide says who found the Nautilus first — or that nobody has found it yet — and your bag says the same on the tile.',
+      'Walk or pan onto one of your other beaches and stop there, and a note tells you which one you’re on now.',
     ],
   },
   {

@@ -137,13 +137,6 @@ with their TLA+ spec ([STATE_MACHINES.md](STATE_MACHINES.md#model-first-workflow
 CLAUDE.md "Model first"). Gameplay ideas below get the same once they're
 picked up.
 
-- [ ] **Walk across to your own beach** (MULTI_BEACH.md phase 3, remainder):
-  when the view settles on one of your other connected beaches for about a
-  second it becomes the live one, with a "Now on …" toast. The pieces exist
-  (`beachHere()` in `src/main.ts` knows which beach is under the view, and
-  `mine.open(id)` switches beaches), but nothing watches the view and
-  switches. Your own beaches already link at once
-  (`PUT /api/neighbors/:side?beach=<id>`) and show a "yours" mark.
 - [ ] **Custom lots: placeable shops, boardwalks, playgrounds, sidewalks,
   roads** — **BLOCKED on Mark approving the mockups. Do not start
   development until the mockups are approved.** (2026-11-29, Mark: no
@@ -273,6 +266,13 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Walk across to your own beach** (2026-11-29; agent): when the
+  view settles on one of your other connected beaches for about a second
+  it becomes the live one, with a "Now on …" toast (`LiveAnnouncer` in
+  `src/world/liveAnnounce.ts`, `BEACH_STORE.liveAnnounceMs`). The waves
+  already followed the view; this announces the switch. Signing in is
+  the starting point, not a walk. MULTI_BEACH.md phase 3. PR #246,
+  awaiting outside review.
 - [x] **Sandcastle mini-game: customize detailed sandcastles** (2026-11-29;
   PR #235): Dirt → Build a sandcastle opens a builder (towers, walls, moat,
   flag; Keep/Fort presets) and Place stamps the designed castle into the
