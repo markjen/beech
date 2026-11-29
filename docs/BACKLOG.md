@@ -136,11 +136,6 @@ picked up.
   `mine.open(id)` switches beaches), but nothing watches the view and
   switches. Your own beaches already link at once
   (`PUT /api/neighbors/:side?beach=<id>`) and show a "yours" mark.
-- [ ] **Inland sections, follow-ups** ([INLAND_SECTIONS.md](INLAND_SECTIONS.md)):
-  sand extensions behind a non-sand row are still scenery, and a sand
-  row's sand stays with its position rather than its copy (playable sand
-  is the leading sand rows, INLAND_SECTIONS.md); draw the rows in
-  beechshore.com's 3D views (the flat pictures have them since 2026-11-27).
 - [ ] **Live beaches, next**: SSE instead of polling if the 5 s polls show up in
   Cloud Run costs; one
   saving device per owner (a lease) if two devices fighting shows up
@@ -268,6 +263,14 @@ picked up.
   pictures taller"): the thumbnail and the beach page's flat view are taller
   by the rows, drawn from the app's own shapes; the link-preview card stays
   1200×630. The rows are in the pictures' `?v=`. INLAND_SECTIONS.md.
+- [x] **Inland sections, follow-ups** (2026-11-29; PR #231): the 3D views
+  draw the rows too (both directions, the same shapes, the frame grown
+  deeper to fit them at the same scale, joins where a neighbour links
+  with the same type). The other two clauses are intentional design,
+  verified in code rather than fixed: a sand extension behind a non-sand
+  row stays scenery (`sandRowsOf` counts only the leading sand rows), and
+  a sand row's sand stays with its position (`fitDepth` keeps sand by grid
+  position). INLAND_SECTIONS.md.
 - [x] **Copy: one order for the whole basket** (2026-11-27): already true
   since beech bucks. "Buy what's missing" is one `POST /store/buy { basket }`
   in bb, and real money only buys a pack, so there is no multi-product card
