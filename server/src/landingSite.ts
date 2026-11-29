@@ -10,7 +10,7 @@
 
 import { BEACH_CAP } from './app.js';
 import { CHECKPOINTS_PER_BEACH } from './checkpoints.js';
-import { DISCORD_INVITE_URL } from './community.js';
+import { DISCORD_INVITE_URL, INSTAGRAM_PROFILE_URL, X_PROFILE_URL } from './community.js';
 import { DIG_FIND_DAILY_CAP } from './digFinds.js';
 import { COOLDOWN_MAX_MS, COOLDOWN_MIN_MS } from './pulls.js';
 import { RELEASE_NOTES } from './releaseNotes.js';
@@ -1165,6 +1165,8 @@ footer nav a:hover { color: var(--sea); text-decoration: underline; }
     <a href="${esc(LANDING_SHORE_URL)}">Shore</a>
     <a href="/privacy.html">Privacy</a>
     <a href="${esc(DISCORD_INVITE_URL)}" target="_blank" rel="noopener">Discord</a>
+    <a href="${esc(X_PROFILE_URL)}" target="_blank" rel="noopener">X</a>
+    <a href="${esc(INSTAGRAM_PROFILE_URL)}" target="_blank" rel="noopener">Instagram</a>
     <a href="mailto:hello@beech.games">hello@beech.games</a>
   </nav>
 </footer>

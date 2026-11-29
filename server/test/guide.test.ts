@@ -67,4 +67,12 @@ describe('the guide catalog', () => {
     const ids = [...guideHtml(GUIDE_NOW).matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
     expect(new Set(ids).size).toBe(ids.length);
   });
+
+  it('links X and Instagram in the footer, opening in a new tab', () => {
+    // server/src/community.ts — the @playbeechgames profiles, one place
+    const html = guideHtml(GUIDE_NOW);
+    expect(html).toContain('<footer>beech · a quiet place by the sea');
+    expect(html).toContain('href="https://x.com/playbeechgames" target="_blank" rel="noopener">X</a>');
+    expect(html).toContain('href="https://www.instagram.com/playbeechgames/" target="_blank" rel="noopener">Instagram</a>');
+  });
 });

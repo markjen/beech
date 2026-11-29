@@ -90,6 +90,9 @@ describe('the shore site', () => {
       // the server's permanent invite)
       expect(html).toContain('href="https://discord.gg/y7EGw2yg2d"');
       expect(html).toContain('>Discord</a>');
+      // and the @playbeechgames profiles on X and Instagram, in a new tab
+      expect(html).toContain('href="https://x.com/playbeechgames" target="_blank" rel="noopener">X</a>');
+      expect(html).toContain('href="https://www.instagram.com/playbeechgames/" target="_blank" rel="noopener">Instagram</a>');
     }
     const own = await (await root.request('/', shoreHost)).text();
     expect(own).toContain('<link rel="canonical" href="https://beechshore.com/">');

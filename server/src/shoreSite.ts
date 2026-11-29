@@ -32,7 +32,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { beachIsoPng, beachPng, pictureHeight, placeById, PLACES } from './beachImage.js';
-import { DISCORD_INVITE_URL } from './community.js';
+import { DISCORD_INVITE_URL, INSTAGRAM_PROFILE_URL, X_PROFILE_URL } from './community.js';
 import { toBytes, type Db } from './db.js';
 import {
   CATALOG_ITEMS,
@@ -461,7 +461,9 @@ ${main}
     <a href="${href('/submit')}">Submit an item</a>
     <a href="${href('/account')}" rel="nofollow">Your account</a>
     <a href="${esc(game)}/">Play beech</a>
-    <a href="${esc(DISCORD_INVITE_URL)}">Discord</a>${
+    <a href="${esc(DISCORD_INVITE_URL)}">Discord</a>
+    <a href="${esc(X_PROFILE_URL)}" target="_blank" rel="noopener">X</a>
+    <a href="${esc(INSTAGRAM_PROFILE_URL)}" target="_blank" rel="noopener">Instagram</a>${
       opts.share
         ? ` <button type="button" class="linkish" data-share data-url="${esc(opts.share.url)}" data-text="${esc(opts.share.text)}" data-title="${esc(opts.share.title)}">Share this page</button>`
         : ''
