@@ -98,7 +98,8 @@ jobs:
           gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
           docker build -t "$IMAGE" \
             --build-arg "VITE_GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }}" \
-            --build-arg "VITE_APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }}" .
+            --build-arg "VITE_APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }}" \
+            --build-arg "BUILD_ID=${GITHUB_SHA:0:12}" .
           docker build --target admin -t "$ADMIN_IMAGE" .
           docker push "$IMAGE"
           docker push "$ADMIN_IMAGE"
@@ -110,7 +111,7 @@ jobs:
             --allow-unauthenticated \
             --service-account "${{ vars.GCP_STAGING_RUNTIME_SA }}" \
             --add-cloudsql-instances "${{ vars.GCP_STAGING_SQL_INSTANCE }}" \
-            --set-env-vars "^;^DB_SOCKET=/cloudsql/${{ vars.GCP_STAGING_SQL_INSTANCE }};DB_NAME=beech;DB_USER=beech;GOOGLE_CLIENT_IDS=${{ vars.GOOGLE_CLIENT_IDS }};GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }};APPLE_CLIENT_IDS=${{ vars.APPLE_CLIENT_IDS }};APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }};ALLOWED_ORIGINS=capacitor://localhost,https://localhost,app://beech" \
+            --set-env-vars "^;^DB_SOCKET=/cloudsql/${{ vars.GCP_STAGING_SQL_INSTANCE }};DB_NAME=beech;DB_USER=beech;GOOGLE_CLIENT_IDS=${{ vars.GOOGLE_CLIENT_IDS }};GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }};APPLE_CLIENT_IDS=${{ vars.APPLE_CLIENT_IDS }};APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }};ALLOWED_ORIGINS=capacitor://localhost,https://localhost,app://beech;BEECH_BUILD=${GITHUB_SHA:0:12}" \
             --set-secrets "DB_PASSWORD=beech-db-password:latest,GIFT_CODE_PEPPER=beech-gift-code-pepper:latest" \
             --cpu 1 --memory 512Mi --concurrency 80 \
             --min-instances 0 --max-instances 10
@@ -178,6 +179,9 @@ jobs:
         run: |
           echo "verifying staging ${{ needs.deploy.outputs.sha }} at $GAME_URL"
           curl -fsS "$GAME_URL/api/health"
+          SERVER_BUILD=$(curl -fsS "$GAME_URL/api/version" | grep -oE '[0-9a-f]{12}')
+          WEB_BUILD=$(curl -fsS "$GAME_URL/version.json" | grep -oE '[0-9a-f]{12}')
+          test -n "$SERVER_BUILD" && test "$SERVER_BUILD" = "$WEB_BUILD"
           curl -fsS -o /dev/null "$GAME_URL/"
           # the landing page, previewable under /landing on any host
           curl -fsS "$GAME_URL/landing" | grep -q 'a quiet place by the sea'
