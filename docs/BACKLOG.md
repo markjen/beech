@@ -180,10 +180,15 @@ picked up.
 - [ ] **Promo codes on web card payments**: mirror codes into Xsolla and
   accept `order.promocodes` on `order_paid` (WEB_PAYMENTS.md, "Promo
   codes"). Only if Mark wants it (open question 2).
-- [ ] **Paid balls: country check** ([PRICING.md](PRICING.md)): before
-  selling paid claw and vending goes where paid random items are restricted
-  (Belgium, the Netherlands at times), a country check, and a review of the
-  current Apple/Google paid-random-item policies.
+- [x] **Paid balls: country check** (2026-11-29; PR #241): paid claw and
+  vending tries are refused in Belgium, where paid random items are banned
+  (Gaming Commission 2018, Antwerp court Jan 2025), and the odds are now
+  printed on the machines next to the price (Apple 3.1.1, Google Play
+  Payments). The Netherlands is not blocked (Council of State 2022: loot
+  boxes integrated in a skill-based game with non-transferable prizes are
+  not standalone games of chance). The country is the client's locale
+  region; the gaps (no server-verified geo-IP, no age signal for Brazil's
+  under-18 ban) are in [PRICING.md](PRICING.md).
 - [ ] **More prizes**: each pool item needs a catalog entry, a kind, a mesh
   and an icon; `tests/items.test.ts` keeps the pools and catalog in step.
 - [ ] **TV**: test on a real Android TV (the D-pad navigation is built —

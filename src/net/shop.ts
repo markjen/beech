@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 
 import { isMobileApp, isSteam, steamBridge } from '../platform/runtime';
 import { DEV_AUTH, type Account } from './account';
+import { clientCountry } from './country';
 import { reportError, reportEvent } from './telemetry';
 
 // Buying from the shop. In the apps the purchase goes through Apple or Google
@@ -600,14 +601,7 @@ export class ShopApi {
   async startWebCheckout(productId: string, promoCode?: string): Promise<string> {
     if (shopMode() !== 'web') throw new Error('buy in the beech app');
     // An explicit locale region is the fallback for buyers without IPv4.
-    const country = (() => {
-      try {
-        const region = new Intl.Locale(navigator.language).region;
-        return region && /^[A-Z]{2}$/.test(region) ? region : undefined;
-      } catch {
-        return undefined;
-      }
-    })();
+    const country = clientCountry();
     const res = await this.account.fetch('/api/store/web-checkout', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

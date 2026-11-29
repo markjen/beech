@@ -3,6 +3,7 @@ import { registerNavLayer } from '../input/focusNav';
 import { itemById, prizeName, type Rarity } from '../world/items';
 import { GUIDE_URL } from '../config';
 import { itemIcon } from './hud';
+import { formatPaidOdds } from './pullOdds';
 
 /** Capsule colours by rarity (UI only). */
 const CAPSULE: Record<string, string> = {
@@ -20,8 +21,8 @@ type Phase = 'idle' | 'drop' | 'grab' | 'lift' | 'carry' | 'open' | 'done';
  * let go to drop — and sometimes the ball slips out of the claw on the way
  * up, which spends the go all the same. When the claw is resting, one more
  * go costs beech bucks — the price comes from the server, and the odds are
- * on the guide link below, before the price. How it works and the odds are
- * in the guide on the website (GUIDE_URL#claw), not here.
+ * on the machine, before the price (Apple 3.1.1, Google Play Payments).
+ * How it works is in the guide on the website (GUIDE_URL#claw).
  */
 export class ClawMachine {
   private readonly root: HTMLDivElement;
@@ -29,6 +30,7 @@ export class ClawMachine {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly btn: HTMLButtonElement;
   private readonly paidBtn: HTMLButtonElement;
+  private readonly oddsEl: HTMLParagraphElement;
   private readonly note: HTMLParagraphElement;
   private readonly reveal: HTMLDivElement;
   private pool: PullPool | null = null;
@@ -70,6 +72,7 @@ export class ClawMachine {
         <canvas width="300" height="300"></canvas>
         <button type="button" class="claw-go">Drop the claw</button>
         <button type="button" class="claw-paid" hidden></button>
+        <p class="claw-odds" hidden></p>
         <p class="claw-note"></p>
         <a class="guide-link" href="${GUIDE_URL}#claw" target="_blank" rel="noopener">odds and how it works</a>
         <div class="claw-reveal" hidden></div>
@@ -79,6 +82,7 @@ export class ClawMachine {
     this.ctx = this.canvas.getContext('2d')!;
     this.btn = this.root.querySelector('.claw-go')!;
     this.paidBtn = this.root.querySelector('.claw-paid')!;
+    this.oddsEl = this.root.querySelector('.claw-odds')!;
     this.note = this.root.querySelector('.claw-note')!;
     this.reveal = this.root.querySelector('.claw-reveal')!;
     this.root.querySelector('.claw-close')!.addEventListener('click', () => this.close());
@@ -144,18 +148,25 @@ export class ClawMachine {
     const free = !!this.pool?.free;
     this.btn.disabled = !free || this.phase !== 'idle';
     // an extra go for beech bucks, while the claw is resting — the odds are
-    // on the guide link below, before the price
+    // on the machine, before the price. No paid try on offer means the
+    // server withholds it where paid random items are restricted.
     const price = this.pool?.paidTry?.bucks;
     const showPaid = !free && price !== undefined;
     this.paidBtn.hidden = !showPaid;
     if (showPaid) {
       this.paidBtn.textContent = `Buy another go · ${price} beech bucks`;
       this.paidBtn.disabled = (this.phase !== 'idle' && this.phase !== 'done') || this.balance < price;
+      this.oddsEl.hidden = false;
+      this.oddsEl.textContent = formatPaidOdds(this.pool!.odds, this.pool!.grab);
+    } else {
+      this.oddsEl.hidden = true;
     }
-    // status only: an error, too few beech bucks for an extra go, or when the next go is ready
+    // status only: an error, paid tries not sold in your country, too few
+    // beech bucks for an extra go, or when the next go is ready
     this.note.textContent =
       this.error ||
-      (showPaid && this.balance < price ? `Not enough beech bucks — you have ${this.balance}.` : this.pool && !free ? `Your next free go is in ${until(this.nextFree)}.` : '');
+      (this.pool && !free && !this.pool.paidTry ? `Paid extra tries aren't available in your country.` :
+      showPaid && this.balance < price ? `Not enough beech bucks — you have ${this.balance}.` : this.pool && !free ? `Your next free go is in ${until(this.nextFree)}.` : '');
   }
 
   private drop(paid: boolean): void {

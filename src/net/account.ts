@@ -1,5 +1,6 @@
 import type { PetSpecies } from '../world/pets';
 import { isPackagedApp, usesHostedClient } from '../platform/runtime';
+import { clientCountry } from './country';
 import { nativeSignOut, SignInCancelled } from './nativeAuth';
 import { MAX_OBJECTS } from '../sim/sandCodec';
 import { APP_BUILD } from '../platform/version';
@@ -1099,7 +1100,10 @@ export class PullApi {
   constructor(private readonly account: Account) {}
 
   async status(): Promise<{ pools: PullPool[]; nextFree: number; bucks: number }> {
-    const res = await this.account.fetch('/api/pulls');
+    // your country goes along so the server can withhold the paid try
+    // where paid random items are restricted (docs/PRICING.md)
+    const country = clientCountry();
+    const res = await this.account.fetch(country ? `/api/pulls?country=${country}` : '/api/pulls');
     if (!res.ok) throw await errorOf(res, 'The claw machine is out of order');
     return res.json();
   }
@@ -1120,7 +1124,8 @@ export class PullApi {
 
   /** One more try for beech bucks: the same draw as a free go (the claw can
    *  still drop the ball), and `bucks` is your balance after paying. A 402
-   *  means not enough beech bucks — nothing was deducted or granted. */
+   *  means not enough beech bucks — nothing was deducted or granted. A 403
+   *  means paid tries aren't sold in your country (docs/PRICING.md). */
   async pullPaid(pool: string): Promise<{
     item: string | null;
     rarity: string | null;
@@ -1130,7 +1135,14 @@ export class PullApi {
     bucks: number;
     paid: boolean;
   }> {
-    const res = await this.account.fetch(`/api/pulls/${encodeURIComponent(pool)}/paid`, { method: 'POST' });
+    // your country goes along: the server refuses the try where paid random
+    // items are restricted, before charging anything
+    const country = clientCountry();
+    const res = await this.account.fetch(`/api/pulls/${encodeURIComponent(pool)}/paid`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(country ? { country } : {}),
+    });
     if (!res.ok) throw await errorOf(res, 'The claw machine is out of order');
     return res.json();
   }
