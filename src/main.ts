@@ -3225,7 +3225,7 @@ async function boot() {
           // the beach the shore centres on is the one in front of you: start its waves
           // now, while the rest of the shore loads (the view takes over from here)
           const first = anchor ? acct.beaches.find((b) => b.code === anchor) : acct.home;
-          if (first) await s.bind({ id: first.id, code: first.code, owned: true, location: first.location }, { adoptLocal: true });
+          if (first) await s.bind({ id: first.id, code: first.code, owned: true, location: first.location, updatedAt: first.updatedAt }, { adoptLocal: true });
           // signing in puts you on this beach: the starting point, not a
           // walk across — the "Now on …" toast stays quiet until you move
           if (first && s.id === first.id) liveAnnouncer.reset(first.id);
@@ -3443,7 +3443,7 @@ async function boot() {
       try {
         if (isLive(id)) {
           const home = acct.home;
-          await sync.bind(home && home.id !== id ? { id: home.id, code: home.code, owned: true } : null);
+          await sync.bind(home && home.id !== id ? { id: home.id, code: home.code, owned: true, updatedAt: home.updatedAt } : null);
         }
         await acct.removeBeach(id);
         void checkpoints.load();
