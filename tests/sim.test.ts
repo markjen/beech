@@ -181,6 +181,32 @@ describe('erosion', () => {
 });
 
 describe('stability', () => {
+  it('hold-and-drag levelling strokes keep water conserved and the sand finite, above the rock floor', () => {
+    const sim = new BeachSim(grid, 3, { closed: true, erosion: false, healing: false, seep: false });
+    for (let j = 100; j < 110; j++) for (let i = 90; i < 100; i++) sim.water[j * sim.nx + i] += 0.3;
+    const w0 = waterSum(sim);
+    const cx = 95 * sim.dx;
+    const cy = 105 * sim.dx;
+    for (const mode of ['dig', 'pile', 'dig'] as const) {
+      sim.beginStroke(cx, cy, 0.6, mode);
+      for (let s = 0; s < 15; s++) sim.step(DT);
+      // drag out and back across the wet patch, holding long enough that the
+      // dig's target reaches the rock floor
+      for (let s = 1; s <= 120; s++) {
+        const t = Math.sin((s / 120) * Math.PI * 2);
+        sim.moveStroke(cx + 4 * t, cy + 2 * t, 0.6);
+        sim.step(DT);
+      }
+      sim.endStroke();
+    }
+    for (let s = 0; s < 60; s++) sim.step(DT);
+    for (let k = 0; k < sim.n; k++) {
+      expect(Number.isFinite(sim.sand[k]) && Number.isFinite(sim.water[k])).toBe(true);
+      expect(sim.sand[k]).toBeGreaterThanOrEqual(sim.bottom[k] - 1e-6);
+    }
+    expect(Math.abs(waterSum(sim) - w0) / w0).toBeLessThan(1e-3);
+  });
+
   it('has no growing checkerboard mode near the offshore boundary', () => {
     const sim = new BeachSim(grid, 1, { erosion: false, healing: false, seep: false });
     let worst = 0;

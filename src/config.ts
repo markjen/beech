@@ -162,6 +162,13 @@ export const BRUSH = {
   rimOuter: 1.9,
   /** fraction of dug sand placed on the rim (rest is "carried away") */
   rimFraction: 0.85,
+  /**
+   * hold-and-drag levelling: how far the brush must travel from the hold
+   * point, in brush radii, before a dig/build stroke stops digging in
+   * place and starts painting the dragged path level with the hold point.
+   * A quick tap never travels that far, so it still digs a dab as before.
+   */
+  levelDrag: 0.5,
   /** minimum world radius in grid cells; zoom-in is limited so the brush never goes below this */
   minCells: 2.0,
   /** maximum world radius (m) on the sand; past full zoom-out the brush stops growing on the sand */
