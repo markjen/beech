@@ -118,14 +118,6 @@ The single list of what's left to do, for the owner and for agents.
 
 ## In progress
 
-- [ ] **Sandcastle mini-game: customize detailed sandcastles**
-  **(model first, if castles are saved, unlocked or spent)** (2026-11-29,
-  agent): Rose asked for more sandcastle shapes (Discord #feedback,
-  2026-11-23); Mark (2026-11-24) chose a mini-game instead — let users
-  build and customize a detailed sandcastle (towers, walls, moat,
-  decorations) rather than adding more preset shapes. The shop sandcastle
-  (20-beech-buck legendary) stays as is.
-
 ## Up next (engineering)
 
 - [x] **Apple sign-in on the web** (2026-11-26): added Apple JS SDK popup sign-in (`webAppleSignIn` in `src/net/account.ts`) to the web sign-in screen and Settings → connected sign-ins when `VITE_APPLE_CLIENT_ID` is set (`Dockerfile`, `deploy-gcp.yml`). Owner setup: create a Sign in with Apple Services ID for `play.beech.games` and set `vars.APPLE_CLIENT_ID` + include it in `vars.APPLE_CLIENT_IDS`.
@@ -246,6 +238,13 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Sandcastle mini-game: customize detailed sandcastles** (2026-11-29;
+  PR #235): Dirt → Build a sandcastle opens a builder (towers, walls, moat,
+  flag; Keep/Fort presets) and Place stamps the designed castle into the
+  sand in one undo step. The design is kept on this device; the shop
+  sandcastle (20 beech bucks, legendary) stays as is. No TLA+ model: no new
+  server state — the stamp is the existing sand save. Follow-ups stay open:
+  designs on the server (model first), towers from the keyboard.
 - [x] **Invites: open in the apps** (2026-11-29; agent): Universal Links /
   App Links so `?invite=` and `?visit=` links open the phone apps — the
   server serves `apple-app-site-association` and `assetlinks.json` on the
