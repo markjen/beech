@@ -196,8 +196,6 @@ picked up.
   Secret Manager as `beech-apple-auth-key` and set `vars.APPLE_AUTH_KEY_ID`
   and `vars.APPLE_AUTH_TEAM_ID`.
 - [ ] **Store privacy forms** (DevOps): the wording is in MOBILE.md.
-- [ ] **More free items**: a bucket that stamps sand castles, and a beach
-  umbrella that casts a shadow (needs a shadow decal in the sand shader).
 - [ ] **Promo codes on web card payments**: mirror codes into Xsolla and
   accept `order.promocodes` on `order_paid` (WEB_PAYMENTS.md, "Promo
   codes"). Only if Mark wants it (open question 2).
@@ -288,6 +286,12 @@ picked up.
   intent filter, and the Capacitor App plugin hands the URL to the web
   code, which reads the same codes (invite kept in `localStorage`, claimed
   after sign-in like a web link's). PR #240, awaiting outside review.
+- [x] **More free items** (2026-11-29; agent; PR #237): the bucket (a Week
+  2 vending prize) now stamps a round sandcastle where you tap and stays
+  in your hand — it can no longer be placed as a pail. A beach umbrella
+  is free in your bag: plain cream canopy, and it shades the sand under
+  it with a shadow decal in the sand shader (`src/render/shadowSpots.ts`,
+  at most 8 discs, offset away from the sun; parasols shade too).
 - [x] **Pet Builder: make it yours, never make it ugly** (2026-11-28; agent):
   a small builder for every pet — Body × Face × Detail × Palette, 108
   combinations per species, all valid by construction, Monument Valley style
