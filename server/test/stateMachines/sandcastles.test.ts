@@ -175,19 +175,27 @@ describe('castle designs: random walks, server vs model', () => {
           const got = await Promise.all(picks.map((p) => save(w, p.name, p.design)));
           const statuses = got.map((res) => res.status);
           trace.push(picks.map((p, i) => `save ${p.name}=${statuses[i]}`).join(' '));
-          // requests at once may land in either order: the answers must match
-          // the model run in one of them
-          const orders = [picks, [...picks].reverse()];
-          const fits = orders
+          // requests at once may land in either order: the answers and stored
+          // designs must match the model run in one of them
+          const pairs = picks.map((p, i) => ({ ...p, status: statuses[i] }));
+          const orders = pairs.length === 2 ? [pairs, [pairs[1], pairs[0]]] : [pairs];
+          const actual = await stored(w);
+          const candidates = orders
             .map((order) => {
               const t = Object.assign(new SandcastlesModel(m.limit), m);
               t.designs = new Map(m.designs);
-              const ok = order.every((p, i) => statuses[i] === t.save(p.name, p.design));
+              const ok = order.every((p) => p.status === t.save(p.name, p.design));
               return ok ? t : null;
             })
-            .find((t) => t !== null);
-          expect(fits ? statuses : 'no order fits', trace.join(' | ')).toEqual(statuses);
-          m.designs = fits!.designs;
+            .filter((t): t is SandcastlesModel => t !== null);
+          expect(candidates.length > 0 ? statuses : 'no order fits', trace.join(' | ')).toEqual(statuses);
+          const fits =
+            candidates.find(
+              (t) =>
+                actual.size === t.designs.size &&
+                [...actual.entries()].every(([k, v]) => t.designs.has(k) && JSON.stringify(t.designs.get(k)) === JSON.stringify(v)),
+            ) ?? candidates[0];
+          m.designs = fits.designs;
         }
         expect(m.check()).toEqual([]);
         expect(await stored(w), trace.join(' | ')).toEqual(m.designs);
