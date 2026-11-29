@@ -11,14 +11,18 @@ hand to test before merging.
 
 | Service | URL |
 |---|---|
-| Game (staging) | https://beech-staging-kmjteyvcwa-uc.a.run.app |
+| Game (staging) | https://staging.beech.games |
 | Admin console (staging) | https://beech-admin-staging-kmjteyvcwa-uc.a.run.app |
 
-(These are the `run.app` URLs; the same services also answer at
-`https://beech-staging-887603268109.us-central1.run.app` and
+(The game also answers directly at its `run.app` URL,
+`https://beech-staging-kmjteyvcwa-uc.a.run.app`, and the admin
+console at
 `https://beech-admin-staging-887603268109.us-central1.run.app`.
-The preferred custom domain is `staging.beech.games` — not set up
-yet; see "Remaining manual steps" below.)
+The staging e2e smoke runs against the custom domain
+`staging.beech.games`, not the `run.app` URL — the domain is an
+authorized Google OAuth origin, so the Google Sign-In script loads
+without the origin errors the `run.app` URL trips in the smoke's
+page-error gate. See `.github/workflows/deploy-staging.yml`.)
 
 ## Promotion: staging first, then prod
 
@@ -119,7 +123,6 @@ push to main
   v1 (production's `infra/monitoring.tf` was not copied).
 - **No Firebase.** The Firebase project link / Android app / FCM
   pieces from production are not in staging.
-- **No custom domain yet** (see below).
 - **`DEV_AUTH` is never set.** The server refuses to start with
   `DEV_AUTH=1` when `NODE_ENV=production` (and the Docker images
   set `NODE_ENV=production`), so there is no dev backdoor in staging.
@@ -200,11 +203,12 @@ What actually runs against staging, and what cannot:
 | `GET /api/health`, `GET /`, `/landing` contains "a quiet place by the sea", `/shore` works, admin `/health` 200, signed-out `/api/me` 401 | the workflow's `e2e` job (curl), or by hand | runs on every deploy |
 | Anonymous play: app boots, frames flow, a mouse dig changes the sand, undo/redo | `SMOKE_URL=<staging URL>/ node scripts/smoke.mjs` (headless Chromium) — the workflow's `e2e` job | runs on every deploy (see the caveat below) |
 | Signed-in flows (`scripts/*-e2e.mjs`: accounts, beaches, neighbors, invites, …) | they sign in with `signInDev`, which needs `DEV_AUTH` — refused in staging. They run locally (`npm run e2e` against `npm run server:dev`) | **cannot run against staging** |
-| Google sign-in on staging | needs the staging URL added to the web OAuth client's Authorized JavaScript origins (manual step below); until then the Google button fails on staging | **blocked on the OAuth step** |
+| Google sign-in on staging | the `https://staging.beech.games` origin was added to the web OAuth client's Authorized JavaScript origins Nov 29, 2026 (see "Remaining manual steps" below) | origin added — verify by hand |
 
 So the honest staging e2e story is: curl smoke + anonymous Playwright
 play on every deploy, signed-in flows locally, and real Google sign-in
-by hand once the OAuth origin is added. Do not enable `DEV_AUTH` or
+by hand (the OAuth origin is added — it still needs a by-hand check).
+Do not enable `DEV_AUTH` or
 any test backdoor to make the e2e scripts pass — that would defeat the
 point of a production-like staging.
 
@@ -328,33 +332,21 @@ Actions → Variables:
 
 ## Remaining manual steps
 
-These need Mark (or a browser session with the right logins) — they
-are not done, and staging is live on its `run.app` URLs without them:
+These need Mark (or a browser session with the right logins). The
+custom domain (§1) is done; §2 and §3 below are still open:
 
-### 1. Custom domain: `staging.beech.games`
+### 1. Custom domain: `staging.beech.games` — done Nov 29, 2026
 
-1. In `infra/staging`, apply with the domain (only after the first
-   successful deploy — the mapping needs the `beech-staging`
-   service to exist):
-   ```bash
-   cd infra/staging
-   terraform apply -var custom_domain=staging.beech.games
-   ```
-   The mapping prints the DNS records it needs.
-2. In Squarespace (the `beech.games` DNS zone), add the records the
-   mapping prints. Certificate provisioning waits on DNS.
-3. Add `https://staging.beech.games` to the web OAuth client's
-   Authorized JavaScript origins (Google Cloud Console → APIs &
-   Services → Credentials → the web client
-   `650382817342-69g4u7agreiik2l1fqpvdqlkibsv3es4`), next to
-   `https://beech.games` and `https://play.beech.games`. Google
-   sign-in on staging will not work until this is done.
-4. Until then, staging is reachable at its `run.app` URLs above,
-   and Google sign-in there fails at the OAuth origin check (the
-   client IDs are accepted for token verification; the browser flow
-   is what is blocked). If a `run.app` URL is wanted as an origin
-   in the meantime, add that URL instead — but the domain is the
-   durable fix.
+The domain is live: the Terraform domain mapping was created, the
+Squarespace CNAME `staging → ghs.googlehosted.com` was added, and
+`https://staging.beech.games` was added to the web OAuth client's
+Authorized JavaScript origins (Google Cloud Console → APIs &
+Services → Credentials → the web client
+`650382817342-69g4u7agreiik2l1fqpvdqlkibsv3es4`), next to
+`https://beech.games` and `https://play.beech.games`. The staging
+e2e smoke runs against this domain. The game still answers directly
+at its `run.app` URL too, but that origin is not an OAuth origin,
+so Google sign-in there fails at the origin check.
 
 The admin console gets the same treatment when wanted:
 `terraform apply -var admin_custom_domain=admin-staging.beech.games`,

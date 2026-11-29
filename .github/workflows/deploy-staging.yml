@@ -166,7 +166,14 @@ jobs:
     if: ${{ vars.GCP_STAGING_ENABLED == '1' }}
     runs-on: ubuntu-latest
     env:
-      GAME_URL: ${{ needs.deploy.outputs.game_url }}
+      # Smoke against the custom domain, not the deploy job's run.app
+      # URL: staging.beech.games is an authorized Google OAuth origin,
+      # so the Google Sign-In script loads without the origin errors
+      # the run.app URL trips in the smoke's page-error gate (PR #253
+      # tolerates those errors, but the domain removes the noise
+      # entirely). The domain mapping points at the beech-staging
+      # service, so it serves the revision the deploy job just rolled.
+      GAME_URL: https://staging.beech.games
       ADMIN_URL: ${{ needs.deploy.outputs.admin_url }}
     steps:
       - uses: actions/checkout@v4
