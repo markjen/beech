@@ -874,7 +874,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     );
     return rows.map((r) => r.provider).filter((p): p is AttachableProvider => (ATTACHABLE as readonly string[]).includes(p));
   };
-  app.get('/api/account/identities', requireUser, async (c) => {
+  app.get('/account/identities', requireUser, async (c) => {
     return c.json({ identities: await identitiesOf(c.get('user').id) });
   });
   /** Attach a verified provider identity to `me` (idempotent; 409 when it belongs to another account). */
@@ -926,7 +926,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     }
     return identitiesOf(me);
   };
-  app.post('/api/account/identities', requireUser, async (c) => {
+  app.post('/account/identities', requireUser, async (c) => {
     return c.json({ identities: await attachIdentity(c.get('user').id, await body<AttachInput>(c)) });
   });
 

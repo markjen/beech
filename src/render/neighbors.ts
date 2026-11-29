@@ -136,6 +136,8 @@ export class NeighborView {
   private sections: SectionLayer | null = null;
   /** the section renderer loads on first use (most beaches have no rows) */
   private sectionsLoading = false;
+  /** when the sections chunk last failed to load (ms since epoch): a failed load waits a minute before retrying, so one flaky client doesn't report a client_error on every sync */
+  private sectionsLoadFailedAt = 0;
   /** a beach of yours showing a layout you haven't saved yet (the Inland sections preview) */
   private sectionsPreview: { id: string; rows: string[] } | null = null;
   /** how far inland (m) the deepest rows drawn reach past the sand: the view's footprint counts them */
@@ -304,11 +306,20 @@ export class NeighborView {
       if (!r || this.sectionsLoading) return;
       const any = this.sectionsPreview?.rows.length || [...this.entries.values()].some((e) => e.beach.sections?.length);
       if (!any) return;
+      // A failed chunk load waits a minute before retrying: without the
+      // backoff, one client with a flaky fetch retried on every sync and
+      // reported an unhandled "Importing a module script failed" client
+      // error every few seconds until the per-load cap (20) stopped it.
+      if (Date.now() - this.sectionsLoadFailedAt < 60_000) return;
       this.sectionsLoading = true;
       void import('./sections')
         .then(({ SectionLayer }) => {
           this.sections = new SectionLayer(this.scene, (c) => r.createPropMaterial(c), () => r.createSandGroundMaterial());
           this.syncSections();
+        })
+        .catch(() => {
+          // The rows stay undrawn; the next sync past the backoff retries.
+          this.sectionsLoadFailedAt = Date.now();
         })
         .finally(() => (this.sectionsLoading = false));
       return;
