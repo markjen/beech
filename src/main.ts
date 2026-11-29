@@ -2118,6 +2118,14 @@ async function boot() {
     },
     view: () => cycleView(),
     toggleCollapse: () => setCollapsed(!collapsed),
+    tapSand: (wasGliding) => {
+      // a tap on the sand closes the rail like the × — unless that tap
+      // stopped a glide, in which case stopping the glide is all it does
+      // (the next tap, at rest, closes). A tap with a tool in hand or an
+      // item being placed never reaches here: it digs or places instead.
+      if (wasGliding) return;
+      if (!collapsed) setCollapsed(true);
+    },
     exitCollapse: endFeedSpot,
     interacted: () => {
       // any input (including when there is no start screen) unlocks audio

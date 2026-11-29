@@ -1713,6 +1713,21 @@ the HUD layout in the section above.
   2026-11-27; `palm-idle`, `IDLE_FADE.palmMs`) and stays tappable; an open
   rail never fades. The rail's open state isn't saved: every load starts
   minimal.
+- **Tap the sand to close (2026-11-29).** Tapping the sand (the beach
+  canvas) while the rail is open closes it, exactly like the ×: any item
+  in hand is put away, and the Bag and Manage sheet close too. Modals
+  already close on a tap outside them (their backdrop or scrim), so this
+  is the rail's equivalent; the status pane is untouched, as the × leaves
+  it. The disambiguation: a tap that stops a glide only stops the glide.
+  `CameraController.gliding` reports a moving camera (a goTo/goToZ
+  glide, or the inertia after a flicked pan) and `stopGlide()` now
+  cancels both kinds on pointerdown, so the tap that stops one never
+  closes the rail — the next tap, at rest, does. A drag (past the tap
+  slop) pans and never closes; a tap with a dirt tool digs, a tap with
+  an item in hand places, and a long-press that picks something up
+  becomes a drag — none of those close. Touch and mouse follow the same
+  rule. Wired as `tapSand(wasGliding)` in `src/input/gestures.ts`, only
+  from the look-mode pan paths; `main.ts` closes on a tap at rest.
 - **The rail** (`Hud` in `src/ui/hud.ts`) is one frosted pill in three
   groups: Inbox (signed-in builds) · Hand · Dirt | Bag · Store (signed-in
   builds) | View · Manage. Undo (60 px, hold to redo) sits above the ×.

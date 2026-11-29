@@ -9,6 +9,17 @@ export interface GestureHandlers {
   digCancel(): void;
   /** A completed primary tap while placing an item somewhere on the beach. */
   tap?(sx: number, sy: number): void;
+  /**
+   * A completed tap on the sand while the hand tool is out and nothing is
+   * in hand (a look-mode tap: no dig, no place, no drag). `wasGliding`
+   * says the tap landed while the camera was still moving, so it stopped
+   * a glide — the caller decides whether that tap also closes the UI
+   * (main.ts: it doesn't; only a tap at rest closes the rail). A tap is
+   * a lift within HOLD_SLOP_PX of where the pointer went down, however
+   * long it was held; a long-press that picks something up becomes a
+   * drag instead, so it never reports here.
+   */
+  tapSand?(wasGliding: boolean): void;
   /** mouse hovering (no button) – used for the brush ring on desktop */
   hover(sx: number, sy: number): void;
   hoverEnd(): void;
@@ -107,6 +118,10 @@ export class Gestures {
   private digPointer = -1;
   private digStartAt = 0;
   private tapStart: { x: number; y: number } | null = null;
+  /** where a look-mode pan started: a lift within slop of it is a tap, not a pan */
+  private panStart: { x: number; y: number } | null = null;
+  /** whether the camera was gliding when that pan started */
+  private panGliding = false;
   private two: TwoFingers | null = null;
   private twoStart: TwoFingers | null = null;
   private twoKind: 'tilt' | 'move' | null = null;
@@ -170,6 +185,7 @@ export class Gestures {
       if ((this.mode !== 'onePan' && this.mode !== 'mousePan') || !this.h.grabAt!(hold.x, hold.y)) return;
       this.cam.releasePan();
       this.mode = 'dig';
+      this.panStart = null; // picked something up: this is a drag now, not a tap
       this.digPointer = id;
       this.digStartAt = 0; // a second finger now cancels the drag, not a dig
     }, LONG_PRESS_MS);
@@ -208,6 +224,10 @@ export class Gestures {
       this.last = p;
       if (e.button === 0 && this.lookOnly) {
         this.mode = 'mousePan';
+        // read the glide before stopping it: a tap that stops a glide
+        // is not a tap to close the UI (tapSand, below)
+        this.panGliding = this.cam.gliding;
+        this.panStart = p;
         this.cam.stopGlide();
         this.startHold(p, e.pointerId);
       } else if (e.button === 0 && !this.space) {
@@ -225,6 +245,8 @@ export class Gestures {
     if (this.pointers.size === 1 && this.mode === 'idle' && this.lookOnly) {
       this.mode = 'onePan';
       this.last = p;
+      this.panGliding = this.cam.gliding;
+      this.panStart = p;
       this.cam.stopGlide();
       this.startHold(p, e.pointerId);
     } else if (this.pointers.size === 1 && this.mode === 'idle') {
@@ -233,6 +255,7 @@ export class Gestures {
     } else if (this.pointers.size === 2) {
       this.endHold();
       this.tapStart = null;
+      this.panStart = null;
       if (this.mode === 'onePan') this.cam.releasePan();
       if (this.mode === 'dig') {
         if (performance.now() - this.digStartAt < CANCEL_WINDOW_MS) this.h.digCancel();
@@ -269,6 +292,8 @@ export class Gestures {
           this.h.digMove(p.x, p.y);
           break;
         case 'mousePan':
+          // moved past the tap slop: this is a pan, not a tap on the sand
+          if (this.panStart && Math.hypot(p.x - this.panStart.x, p.y - this.panStart.y) > HOLD_SLOP_PX) this.panStart = null;
           this.cam.panScreen(this.last.x, this.last.y, p.x, p.y);
           break;
         case 'mouseRotate':
@@ -287,6 +312,7 @@ export class Gestures {
     if (this.mode === 'dig' && e.pointerId === this.digPointer) {
       this.h.digMove(p.x, p.y);
     } else if (this.mode === 'onePan') {
+      if (this.panStart && Math.hypot(p.x - this.panStart.x, p.y - this.panStart.y) > HOLD_SLOP_PX) this.panStart = null;
       this.cam.panScreen(this.last.x, this.last.y, p.x, p.y);
       this.last = p;
     } else if (this.mode === 'camera' && this.pointers.size === 2 && this.two) {
@@ -311,6 +337,14 @@ export class Gestures {
     }
   };
 
+  /** A look-mode pan that lifted within slop of where it started is a tap on the sand. */
+  private tapSandIfTap(e: PointerEvent): void {
+    const start = this.panStart;
+    this.panStart = null;
+    if (e.type !== 'pointerup' || !start) return;
+    this.h.tapSand?.(this.panGliding);
+  }
+
   private onUp = (e: PointerEvent) => {
     this.endHold();
     if (this.mode === 'tap' && e.pointerId === this.digPointer) {
@@ -327,7 +361,10 @@ export class Gestures {
     if (e.pointerType === 'mouse') {
       if (this.mode === 'dig') this.h.digEnd();
       if (this.mode === 'mouseRotate') this.cam.snapRotation();
-      if (this.mode === 'mousePan') this.cam.releasePan();
+      if (this.mode === 'mousePan') {
+        this.cam.releasePan();
+        this.tapSandIfTap(e);
+      }
       this.mode = 'idle';
       this.digPointer = -1;
       return;
@@ -335,6 +372,7 @@ export class Gestures {
     this.pointers.delete(e.pointerId);
     if (this.mode === 'onePan') {
       this.cam.releasePan();
+      this.tapSandIfTap(e);
       if (this.pointers.size === 0) this.mode = 'idle';
     } else if (this.mode === 'dig' && e.pointerId === this.digPointer) {
       this.h.digEnd();
