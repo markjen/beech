@@ -544,7 +544,7 @@ picked up.
   Reload". A save refused as out of date (426) offers the same (in the
   phone apps: "update from the store"). Saves send `X-App-Build`, and the
   server logs which build was refused (`stale_app_save`). Server half
-  (2026-11-29): the server knows its own build (`BEECH_BUILD`, the short
+  (2026-11-29, PR #227): the server knows its own build (`BEECH_BUILD`, the short
   commit SHA, on `GET /api/version`) and refuses saves from a hosted client
   on an older build (426 `stale build`, `X-App-Hosted: 1`); packaged apps
   are never refused for their build. The deploy workflow stamps the same
