@@ -20,6 +20,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
     title: 'beech on X and Instagram, and connected sign-ins work again',
     changes: [
       'Real money now buys beech-buck packs only — the old one-off items are no longer for sale in any store. Everything in the shop is still bought with beech bucks, as before.',
+      'Digging and building up are level now: hold the shovel or the dune tool in one spot to set the depth or height, then drag — the path you drag comes out level with where you started. Keep holding while you drag and the whole stroke sinks or rises together.',
       'beech is on X and Instagram now, as @playbeechgames: the links are at the bottom of beech.games, the guide and beechshore.com.',
       'The connected sign-ins list in the account panel works again — it was showing “could not load connected sign-ins” instead of your Google, Apple and Steam sign-ins, so linking another sign-in from the game didn’t work either.',
     ],
@@ -39,7 +40,6 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'A boardwalk row’s sand now matches the beach’s sand, and the stray grass tufts around the deck are gone.',
       'Your octopus is readable from above now — its eyes sit on top of the mantle and its arms fan out at the waterline, instead of hiding underwater.',
       'The merch store has a whole new lineup — 27 things, from top-view tees to puzzles, with anything showing off beech sold at cost.',
-      'Digging and building up are level now: hold the shovel or the dune tool in one spot to set the depth or height, then drag — the path you drag comes out level with where you started. Keep holding while you drag and the whole stroke sinks or rises together.',
     ],
   },
   {
