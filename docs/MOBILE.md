@@ -401,10 +401,13 @@ client IDs) are in [BACKEND.md](BACKEND.md), "Phone apps".
 ## In-app purchases (the shop)
 
 The shop sells through Apple and Google only (`@capgo/native-purchases`:
-StoreKit 2 and Google Play Billing). We never handle payment details. The
-products, prices and reasoning are in [PRICING.md](PRICING.md), and the list
-lives in `server/src/products.ts`. Every product is a **consumable** with the
-**same product id in both stores**.
+StoreKit 2 and Google Play Billing). We never handle payment details. Real
+money buys beech-bucks packs only — the five packs `bucks_10` … `bucks_200`
+($0.99–$19.99); the old item products in `server/src/products.ts` are kept
+as the shop catalog and verification registry, not for sale, and must not
+be created in either store. The products, prices and reasoning are in
+[PRICING.md](PRICING.md), and the list lives in `server/src/products.ts`.
+Every product is a **consumable** with the **same product id in both stores**.
 
 **How a purchase flows:** the app buys, then hands the store's proof to
 `POST /api/store/purchase` (iOS: the signed transaction, `jwsRepresentation`;
@@ -424,10 +427,11 @@ store notifications and take the items away.
 
 1. Agreements, Tax and Banking: accept the Paid Apps agreement and add bank
    and tax details. Without it, no products load.
-2. App → Monetization → In-App Purchases: create one **Consumable** per
-   product in `server/src/products.ts`. Use the same Product ID (e.g.
-   `beach_1`), the price tier from PRICING.md, a display name and
-   description, and a review screenshot of the shop.
+2. App → Monetization → In-App Purchases: create the five pack
+   **Consumables** — `bucks_10`, `bucks_30`, `bucks_50`, `bucks_100`,
+   `bucks_200` — with the price tier from PRICING.md, a display name and
+   description, and a review screenshot of the shop. Do not create the old
+   item products (`beach_1`, `item_lighthouse`, …): they are off sale.
 3. App → Capabilities: In-App Purchase is on by default for the App ID.
 4. App Information → **App Store Server Notifications**: Version 2, Production
    and Sandbox URLs both `https://<production domain>/api/store/apple/notifications`.
@@ -441,10 +445,11 @@ store notifications and take the items away.
 ### Google Play Console
 
 1. Set up a payments profile (Play Console → Setup → Payments profile).
-2. Monetize → Products → **In-app products**: create one per product, same
-   Product ID and the price from PRICING.md, then activate. (Play needs an
-   uploaded build that includes the billing library before products can be
-   created. Any build after this one includes it.)
+2. Monetize → Products → **In-app products**: create the five pack
+   products (`bucks_10` … `bucks_200`), same Product ID and the price from
+   PRICING.md, then activate. (Play needs an uploaded build that includes
+   the billing library before products can be created. Any build after this
+   one includes it.) Do not create the old item products: they are off sale.
 3. **Let the server read purchases:** Users and permissions → invite the
    Cloud Run service account (from GCP.md) with "View financial data" and
    "Manage orders and subscriptions". On Cloud Run the server uses that

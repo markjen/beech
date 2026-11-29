@@ -148,26 +148,26 @@ alternate a bright colour (red, blue or yellow by variant) with white.
 
 ## Shop
 
-Centrepieces sold individually (`server/src/products.ts`, prices in
-`docs/PRICING.md`). All fixed size (rendered at 1.5× scale via `SHOP_SCALE`
+Centrepieces sold individually in the beech-bucks shop
+(`server/src/products.ts`, prices in `docs/PRICING.md`). All fixed size (rendered at 1.5× scale via `SHOP_SCALE`
 so they stand out as centrepieces on the 32 m beach), behaviour `fixed`, and
 one variant except the deckchair, which has three. Meshes are in
 `src/render/storeMeshes.ts` (and `deckchairMesh` in `src/render/objects.ts`).
 
-| Item | Kind | Rarity | Product | US price |
+| Item | Kind | Rarity | Product | Beech bucks |
 |---|---|---|---|---|
-| Deckchair | `deckchair` | rare | `item_deckchair` | $0.99 |
-| Parasol | `parasol` | rare | `item_parasol` | $0.99 |
-| Surfboard | `surfboard` | rare | `item_surfboard` | $1.49 |
-| Tiki torch | `tikitorch` | rare | `item_tikitorch` | $1.49 (a pair) |
-| Sandcastle | `sandcastle` | legendary | `item_sandcastle` | $1.99 |
-| Beach hut | `beachhut` | legendary | `item_beachhut` | $2.99 |
-| Lighthouse | `lighthouse` | legendary | `item_lighthouse` | $2.99 |
-| Palm tree | `palmtree` | legendary | `item_palmtree` | $2.99 |
-| Lifeguard tower | `lifeguardtower` | legendary | `item_lifeguardtower` | $2.99 |
-| Bonfire | `bonfire` | rare | `item_bonfire` | $1.49 |
-| Hammock | `hammock` | rare | `item_hammock` | $1.49 |
-| Beach towel | `towel` | rare | `item_towel` | $0.99 |
+| Deckchair | `deckchair` | rare | `item_deckchair` | 10 |
+| Parasol | `parasol` | rare | `item_parasol` | 10 |
+| Surfboard | `surfboard` | rare | `item_surfboard` | 15 |
+| Tiki torch | `tikitorch` | rare | `item_tikitorch` | 15 (a pair) |
+| Sandcastle | `sandcastle` | legendary | `item_sandcastle` | 20 |
+| Beach hut | `beachhut` | legendary | `item_beachhut` | 30 |
+| Lighthouse | `lighthouse` | legendary | `item_lighthouse` | 30 |
+| Palm tree | `palmtree` | legendary | `item_palmtree` | 30 |
+| Lifeguard tower | `lifeguardtower` | legendary | `item_lifeguardtower` | 30 |
+| Bonfire | `bonfire` | rare | `item_bonfire` | 15 |
+| Hammock | `hammock` | rare | `item_hammock` | 15 |
+| Beach towel | `towel` | rare | `item_towel` | 10 |
 
 The palm tree is the tallest of the five new centrepieces; the
 bonfire's flame glows at night like the tiki torch's. Each is the only
@@ -268,5 +268,5 @@ shore-picture colours.
 - **Pool and set items must be `source: 'pull'` with the matching
   rarity**, and every shop item must have a product that grants it
   (`tests/items.test.ts`).
-- **Prices** follow `docs/PRICING.md`: rare $0.99–1.49, legendary
-  $1.99–2.99, standard store price points.
+- **Prices** follow `docs/PRICING.md`: rare 10–15 beech bucks, legendary
+  20–30 beech bucks.

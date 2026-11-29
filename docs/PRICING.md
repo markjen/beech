@@ -52,9 +52,13 @@ in the guide before the player buys.
 
 ## The price list
 
-US prices. Each one is a standard App Store / Google Play price point, and
-each store converts it per country (`server/src/products.ts` holds the same
-list).
+Real money buys beech-bucks packs only (`bucks_10` … `bucks_200`,
+$0.99–$19.99; the packs are the live price list in
+`server/src/products.ts`). The table below is the **retired** per-item
+store pricing: the old apps sold these items and beaches one at a time
+for real money, and those prices are kept here for the record — and for
+the prices old receipts were verified against. Nothing below is for
+sale any more; in the shop the same items cost beech bucks instead.
 
 | Product id | What you get | US price | Why this price |
 |---|---|---|---|
@@ -73,7 +77,7 @@ list).
 | `item_parasol` | Parasol | $0.99 | Rare, and the entry point. |
 | `item_towel` | Beach towel | $0.99 | Rare. |
 | `item_deckchair` | Deckchair | $0.99 | Rare. Also everyone's second claw-machine gift, a taste of the shop. |
-| `pet_crab` … `pet_dolphin` | A pet: crab 20, sandpiper 28, octopus 40, seal 48, turtle 60, dolphin 80 bucks | beech bucks only (crab: $1.99 in old apps) | Befriending one in snacks costs a quarter; bigger, rarer animals that do more cost more. No store items: [PETS.md](PETS.md). |
+| `pet_crab` … `pet_dolphin` | A pet: crab 20, sandpiper 28, octopus 40, seal 48, turtle 60, dolphin 80 bucks | beech bucks only (the crab was $1.99 in old apps) | Befriending one in snacks costs a quarter; bigger, rarer animals that do more cost more. No store items: [PETS.md](PETS.md). |
 
 What you buy counts toward "N of M left": you can put down as many of an
 item as you own, across all your beaches. Buying another adds one.
@@ -129,15 +133,15 @@ entirely server-side.
 ## Store costs
 
 Apple and Google take 15% (Small Business Program / the first $1M a year on
-Google Play) or 30%. On a $2.99 beach that's about $2.54 to us at 15%.
+Google Play) or 30%. On a $2.99 pack that's about $2.54 to us at 15%.
 Prices include sales tax / VAT in most countries, so the take-home varies a
 little by country.
 
 ## When to revisit
 
-- **After the first month:** if `beach_1` far outsells the bundles, try
-  making `beach_3` $5.99. If the founder's pack sells well, keep it as the
-  featured bundle and rotate its contents seasonally.
+- **After the first month:** if the $0.99 pack far outsells the bigger
+  packs, try featuring the $2.99 pack. If the $9.99 pack sells well, keep
+  it as the featured pack.
 - **Time-limited items** (the catalog supports `available.from/until`): a
   summer item, or a winter "beach bonfire". They should be a little special,
   never needed.

@@ -17,8 +17,6 @@ export interface PetSpec {
   item: string;
   /** the shop product */
   product: string;
-  /** only the crab: sold for real money by the app versions already in the stores (docs/BEECH_BUCKS.md) */
-  legacySteamItemId?: number;
   blurb: string;
 }
 
@@ -28,7 +26,7 @@ export const SNACK_BUCKS = 1;
 export const FEED_SHARE = 1 / 4;
 
 export const PETS: PetSpec[] = [
-  { species: 'crab', name: 'Sand crab', habitat: 'land', bucks: 20, feeds: 5, item: 'pet-crab', product: 'pet_crab', legacySteamItemId: 1018, blurb: 'Scuttles sideways, dodges waves and burrows to nap' },
+  { species: 'crab', name: 'Sand crab', habitat: 'land', bucks: 20, feeds: 5, item: 'pet-crab', product: 'pet_crab', blurb: 'Scuttles sideways, dodges waves and burrows to nap' },
   { species: 'sandpiper', name: 'Sandpiper', habitat: 'land', bucks: 28, feeds: 7, item: 'pet-sandpiper', product: 'pet_sandpiper', blurb: 'Chases the wave edge up and down the sand' },
   { species: 'octopus', name: 'Octopus', habitat: 'sea', bucks: 40, feeds: 10, item: 'pet-octopus', product: 'pet_octopus', blurb: 'Creeps through the shallows and changes colour' },
   { species: 'seal', name: 'Harbor seal', habitat: 'both', bucks: 48, feeds: 12, item: 'pet-seal', product: 'pet_seal', blurb: 'Swims the surf, then hauls out to sunbathe' },

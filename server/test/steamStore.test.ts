@@ -130,8 +130,8 @@ describe('Steam Wallet microtransaction routes', () => {
     // Steam sells beech-buck packs (docs/BEECH_BUCKS.md): 130 to the balance, once
     const credit = (await (await app.request('/credit', { headers: { Authorization: `Bearer ${token}` } })).json()) as { bucks: number };
     expect(credit.bucks).toBe(130);
-    // the Steam builds already out still buy things directly (PR #118 review)
-    expect((await post('/store/steam/init', { productId: 'item_parasol' }, token)).status).toBe(200);
+    // the old item products are off sale for real money: no Steam checkout starts for one
+    expect((await post('/store/steam/init', { productId: 'item_parasol' }, token)).status).toBe(404);
   });
 
   it('rejects non-Steam accounts, canceled orders, and init failures cleanly', async () => {

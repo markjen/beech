@@ -182,9 +182,9 @@ no subscriptions, no pay-to-win. Food uses a **free + shop** mix:
   (daily vending machine, claw machine, or digging finds), so every player can
   experience feeding without paying.
 - **Consumable packs in the shop** (`server/src/products.ts`): a small
-  entry-price pack (`food_pack_10` — 10 beach treats for **$0.99**, matching the
-  entry price of a parasol/towel, plus a larger bundle for **$2.99**) for
-  players who want to stock up.
+  entry-price pack (`food_pack_10` — 10 beach treats for **10 beech
+  bucks**, matching the entry price of a parasol/towel, plus a larger
+  bundle for **30 beech bucks**) for players who want to stock up.
 
 ---
 
@@ -205,7 +205,7 @@ Players can get a resident pet on a beach in either of two ways:
    to stay and offers to become your beach's resident pet (with an optional
    name).
 2. **Adopt in the shop (instant path):** Buy a pet directly in the shop (like a
-   centrepiece, e.g. **$1.99–$2.99**) to adopt one immediately on any beach
+   centrepiece, e.g. **20–30 beech bucks**) to adopt one immediately on any beach
    without waiting to befriend a wild visitor.
 
 ### Pet lifecycle & cozy rules

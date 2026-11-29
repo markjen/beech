@@ -225,11 +225,11 @@ The admin console (GIFT_CARDS_PROMOS.md, "Admin console") has a
 
 - **The ladder** (parasol, surfboard, extra beach at 3, tiki torch,
   sandcastle, then starfish, ten rewards at most). An extra beach is the
-  $2.99 core purchase; giving one for three real friends is generous on
+  30-buck core purchase; giving one for three real friends is generous on
   purpose. Easy to change in `server/src/referrals.ts`.
 - **Settled in = three guide steps.** Stricter (a day later, or a saved
   beach with things on it) is easy to add if farming shows up.
-- **The welcome gift is a parasol** (a $0.99 shop item, so new friends see
+- **The welcome gift is a parasol** (a 10-buck shop item, so new friends see
   the glow on day one).
 
 ## Follow-ups

@@ -91,15 +91,17 @@ Existing balances round up to the next whole buck in the migration.
 
 ## Old app versions
 
-The apps in the stores today sell `item_lighthouse` and friends through
-Apple and Google. `GET /api/store/products` keeps answering them as before,
-and their receipts keep granting things (at their list value for a later
-trade-in). The Steam builds already out, and a web page loaded before the
-release, can still start a Steam or card checkout for an item product
-(`/store/steam/init` and `/store/web-checkout` take packs and the old items).
-New apps use `GET /api/store/catalog`: packs (real money) and offers (bucks).
-The old products can be removed from sale in App Store Connect, the Play
-Console and Steam once the new app is out.
+The old item products (`item_lighthouse` and friends, `beach_1`,
+`beach_3`, `pack_founder`) are off sale for real money since 2026-11-28:
+no store, client, or checkout offers them, and a new receipt for one is
+refused (`POST /api/store/purchase`, `/store/steam/init` and
+`/store/web-checkout` take packs only). What still works for the old
+apps: `GET /api/store/products` keeps answering as before (it is the
+community-item pricing surface), and purchases recorded before the
+cutoff keep their grants, trade-in values, refunds, and revocations —
+a refunded old purchase still takes back the bucks of a traded-in
+thing. The old products still need removing from sale in App Store
+Connect, the Play Console, and Steam, so no store can sell one again.
 
 ## Copying a beach
 
@@ -218,4 +220,7 @@ swaps), `NoPhantomUnits`, `NeverTradePlaced`, `NoNegative`.
   (`bucks_10` … `bucks_200`, consumable), in Steam (item ids 1101–1105), and
   in Xsolla (same SKUs).
 - Update the store listings (in-app purchases are now beech-buck packs).
-- Take the old item products off sale once the new app is live.
+- Take the old item products off sale once the new app is live. (Done in
+  the repo 2026-11-28: the server refuses new real-money purchases of
+  them. Still open in the dashboards: remove them from sale in App Store
+  Connect, the Play Console, and Steam.)

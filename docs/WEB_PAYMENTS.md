@@ -9,13 +9,13 @@ present (see "Turning it on") — re-adding them to deploy-gcp.yml
 restores Xsolla as primary.
 
 The shop sells through Apple and Google in the apps. This adds real web
-checkout for the same products, through a merchant of record, so a player
-on play.beech.games can pay by card and get the item in their bag on
+checkout for the beech-bucks packs, through a merchant of record, so a player
+on play.beech.games can pay by card and get the bucks in their balance on
 every device — no app install, and no card details ever reach us.
 
 **Provider: Xsolla Pay Station** (In-Game Store API). The comparison with
-FastSpring is below; the short version is that beech's items cost
-$0.99–$9.99 and FastSpring's reported $0.95 fixed fee per transaction eats
+FastSpring is below; the short version is that beech's packs cost
+$0.99–$19.99 and FastSpring's reported $0.95 fixed fee per transaction eats
 most of the catalog, while Xsolla charges a percentage only. Stripe is
 the backup, not a second primary — but it is the live web checkout
 for now, while Xsolla is off: docs/STRIPE_PAYMENTS.md.
@@ -74,17 +74,16 @@ costs, so the true rate isn't knowable from public pages.
 
 ### Why the fixed fee decides it
 
-Beech's prices are $0.99–$9.99, so a per-transaction fixed fee is the
+Beech's pack prices are $0.99–$19.99, so a per-transaction fixed fee is the
 whole ballgame. Using the reported benchmarks:
 
 | Product | Price | Xsolla at 5% | Xsolla at 10% all-in | FastSpring 5.9% + $0.95 | Apple/Google at 15% |
 |---|---|---|---|---|---|
-| Parasol / deckchair | $0.99 | $0.05 (keep $0.94) | $0.10 (keep $0.89) | **$1.01 (more than the price)** | $0.15 (keep $0.84) |
-| Extra beach | $2.99 | $0.15 (keep $2.84) | $0.30 (keep $2.69) | $1.13 (keep $1.86) | $0.45 (keep $2.54) |
-| Founder's pack | $9.99 | $0.50 (keep $9.49) | $1.00 (keep $8.99) | $1.54 (keep $8.45) | $1.50 (keep $8.49) |
+| 10-buck pack | $0.99 | $0.05 (keep $0.94) | $0.10 (keep $0.89) | **$1.01 (more than the price)** | $0.15 (keep $0.84) |
+| 33-buck pack | $2.99 | $0.15 (keep $2.84) | $0.30 (keep $2.69) | $1.13 (keep $1.86) | $0.45 (keep $2.54) |
+| 130-buck pack | $9.99 | $0.50 (keep $9.49) | $1.00 (keep $8.99) | $1.54 (keep $8.45) | $1.50 (keep $8.49) |
 
-FastSpring loses money on the $0.99 items and takes 38% of a $2.99
-beach. Xsolla beats even Apple's 15% tier at every price point, at
+FastSpring loses money on the $0.99 pack and takes 38% of a $2.99 pack. Xsolla beats even Apple's 15% tier at every price point, at
 both the 5% headline and the 10% all-in estimate. FastSpring's
 strengths — subscriptions, B2B invoicing, license delivery — are
 things beech doesn't sell (docs/PRICING.md: no subscriptions).
@@ -254,8 +253,8 @@ the pack. docs/GIFT_CARDS_PROMOS.md, `specs/tla/PromoBucks.tla`.
 5. **Sandbox end to end** with `XSOLLA_SANDBOX=1`: buy with Xsolla's test
    cards, cancel in Pay Station, refund from Publisher Account; check the
    bag, the `web_orders` row and the `xsolla_webhook` log lines.
-6. **Live**: drop `XSOLLA_SANDBOX`, buy the $0.99 parasol with a real card,
-   refund it, and check it leaves the bag. Re-check the effective fee after
+6. **Live**: drop `XSOLLA_SANDBOX`, buy the $0.99 pack with a real card,
+   refund it, and check the bucks leave the balance. Re-check the effective fee after
    the first month before promoting web checkout anywhere.
 
 The server logs `web_checkout_config { enabled, sandbox }` at start, and a

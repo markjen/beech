@@ -14,9 +14,9 @@ describe('web checkout country', () => {
     try {
       const account = new Account();
       const fetch = vi.spyOn(account, 'fetch').mockResolvedValue(Response.json({ order: 'o1', url: 'https://example.test/' }));
-      await new ShopApi(account).startWebCheckout('beach_1');
+      await new ShopApi(account).startWebCheckout('bucks_30');
       expect(fetch).toHaveBeenCalledWith('/api/store/web-checkout', expect.objectContaining({
-        body: JSON.stringify({ productId: 'beach_1', ...(country ? { country } : {}) }),
+        body: JSON.stringify({ productId: 'bucks_30', ...(country ? { country } : {}) }),
       }));
     } finally {
       vi.unstubAllGlobals();

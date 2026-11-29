@@ -115,7 +115,7 @@ sections, adding up to **48 m** inland. Row 1 starts at the back of the
 original beach. Each subsequent row starts at the back of the previous row.
 
 Each purchase grants one reusable copy of a specific section type to the
-player's account. The proposed US launch price is **$1.49 per section**.
+player's account. Each section costs **50 beech bucks**.
 From **Inland sections** on an owned beach, the player can preview an
 available copy, append it to the next row, replace an occupied row with a
 stored copy, reorder placed sections, or return a section to inventory.

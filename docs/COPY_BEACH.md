@@ -88,12 +88,12 @@ How it works goes in the guide.
 │ Onto  [Home ▾]  Brighton  + a new beach    │
 │                                            │
 │ Lighthouse ×1      ✓                       │
-│ Palm tree ×2       1 short · $2.99         │
+│ Palm tree ×2       1 short · 30 bb          │
 │ Conch ×1           1 short · not in shop   │
 │ Tiki torch ×1      ✓ (on Home)             │
 │ + 214 rocks, shells and driftwood          │
 │                                            │
-│ [ Buy what's missing · $2.99 ]             │
+│ [ Buy what's missing · 30 bb ]             │
 │ [ Copy without them (2 left out) ]         │
 │   keep as a checkpoint                     │
 └────────────────────────────────────────────┘
@@ -107,7 +107,7 @@ States of the buttons:
 | Short, all buyable | **Buy what's missing · $X** | **Copy without them (N left out)** | keep as a checkpoint |
 | Short, some not in the shop | **Buy the N you can · $X** | **Copy without them (N left out)** | keep as a checkpoint |
 | Short, none buyable | **Copy without them (N left out)** | none | keep as a checkpoint |
-| "a new beach" and no beach left in your allowance | the extra beach joins the basket (`beach_1`, $2.99) | pick one of your beaches instead | keep as a checkpoint |
+| "a new beach" and no beach left in your allowance | the extra beach joins the basket (30 beech bucks) | pick one of your beaches instead | keep as a checkpoint |
 
 - **"on Home"** is status, not advice: it says that thing is in your bag
   but already placed on another of your beaches. That is the same
@@ -140,8 +140,8 @@ quantity(i) = ceil(short(i) / grant(i))        e.g. 3 tiki torches short, sold i
   things can't be bought. They are labelled "not in shop" and stay short.
   After buying, the copy can only go ahead with **Copy without them**, which
   then leaves out only those things.
-- **A new beach** with no room in your allowance adds `beach_1` to the
-  basket.
+- **A new beach** with no room in your allowance adds an extra beach (30
+  beech bucks) to the basket.
 - The basket is worked out on the **server**
   (`GET /api/beaches/:code/copy-fit` returns it with prices), so the app,
   the store list and the price tiers can't drift. A pure

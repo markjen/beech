@@ -19,6 +19,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
     date: '2026-11-29',
     title: 'beech on X and Instagram, and connected sign-ins work again',
     changes: [
+      'Real money now buys beech-buck packs only — the old one-off items are no longer for sale in any store. Everything in the shop is still bought with beech bucks, as before.',
       'beech is on X and Instagram now, as @playbeechgames: the links are at the bottom of beech.games, the guide and beechshore.com.',
       'The connected sign-ins list in the account panel works again — it was showing “could not load connected sign-ins” instead of your Google, Apple and Steam sign-ins, so linking another sign-in from the game didn’t work either.',
     ],

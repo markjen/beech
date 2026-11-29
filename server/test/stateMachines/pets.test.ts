@@ -61,13 +61,13 @@ describe('pet catalog', () => {
     expect(pack.bucks / pack.grants[0].quantity).toBe(SNACK_BUCKS);
   });
 
-  it('every pet is sold for beech bucks at its price, never for real money (but the old crab listing), and none trade in', () => {
+  it('every pet is sold for beech bucks at its price, never for real money, and none trade in', () => {
     for (const p of PETS) {
       const prod = PRODUCTS.find((x) => x.id === p.product);
       expect(prod, p.species).toMatchObject({ bucks: p.bucks, grants: [{ item: p.item, quantity: 1 }] });
       expect(listBucks(p.item)).toBeNull();
-      expect(!!realMoneyProductById(p.product), p.species).toBe(p.species === 'crab');
-      expect(prod!.steamItemId === undefined, p.species).toBe(p.species !== 'crab');
+      expect(realMoneyProductById(p.product), p.species).toBeUndefined();
+      expect(prod!.steamItemId, p.species).toBeUndefined();
     }
     const ids = PRODUCTS.flatMap((p) => (p.steamItemId === undefined ? [] : [p.steamItemId]));
     expect(new Set(ids).size).toBe(ids.length);
@@ -80,6 +80,8 @@ describe('pet catalog', () => {
     const old = (await (await s.req('/store/products')).json()) as { products: { id: string }[] };
     expect(old.products.map((p) => p.id)).not.toContain('pet_dolphin');
     expect((await s.post('/store/purchase', o.token, { platform: 'dev', productId: 'pet_dolphin', token: 'x' })).status).toBe(404);
+    // the crab's old store listing is off sale too
+    expect((await s.post('/store/purchase', o.token, { platform: 'dev', productId: 'pet_crab', token: 'x' })).status).toBe(404);
   });
 
   it('the pier is beech bucks only too', () => {

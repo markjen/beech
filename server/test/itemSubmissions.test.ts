@@ -3,8 +3,10 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createAdminApp } from '../src/adminApp.js';
 import { createApp } from '../src/app.js';
 import { hashToken } from '../src/auth.js';
+import { awardCreatorCredit, creatorOffer, nativeSalePrice } from '../src/creatorCredit.js';
 import { type Db } from '../src/db.js';
 import { TERMS_VERSION } from '../src/itemSubmissions.js';
+import { productById } from '../src/products.js';
 import { createRootApp } from '../src/rootApp.js';
 import { ASSET_LIMIT, assetExample } from '../src/submissionAssets.js';
 import { signWebhook } from '../src/xsolla.js';
@@ -223,7 +225,7 @@ it('credits only completed credit orders, including an order retried concurrentl
   expect(blank.status).toBe(400);
 });
 
-it('uses the approved price at native purchase time and reverses a refund once', async () => {
+it('reverses a refund of an old native purchase once, and a later sale pays the debt back', async () => {
   const creator = await user('Native creator');
   const buyer = await user('Native buyer');
   const id = await submit(creator.scoped);
@@ -231,37 +233,65 @@ it('uses the approved price at native purchase time and reverses a refund once',
   nativeBoughtAt = now;
   now += 1;
   await approve(id, 'lighthouse', '200');
-  const payment = { productId: 'item_lighthouse', platform: 'ios', jws: 'live-receipt' };
-  expect((await json('/store/purchase', payment, buyer.token)).status).toBe(200);
-  expect(await (await json('/store/purchase', payment, buyer.token)).json()).toMatchObject({ already: true });
-  expect((await json('/store/purchase', { ...payment, jws: 'sandbox-receipt' }, buyer.token)).status).toBe(200);
+
+  // A native purchase of a legacy item can no longer be made (the old
+  // item products are off sale for real money), so the purchases that
+  // predate the cutoff are recorded the way /store/purchase used to:
+  // a purchases row, the granted item, and the creator royalty at the
+  // price in effect when it was bought.
+  const seedNativePurchase = async (store: string, transactionId: string, environment: string, boughtAt: number) => {
+    const [p] = await db.query<{ id: string }>(
+      `INSERT INTO purchases (user_id, store, transaction_id, product_id, environment, purchased_at, granted_at)
+       VALUES ($1, $2, $3, 'item_lighthouse', $4, $5, $5) RETURNING id`,
+      [buyer.id, store, transactionId, environment, boughtAt],
+    );
+    await db.query(
+      `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, purchase_id)
+       VALUES ($1, 'lighthouse', 1, 'shop', $2, $3)`,
+      [buyer.id, now, p.id],
+    );
+    return p.id;
+  };
+  const purchaseId = await seedNativePurchase('apple', 'live-receipt', 'Production', nativeBoughtAt);
+  // a sandbox receipt buys the item but earns the creator nothing
+  await seedNativePurchase('apple', 'sandbox-receipt', 'Sandbox', nativeBoughtAt);
+  const offer = await creatorOffer(db, productById('item_lighthouse')!);
+  expect(offer).toBeDefined();
+  expect(await nativeSalePrice(db, offer!.id, nativeBoughtAt)).toBe(500);
+  await awardCreatorCredit(db, {
+    offer: offer!, buyer: buyer.id, purchaseRef: `store:${purchaseId}`, storePurchaseId: purchaseId, paidCents: 500, now,
+  });
   expect(await credit(creator.token)).toBe(150);
   expect((await json('/store/credit-purchase', { productId: 'item_parasol' }, creator.token)).status).toBe(200);
   expect(await credit(creator.token)).toBe(50);
-  expect((await json('/store/apple/notifications', { signedPayload: payment.jws })).status).toBe(200);
-  expect((await json('/store/apple/notifications', { signedPayload: payment.jws })).status).toBe(200);
+  expect((await json('/store/apple/notifications', { signedPayload: 'live-receipt' })).status).toBe(200);
+  expect((await json('/store/apple/notifications', { signedPayload: 'live-receipt' })).status).toBe(200);
   expect(await credit(creator.token)).toBe(0);
   expect(await db.query('SELECT creator_credit_debt_cents FROM users WHERE id = $1', [creator.id])).toEqual([{ creator_credit_debt_cents: 100 }]);
+  // a later sale of the same item, bought at the newer 200 price, pays
+  // 60 back against the debt
   nativeBoughtAt = now;
-  expect((await json('/store/purchase', { productId: payment.productId, platform: 'android', token: 'google-order' }, buyer.token)).status).toBe(200);
+  const googleId = await seedNativePurchase('google', 'google-order', 'Production', nativeBoughtAt);
+  expect(await nativeSalePrice(db, offer!.id, nativeBoughtAt)).toBe(200);
+  await awardCreatorCredit(db, {
+    offer: offer!, buyer: buyer.id, purchaseRef: `store:${googleId}`, storePurchaseId: googleId, paidCents: 200, now,
+  });
   expect(await credit(creator.token)).toBe(0);
   expect(await db.query('SELECT creator_credit_debt_cents FROM users WHERE id = $1', [creator.id])).toEqual([{ creator_credit_debt_cents: 40 }]);
 });
 
-it('pays no credit for a purchase verified after the submission was rejected', async () => {
+it('a rejected submission earns no credit and can no longer be bought', async () => {
   const creator = await user('Rejected creator');
   const buyer = await user('Rejected buyer');
   const id = await submit(creator.scoped);
   await approve(id, 'parasol', '500');
-  // The receipt predates the rejection: bought while the item was approved.
-  nativeBoughtAt = now;
-  now += 1;
   expect((await adminApi('/' + id + '/review', form({ status: 'rejected' }))).status).toBe(200);
-  const payment = { productId: 'item_parasol', platform: 'android', token: 'google-order-rejected' };
-  expect((await json('/store/purchase', payment, buyer.token)).status).toBe(200);
-  // The item itself is still granted (the store receipt verifies); only the
-  // creator credit is withheld.
-  expect(await db.query('SELECT item_id FROM inventory WHERE user_id = $1', [buyer.id])).toHaveLength(1);
+  // The old item products are off sale for real money, and a rejected
+  // submission is not for sale in the shop either: no purchase of it can
+  // happen, so no creator credit is recorded and nothing is granted.
+  expect((await json('/store/purchase', { productId: 'item_parasol', platform: 'android', token: 'google-order-rejected' }, buyer.token)).status).toBe(404);
+  expect((await json('/store/credit-purchase', { productId: 'item_parasol', requestId: crypto.randomUUID() }, buyer.token)).status).toBe(404);
+  expect(await db.query('SELECT item_id FROM inventory WHERE user_id = $1', [buyer.id])).toHaveLength(0);
   expect(await credit(creator.token)).toBe(0);
   expect(await db.query('SELECT id FROM creator_royalties WHERE submission_id = $1', [id])).toHaveLength(0);
   expect(await (await shoreRequest('/submit/items', creator.scoped)).json()).toMatchObject({
@@ -283,15 +313,16 @@ it('pays no credit when a creator buys their own item', async () => {
   });
 });
 
-it('sends a free item to the shop claim instead of a card or Steam checkout (the item products kept for apps already out)', async () => {
+it('a free item is not sold through card or Steam checkout', async () => {
   const creator = await user('Free creator');
   const buyer = await user('Free Steam buyer', true);
   const id = await submit(creator.scoped);
   await approve(id, 'palmtree', '0');
+  // the old item products are off sale for real money: neither checkout
+  // accepts them, free or not (a free item is claimed in the shop)
   for (const path of ['/store/steam/init', '/store/web-checkout']) {
     const res = await json(path, { productId: 'item_palmtree' }, buyer.token);
-    expect(res.status, path).toBe(400);
-    expect(await res.json()).toMatchObject({ error: 'that one is free: claim it in the shop' });
+    expect(res.status, path).toBe(404);
   }
 });
 
@@ -320,38 +351,6 @@ it('keeps a free item out of the shop until it is approved, and again once rejec
   expect(rejected.status).toBe(200);
   expect(await price()).toBe(undefined);
   expect((await json('/store/credit-purchase', { productId: 'item_surfboard', requestId: crypto.randomUUID() }, buyer.token)).status).toBe(404);
-});
-
-it('honors the amount recorded at Steam and Xsolla checkout after an admin changes the price (apps already out)', async () => {
-  const creator = await user('Checkout creator');
-  const buyer = await user('Steam buyer', true);
-  const id = await submit(creator.scoped);
-  await approve(id, 'sandcastle', '180');
-  const productId = 'item_sandcastle';
-  const openedSteam = await json('/store/steam/init', { productId }, buyer.token);
-  expect(openedSteam.status).toBe(200);
-  const { orderId } = await openedSteam.json() as { orderId: string };
-  const openedWeb = await json('/store/web-checkout', { productId }, buyer.token);
-  expect(openedWeb.status).toBe(200);
-  const { order } = await openedWeb.json() as { order: string };
-  const [row] = await db.query<{ provider_order_id: string }>('SELECT provider_order_id FROM web_orders WHERE id = $1', [order]);
-  now += 1;
-  await approve(id, 'sandcastle', '330');
-
-  expect((await json('/store/steam/finalize', { orderId }, buyer.token)).status).toBe(200);
-  expect(await (await json('/store/steam/finalize', { orderId }, buyer.token)).json()).toMatchObject({ already: true });
-  // 30% of $1.80, as whole beech bucks (docs/BEECH_BUCKS.md): 5
-  expect(await credit(creator.token)).toBe(50);
-  const payload = JSON.stringify({
-    notification_type: 'order_paid', items: [{ sku: productId, quantity: 1 }],
-    order: { id: row.provider_order_id, currency: 'USD', amount: '1.80' },
-    user: { external_id: buyer.id },
-  });
-  for (let i = 0; i < 2; i++) {
-    const res = await root.request('/api/store/xsolla/webhook', { method: 'POST', body: payload, headers: { Authorization: signWebhook(payload, secret) } });
-    expect(res.status, await res.text()).toBe(204);
-  }
-  expect(await credit(creator.token)).toBe(100);
 });
 
 it('pays a community item\'s creator from beech bucks spent, at the price when it was bought', async () => {
