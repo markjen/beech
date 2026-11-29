@@ -395,7 +395,21 @@ async function boot() {
     // (Bag, Store, Inbox, Manage, …) instead of hiding behind its backdrop.
     if (isSteam()) showToast(uiRoot, 'A newer beech is out: update it on Steam to keep saving.', { topmost: true });
     else if (!usesHostedClient()) showToast(uiRoot, 'A newer beech is out: update it from the store to keep saving.', { topmost: true });
-    else showActionToast(uiRoot, 'A new version of beech is ready.', 'Reload', () => location.reload(), 24 * 3600 * 1000, { topmost: true });
+    else
+      showActionToast(
+        uiRoot,
+        'A new version of beech is ready.',
+        'Reload',
+        () => {
+          // Save first: a save refused as out of date (426) keeps the
+          // beach on the device, so the reload doesn't lose what's unsaved
+          // since the last save — and a save that still goes through (the
+          // same build after all) loses nothing either.
+          void store.flushAll().finally(() => location.reload());
+        },
+        24 * 3600 * 1000,
+        { topmost: true },
+      );
   };
   if (usesHostedClient()) watchForNewVersion(offerReload);
 

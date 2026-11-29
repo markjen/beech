@@ -48,7 +48,15 @@ switch, restore and save paths spent most of their code keeping them in step
    save in flight per id, with a revision counter so a save that started
    before the latest edit leaves the beach dirty. If the id is bound to the
    worker, the save reads the worker first. Fenced, restored (409), outdated
-   (426), too big (413) and offline are handled once, for every beach.
+   (426), too big (413) and offline are handled once, for every beach. An
+   outdated save is kept on the device (`src/net/outdatedSaves.ts`): the
+   next load tries the kept save before the server's copy and saves it
+   again under the new build, so reloading to pick up a deploy doesn't lose
+   what's unsaved — unless the server moved on since it was kept (another
+   device saved, or a restore), when the kept save is dropped, or it
+   doesn't decode on the new build, when the server's copy stands. The
+   reload the app offers also saves first, so a reload straight from the
+   notice keeps the edits too.
 6. **Memory: LRU.** The store keeps at most `BEACH_STORE.capacity` beaches
    (`src/config.ts`). After each window change the view tells the store which
    ids are drawn or fetched ahead of the view (`retain`), and `gc()` drops the
