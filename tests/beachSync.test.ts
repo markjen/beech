@@ -107,6 +107,21 @@ describe('BeachSync fencing', () => {
     expect(put.headers['x-edit-token']).toBe('tok-9');
   });
 
+  it('a save says which build it is and whether this client is hosted', async () => {
+    const { sync } = await setup();
+    handler = (url, init) => {
+      if (url.endsWith(SAND) && init.method === 'PUT') return jsonRes(200, { version: 1, updatedAt: 1, epoch: 0 });
+      return jsonRes(404, { error: 'no handler' });
+    };
+    sync.markDirty(1e9);
+    await sync.flush();
+    const put = calls.find((c) => c.method === 'PUT')!;
+    expect(put.headers['x-app-build']).toBeTruthy();
+    // this test runs as a web client, which can reload to pick up a deploy:
+    // the server refuses its saves from an older build (426)
+    expect(put.headers['x-app-hosted']).toBe('1');
+  });
+
   it('a restore refusal reloads the restored beach instead of fencing', async () => {
     const { store, sync } = await setup();
     let problem = '';

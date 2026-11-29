@@ -100,7 +100,8 @@ jobs:
           gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
           docker build -t "$IMAGE" \
             --build-arg "VITE_GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }}" \
-            --build-arg "VITE_APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }}" .
+            --build-arg "VITE_APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }}" \
+            --build-arg "BUILD_ID=${GITHUB_SHA:0:12}" .
           docker build --target admin -t "$ADMIN_IMAGE" .
           docker push "$IMAGE"
           docker push "$ADMIN_IMAGE"
@@ -164,7 +165,7 @@ jobs:
             --allow-unauthenticated \
             --service-account "${{ vars.GCP_RUNTIME_SA }}" \
             --add-cloudsql-instances "${{ vars.GCP_SQL_INSTANCE }}" \
-            --set-env-vars "^;^DB_SOCKET=/cloudsql/${{ vars.GCP_SQL_INSTANCE }};DB_NAME=beech;DB_USER=beech;GOOGLE_CLIENT_IDS=${{ vars.GOOGLE_CLIENT_IDS }};GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }};APPLE_CLIENT_IDS=${{ vars.APPLE_CLIENT_IDS }};APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }};ALLOWED_ORIGINS=https://play.beech.games,capacitor://localhost,https://localhost,app://beech$PUSH_ENV" \
+            --set-env-vars "^;^DB_SOCKET=/cloudsql/${{ vars.GCP_SQL_INSTANCE }};DB_NAME=beech;DB_USER=beech;GOOGLE_CLIENT_IDS=${{ vars.GOOGLE_CLIENT_IDS }};GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }};APPLE_CLIENT_IDS=${{ vars.APPLE_CLIENT_IDS }};APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }};ALLOWED_ORIGINS=https://play.beech.games,capacitor://localhost,https://localhost,app://beech;BEECH_BUILD=${GITHUB_SHA:0:12}$PUSH_ENV" \
             --set-secrets "DB_PASSWORD=beech-db-password:latest,GIFT_CODE_PEPPER=beech-gift-code-pepper:latest,XSOLLA_API_KEY=beech-xsolla-api-key:latest,XSOLLA_WEBHOOK_SECRET=beech-xsolla-webhook-secret:latest,STRIPE_GAME_SECRET_KEY=beech-stripe-game-secret-key:latest,STRIPE_WEBHOOK_SECRET=beech-stripe-webhook-secret:latest$PUSH_SECRETS" \
             --cpu 1 --memory 512Mi --concurrency 80 \
             --min-instances 0 --max-instances 10
@@ -185,6 +186,11 @@ jobs:
         run: |
           URL=$(gcloud run services describe beech --region "$REGION" --format 'value(status.url)')
           curl -fsS "$URL/api/health"
+          # the server knows the build it deployed from, and the web bundle
+          # carries the same id: a stale hosted tab is refused saves (426)
+          SERVER_BUILD=$(curl -fsS "$URL/api/version" | grep -oE '[0-9a-f]{12}')
+          WEB_BUILD=$(curl -fsS "$URL/version.json" | grep -oE '[0-9a-f]{12}')
+          test -n "$SERVER_BUILD" && test "$SERVER_BUILD" = "$WEB_BUILD"
           curl -fsS -o /dev/null "$URL/"
           # the landing page, previewable under /landing on any host
           curl -fsS "$URL/landing" | grep -q 'a quiet place by the sea'
