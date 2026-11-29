@@ -1,0 +1,219 @@
+name: Deploy staging (Google Cloud Run)
+
+# Builds the staging containers and deploys them to Cloud Run in the
+# beech-staging project, both connected to the same staging Cloud SQL
+# for PostgreSQL database:
+#   beech-staging        the game: web app with accounts + API server
+#   beech-admin-staging  the admin console (gift cards, promo codes,
+#                        beaches). Its own service; nothing loads there
+#                        without a Google sign-in by an ADMIN_EMAILS
+#                        account (docs/GIFT_CARDS_PROMOS.md).
+#
+# This is the pre-production check AND the gate for production (see
+# docs/STAGING.md, "Promotion: staging first, then prod"):
+#   push to main -> this workflow deploys staging, then runs e2e
+#   against the live staging URL. Only when this workflow's run on
+#   main succeeds does .github/workflows/deploy-gcp.yml deploy the
+#   SAME commit to production (via a workflow_run trigger). If the
+#   staging deploy or e2e fails, production does not deploy.
+# A pull-request branch can be deployed here by hand
+# (workflow_dispatch) to test end to end before merging; that never
+# triggers production (the prod workflow only runs for staging runs
+# on main).
+#
+# TRIGGER BRANCH — main is the build source for the automatic deploy;
+# workflow_dispatch deploys whatever branch it is run from, so a PR
+# branch can be tested on staging before it merges.
+#
+# One-time setup and the variables below: docs/STAGING.md
+# (or infra/staging/ for the Terraform that creates the project
+# resources). There are NO secrets to add in GitHub — these are all
+# public identifiers; the database password, gift-code pepper and
+# admin token live in Secret Manager in beech-staging.
+#   vars.GCP_STAGING_ENABLED = 1   turns this workflow on
+#   vars.GCP_STAGING_PROJECT_ID    beech-staging
+#   vars.GCP_STAGING_REGION        us-central1
+#   vars.GCP_STAGING_WIF_PROVIDER  projects/<num>/locations/global/workloadIdentityPools/github/providers/github
+#   vars.GCP_STAGING_DEPLOY_SA     deployer service account email
+#   vars.GCP_STAGING_RUNTIME_SA    service account the services run as
+#   vars.GCP_STAGING_SQL_INSTANCE  <project>:<region>:beech-db
+#   vars.GOOGLE_CLIENT_ID          OAuth web client ID (public; shared
+#                                  with production — see docs/STAGING.md)
+#   vars.GOOGLE_CLIENT_IDS         accepted client IDs, comma-separated
+#                                  (web, iOS, Android)
+#   vars.APPLE_CLIENT_ID           optional: Sign in with Apple Services ID for web (public)
+#   vars.APPLE_CLIENT_IDS          optional: accepted Apple client IDs, comma-separated
+#   vars.ADMIN_EMAILS              Google accounts allowed into the admin console
+# Staging deliberately has NO Stripe, NO Xsolla, NO merch, NO push
+# (VAPID/APNs/FCM) and NO Cloud Scheduler ticks. The game runs with
+# web checkout off and gift cards working against staging-only
+# secrets (beech-gift-code-pepper, beech-admin-token). See
+# docs/STAGING.md for the enablement steps if any of those are ever
+# wanted in staging.
+# No keys are stored in GitHub: authentication is Workload Identity Federation,
+# and the database password lives in Secret Manager (beech-db-password).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: gcp-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ vars.GCP_STAGING_ENABLED == '1' }}
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      REGION: ${{ vars.GCP_STAGING_REGION }}
+      IMAGE: ${{ vars.GCP_STAGING_REGION }}-docker.pkg.dev/${{ vars.GCP_STAGING_PROJECT_ID }}/beech/beech:${{ github.sha }}
+      ADMIN_IMAGE: ${{ vars.GCP_STAGING_REGION }}-docker.pkg.dev/${{ vars.GCP_STAGING_PROJECT_ID }}/beech/beech-admin:${{ github.sha }}
+    outputs:
+      game_url: ${{ steps.urls.outputs.game_url }}
+      admin_url: ${{ steps.urls.outputs.admin_url }}
+      sha: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci && npm test
+      - name: Server tests
+        working-directory: server
+        run: npm ci && npm run typecheck && npm test
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_STAGING_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_STAGING_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Build and push the images
+        run: |
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE" \
+            --build-arg "VITE_GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }}" \
+            --build-arg "VITE_APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }}" .
+          docker build --target admin -t "$ADMIN_IMAGE" .
+          docker push "$IMAGE"
+          docker push "$ADMIN_IMAGE"
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy beech-staging \
+            --image "$IMAGE" \
+            --region "$REGION" \
+            --allow-unauthenticated \
+            --service-account "${{ vars.GCP_STAGING_RUNTIME_SA }}" \
+            --add-cloudsql-instances "${{ vars.GCP_STAGING_SQL_INSTANCE }}" \
+            --set-env-vars "^;^DB_SOCKET=/cloudsql/${{ vars.GCP_STAGING_SQL_INSTANCE }};DB_NAME=beech;DB_USER=beech;GOOGLE_CLIENT_IDS=${{ vars.GOOGLE_CLIENT_IDS }};GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }};APPLE_CLIENT_IDS=${{ vars.APPLE_CLIENT_IDS }};APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }};ALLOWED_ORIGINS=capacitor://localhost,https://localhost,app://beech" \
+            --set-secrets "DB_PASSWORD=beech-db-password:latest,GIFT_CODE_PEPPER=beech-gift-code-pepper:latest" \
+            --cpu 1 --memory 512Mi --concurrency 80 \
+            --min-instances 0 --max-instances 10
+      - name: Point staging links at staging
+        # The game, shore and landing pages link back to the game and to
+        # each other; the defaults point at the production hosts, so
+        # staging must override them with its own URL (known only once
+        # the service exists). This rolls a second revision of the same
+        # image with the corrected env — the e2e job below runs against
+        # the updated revision.
+        run: |
+          URL=$(gcloud run services describe beech-staging --region "$REGION" --format 'value(status.url)')
+          gcloud run services update beech-staging --region "$REGION" \
+            --update-env-vars "GAME_URL=$URL,SHORE_URL=$URL/shore,LANDING_URL=$URL/landing"
+      - name: Deploy the admin console to Cloud Run
+        run: |
+          APP_URL=$(gcloud run services describe beech-staging --region "$REGION" --format 'value(status.url)')
+          gcloud run deploy beech-admin-staging \
+            --image "$ADMIN_IMAGE" \
+            --region "$REGION" \
+            --allow-unauthenticated \
+            --service-account "${{ vars.GCP_STAGING_RUNTIME_SA }}" \
+            --add-cloudsql-instances "${{ vars.GCP_STAGING_SQL_INSTANCE }}" \
+            --set-env-vars "^;^DB_SOCKET=/cloudsql/${{ vars.GCP_STAGING_SQL_INSTANCE }};DB_NAME=beech;DB_USER=beech;GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }};ADMIN_EMAILS=${{ vars.ADMIN_EMAILS }};BEECH_APP_URL=$APP_URL" \
+            --set-secrets "DB_PASSWORD=beech-db-password:latest,ADMIN_API_TOKEN=beech-admin-token:latest,GIFT_CODE_PEPPER=beech-gift-code-pepper:latest" \
+            --cpu 1 --memory 256Mi --concurrency 20 \
+            --min-instances 0 --max-instances 1
+      - name: Output service URLs
+        id: urls
+        run: |
+          echo "game_url=$(gcloud run services describe beech-staging --region "$REGION" --format 'value(status.url)')" >> "$GITHUB_OUTPUT"
+          echo "admin_url=$(gcloud run services describe beech-admin-staging --region "$REGION" --format 'value(status.url)')" >> "$GITHUB_OUTPUT"
+          echo "staging game: $(gcloud run services describe beech-staging --region "$REGION" --format 'value(status.url)')"
+          echo "staging admin console: $(gcloud run services describe beech-admin-staging --region "$REGION" --format 'value(status.url)')"
+
+  # E2E against the live staging deployment. A separate job (its own
+  # check on the commit) so a staging e2e failure is visible as such —
+  # and so the production workflow's gate can tell a deploy failure
+  # from an e2e failure. If this job fails, production does not deploy.
+  # What runs here, and what cannot (DEV_AUTH stays off in staging,
+  # so the scripts that sign in with signInDev cannot run — see
+  # docs/STAGING.md, "E2E testing against staging"):
+  #   - curl smoke: health, pages, signed-out 401s (deterministic)
+  #   - scripts/smoke.mjs with SMOKE_URL: anonymous Playwright play
+  #     (boots, frames, dig, undo/redo, build, chair, phone)
+  #   - NOT run: scripts/*-e2e.mjs (account, beaches, neighbors,
+  #     invites, …) — they need signInDev/DEV_AUTH. They run locally
+  #     (npm run e2e), and signed-in flows on staging need a real
+  #     Google sign-in once the OAuth origin is added.
+  e2e:
+    needs: deploy
+    if: ${{ vars.GCP_STAGING_ENABLED == '1' }}
+    runs-on: ubuntu-latest
+    env:
+      GAME_URL: ${{ needs.deploy.outputs.game_url }}
+      ADMIN_URL: ${{ needs.deploy.outputs.admin_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Smoke test (curl)
+        run: |
+          echo "verifying staging ${{ needs.deploy.outputs.sha }} at $GAME_URL"
+          curl -fsS "$GAME_URL/api/health"
+          curl -fsS -o /dev/null "$GAME_URL/"
+          # the landing page, previewable under /landing on any host
+          curl -fsS "$GAME_URL/landing" | grep -q 'a quiet place by the sea'
+          # the game no longer has an admin API
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$GAME_URL/api/admin/me")" = 404
+          # the public shore site, served under /shore on the game's host
+          # (its own hosts, beechshore.com, answer the same pages at /)
+          curl -fsS "$GAME_URL/shore" | grep -q 'Every beach on the shore'
+          curl -fsS "$ADMIN_URL/health"
+          # signed out: the sign-in page only, and the API refuses
+          curl -fsS "$ADMIN_URL/" | grep -q 'beech admin sign-in'
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$ADMIN_URL/api/me")" = 401
+          echo "staging game: $GAME_URL"
+          echo "staging admin console: $ADMIN_URL"
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-1.63.0-${{ runner.os }}
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save playwright@1.63.0
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+      - name: E2E smoke against staging (anonymous play, no sign-in)
+        # scripts/smoke.mjs with SMOKE_URL: boots the game in headless
+        # Chromium, checks frames flow, a mouse dig changes the sand,
+        # undo restores it and redo re-applies it, plus the build tool,
+        # bulldozer, chair view and phone checks. No sign-in: the full
+        # *-e2e.mjs suite needs DEV_AUTH (signInDev), which is refused
+        # when NODE_ENV=production, so those scripts cannot run against
+        # staging — signed-in flows are tested locally (npm run e2e)
+        # and, once the OAuth origin is added, by hand on staging.
+        # See docs/STAGING.md.
+        run: SMOKE_URL="$GAME_URL/" node scripts/smoke.mjs
