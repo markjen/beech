@@ -6,6 +6,9 @@ name: Release to stores
 # iOS also builds automatically after every successful production deploy
 # (docs/MOBILE.md, "iOS auto-build"): the build number is this workflow's
 # run number, so it always goes up and is never committed back to main.
+# macOS (Mac Catalyst) builds the same way (docs/MOBILE.md,
+# "Mac (Catalyst)") — same run-number scheme, same distribution
+# certificate, a separate Mac App Store provisioning profile.
 # Android stays manual: it is a hosted shell, so web deploys reach it
 # without a rebuild.
 on:
@@ -19,6 +22,12 @@ on:
         description: Upload iOS build to App Store Connect (TestFlight)
         type: boolean
         default: true
+      macos:
+        description: Upload Mac (Catalyst) build to App Store Connect
+        type: boolean
+        # off until the Catalyst build is known to work (docs/MOBILE.md,
+        # "Mac (Catalyst)"): a failing job turns the whole run red
+        default: false
   workflow_run:
     workflows: ["Deploy production (Google Cloud Run)"]
     types: [completed]
@@ -228,5 +237,158 @@ jobs:
           # to App Store Connect through them
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
             -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath "$RUNNER_TEMP/export" \
+            -authenticationKeyPath ~/private_keys/AuthKey_$API_KEY_ID.p8 \
+            -authenticationKeyID "$API_KEY_ID" -authenticationKeyIssuerID "$API_ISSUER_ID"
+
+  macos:
+    # Same trigger as the iOS job: manual dispatch, or an auto-build
+    # after a successful production deploy (docs/MOBILE.md,
+    # "Mac (Catalyst)"). The build number is this workflow's run
+    # number, exactly like the iOS auto-build; build numbers are
+    # per-platform in App Store Connect, so the Mac train and the iOS
+    # train can share a number. Until the Mac App Store provisioning
+    # profile exists (IOS_MAC_PROFILE_BASE64), the job fails fast at
+    # the secret check below — the same behaviour the iOS job had
+    # before its secrets were set.
+    # The auto-build only runs once the repo variable MAC_AUTO_BUILD is
+    # '1': until the Catalyst archive works, a failing Mac job would mark
+    # every post-deploy run failed, and the "ahead of auto builds" guards
+    # (iOS and Mac) only count successful runs.
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos) || (github.event_name == 'workflow_run' && vars.MAC_AUTO_BUILD == '1' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # workflow_run checks out the default branch, not the deployed
+          # commit; build exactly what deployed, not whatever main has
+          # since (a later, undeployed commit must wait for its own deploy).
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # Auto-build: the build number is this workflow's run number —
+      # monotonic across manual and auto runs, so Apple never sees a
+      # duplicate, and nothing is committed back to main.
+      - name: Auto build number
+        if: ${{ github.event_name == 'workflow_run' }}
+        run: |
+          node scripts/set-version.mjs "$(node -p "require('./package.json').version")" "${{ github.run_number }}"
+          echo "Mac build number is ${{ github.run_number }} (this workflow's run number)"
+      # Same guard as the iOS job: a manual release must bump first
+      # when the checked-in marketing version is the one auto-builds
+      # have been uploading, or Apple rejects the upload as a
+      # duplicate. Run numbers are shared across the jobs of this
+      # workflow, so the iOS guard's comparison holds for Mac too.
+      - name: Manual build number must be ahead of auto builds
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          checked_in_build=$(grep -m1 'CURRENT_PROJECT_VERSION =' ios/App/App.xcodeproj/project.pbxproj | grep -Eo '[0-9]+')
+          checked_in_version=$(grep -m1 'MARKETING_VERSION =' ios/App/App.xcodeproj/project.pbxproj | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+')
+          last_auto_sha=$(gh api "repos/${{ github.repository }}/actions/workflows/release-mobile.yml/runs?event=workflow_run&per_page=5" --jq '[.workflow_runs[] | select(.conclusion == "success")] | first | .head_sha // empty')
+          if [ -z "$last_auto_sha" ]; then
+            echo "No successful auto-build yet; the run-number check does not apply."
+            exit 0
+          fi
+          auto_version=$(gh api "repos/${{ github.repository }}/contents/package.json?ref=${last_auto_sha}" -H "Accept: application/vnd.github.raw" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")
+          if [ "$checked_in_version" != "$auto_version" ]; then
+            echo "Checked-in marketing version $checked_in_version differs from the version auto-builds have been uploading ($auto_version); build numbers restart per version, so no collision check applies."
+            exit 0
+          fi
+          if [ "$checked_in_build" -le $(( ${{ github.run_number }} - 1 )) ]; then
+            echo "::error::CURRENT_PROJECT_VERSION is $checked_in_build for $checked_in_version, but run numbers up to $(( ${{ github.run_number }} - 1 )) are already spoken for by earlier release-mobile runs (auto-builds upload the run number as the build number). Bump it first: node scripts/set-version.mjs <version> <build> with a build number above $(( ${{ github.run_number }} - 1 )), or bump the marketing version (e.g. 1.0.0 -> 1.0.1) to restart build numbers. See docs/MOBILE.md, 'iOS auto-build'."
+            exit 1
+          fi
+      # The Catalyst app bundles dist/ at build time, like iOS — same
+      # web build, same native-push user agent, same sign-in config.
+      - run: npm ci && npm test && npm run build && npx cap sync ios
+        env:
+          BEECH_NATIVE_PUSH: ${{ vars.NATIVE_PUSH }}
+          VITE_ACCOUNTS: '1'
+          VITE_API_URL: https://beech.markjen.com
+          VITE_GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          VITE_GOOGLE_IOS_CLIENT_ID: ${{ vars.GOOGLE_IOS_CLIENT_ID }}
+      # the push entitlement, once Push Notifications is on for the App ID
+      - name: Push entitlement
+        if: ${{ vars.NATIVE_PUSH == '1' }}
+        run: /usr/libexec/PlistBuddy -c "Add :aps-environment string production" ios/App/App/App.entitlements
+      # Stored signing identity (docs/MOBILE.md, "Mac (Catalyst)"): the
+      # same distribution .p12 as iOS, plus a Mac App Store
+      # provisioning profile. CI never creates a certificate.
+      # Fail fast naming the missing secret, instead of a confusing
+      # error minutes into the archive.
+      - name: Check signing secrets are set
+        env:
+          P12_B64: ${{ secrets.IOS_DIST_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+          MAC_PROFILE_B64: ${{ secrets.IOS_MAC_PROFILE_BASE64 }}
+        run: |
+          [ -n "$P12_B64" ] || { echo "::error::IOS_DIST_P12_BASE64 is not set"; exit 1; }
+          [ -n "$P12_PASSWORD" ] || { echo "::error::IOS_DIST_P12_PASSWORD is not set"; exit 1; }
+          [ -n "$MAC_PROFILE_B64" ] || { echo "::error::IOS_MAC_PROFILE_BASE64 is not set — create the Mac App Store provisioning profile for app.beech.beach in the Developer portal and set it as a repo secret (docs/MOBILE.md, 'Mac (Catalyst)')"; exit 1; }
+      - name: Import distribution certificate
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.IOS_DIST_P12_BASE64 }}
+          p12-password: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+          # the action needs a keychain password; reuse the .p12 one so
+          # there is one fewer secret to rotate
+          keychain-password: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+      - name: Assert exactly one distribution identity
+        run: |
+          COUNT=$(security find-identity -v -p codesigning | grep -c "Apple Distribution" || true)
+          if [ "$COUNT" -ne 1 ]; then echo "::error::expected exactly 1 Apple Distribution identity, found $COUNT"; security find-identity -v -p codesigning; exit 1; fi
+      - name: Install Mac provisioning profile
+        env:
+          MAC_PROFILE_B64: ${{ secrets.IOS_MAC_PROFILE_BASE64 }}
+        run: |
+          PROFILE_PATH="$RUNNER_TEMP/Beech-Mac.mobileprovision"
+          echo "$MAC_PROFILE_B64" | base64 -d > "$PROFILE_PATH"
+          PLIST_PATH="$RUNNER_TEMP/Beech-Mac.mobileprovision.plist"
+          security cms -D -i "$PROFILE_PATH" > "$PLIST_PATH"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$PLIST_PATH")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$PLIST_PATH")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          echo "MAC_PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+      # Same scoping as iOS, but the profile is the Mac one, injected
+      # as the SDK-conditional PROVISIONING_PROFILE_SPECIFIER
+      # [sdk=macosx*] — the iOS build keeps using the plain specifier,
+      # and the Swift Package targets keep automatic signing.
+      - name: Scope manual signing to the App target
+        run: python3 scripts/scope-ios-signing.py --mac-profile-name "$MAC_PROFILE_NAME"
+      - name: Archive and upload to App Store Connect
+        env:
+          API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          API_KEY_P8_B64: ${{ secrets.APPSTORE_API_KEY_P8_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          mkdir -p ~/private_keys
+          echo "$API_KEY_P8_B64" | base64 -d > ~/private_keys/AuthKey_$API_KEY_ID.p8
+          xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release \
+            -destination 'generic/platform=macOS,variant=Mac Catalyst' -archivePath "$RUNNER_TEMP/App-Mac.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" archive
+          cat > "$RUNNER_TEMP/export-mac.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>app.beech.beach</key><string>$MAC_PROFILE_NAME</string>
+            </dict>
+          </dict></plist>
+          PLIST
+          # app-store-connect (not the older mac-application) is the
+          # method for Mac App Store submissions; the API-key flags
+          # authenticate the upload, as in the iOS job
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App-Mac.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/export-mac.plist" -exportPath "$RUNNER_TEMP/export-mac" \
             -authenticationKeyPath ~/private_keys/AuthKey_$API_KEY_ID.p8 \
             -authenticationKeyID "$API_KEY_ID" -authenticationKeyIssuerID "$API_ISSUER_ID"

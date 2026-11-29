@@ -171,6 +171,76 @@ new profile). A build failing with "no signing certificate found" or
 "profile has expired" means one of the two needs rotating, not a code
 change.
 
+### Mac (Catalyst)
+
+The Mac app is the same Xcode target built for Mac Catalyst
+(`SUPPORTS_MACCATALYST = YES` in the App target's Debug and Release
+configurations, same bundle ID `app.beech.beach`), not a separate
+target or app. The App Store Connect record already has a macOS 1.0
+version ("Prepare for Submission"); it shares the listing, privacy
+answers, and age rating with iOS — only the screenshots and the build
+are per-platform. `release-mobile.yml` has a `macos` job that mirrors
+the iOS job: manual dispatch (the `macos` input, off by default), or
+an automatic build after every successful production deploy once the
+repo variable `MAC_AUTO_BUILD` is `1` (leave it unset until the known
+blocker below is resolved: a failing Mac job marks the whole run
+failed, and the "manual build number must be ahead of auto builds"
+guards only count successful runs), with the build number taken from the
+workflow's run number (build numbers are per-platform in App Store
+Connect, so the Mac train and the iOS train can share a number). It
+archives with `-destination 'generic/platform=macOS,variant=Mac
+Catalyst'` and uploads with `app-store-connect` + `destination:
+upload` through the same App Store Connect API key as iOS.
+
+**Signing.** The Mac job reuses the iOS distribution `.p12`
+(`IOS_DIST_P12_BASE64` / `IOS_DIST_P12_PASSWORD`) — a Catalyst Mac
+App Store archive signs with the Apple Distribution certificate. It
+needs one more secret, the Mac App Store provisioning profile:
+
+| Secret | How to produce it |
+|---|---|
+| `IOS_MAC_PROFILE_BASE64` | `base64 -w0` of the downloaded `.mobileprovision` below |
+
+Developer portal → Certificates, Identifiers & Profiles → Profiles →
+\+ → **Mac App Store** → App ID `app.beech.beach` → select the same
+distribution certificate as the iOS profile → download the
+`.mobileprovision`. It must be a Mac App Store profile for that App
+ID (an iOS profile will not work for a Catalyst archive), and it must
+include the Push Notifications entitlement. Until the secret exists,
+the `macos` job fails fast at its secret check, naming
+`IOS_MAC_PROFILE_BASE64` — the same behaviour the iOS job had before
+its secrets were set. The workflow injects the profile as the
+SDK-conditional `"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]"` (quoted, as Xcode writes conditional keys) via
+`scripts/scope-ios-signing.py --mac-profile-name` (the iOS build
+keeps using the plain specifier), so the package targets keep
+automatic signing.
+
+**Input.** The game was built desktop-first for the web, so mouse and
+keyboard already work: left button digs, middle / Space+left pans,
+right button rotates, wheel zooms (trackpad pinch arrives as
+Ctrl+wheel), and WASD / arrow keys pan, Q/E rotate, R/F tilt, +/-
+zoom, Ctrl/Cmd+Z undoes. No input change was needed for Mac; the
+hover brush ring shows for mouse pointers (`src/input/gestures.ts`).
+
+**Known blocker: Capacitor ships no Mac Catalyst slice.** The
+Capacitor core is a prebuilt XCFramework (`capacitor-swift-pm`); its
+8.6.0, 8.6.3, and 9.0.0-alpha.6 releases contain only `ios-arm64`
+and `ios-arm64_x86_64-simulator` slices — no `maccatalyst` slice —
+so a Catalyst archive fails at link time ("building for Mac
+Catalyst, but linking in object file built for iOS"). The plugins
+themselves are fine for Catalyst (all declare `.iOS(.v15)` SPM
+platforms; Facebook's SDK has supported Catalyst via SPM since v9,
+GoogleSignIn supports it, StoreKit 2 works on Catalyst, and the
+haptics plugin's feedback generators compile but are a no-op on Mac).
+Until Ionic ships a Catalyst slice, or Capacitor is built from source
+(the sources are in `node_modules/@capacitor/ios`, but the plugins'
+`Package.swift` files also pull the binary, so a source build needs
+manifest patching after every `npm ci` / `cap sync`), the `macos`
+job cannot produce a build — do not create the provisioning profile
+until that is resolved. In the meantime the iOS app is already
+available on Apple Silicon Macs as "Designed for iPad": App Store
+Connect → Pricing and Availability → Apple Silicon Mac is checked.
+
 ## Icons and splash screens
 
 The artwork is generated from code (`scripts/make-icons.mjs`: an isometric
@@ -291,7 +361,7 @@ Already set in `Info.plist`:
 | Workflow | When | What |
 |---|---|---|
 | `mobile.yml` | push to `main` touching app code, or manual | Android debug APK plus release AAB (signed if secrets exist), and an iOS simulator build with no signing. Artifacts are uploaded. |
-| `release-mobile.yml` | manual, plus an automatic iOS build after each successful production deploy (see "iOS auto-build" above) | Signed AAB to the Play **internal** track (draft), and an iOS archive uploaded to App Store Connect / TestFlight. |
+| `release-mobile.yml` | manual, plus an automatic iOS build after each successful production deploy (see "iOS auto-build" above) and a Mac one once `MAC_AUTO_BUILD` is `1` ("Mac (Catalyst)") | Signed AAB to the Play **internal** track (draft), an iOS archive uploaded to App Store Connect / TestFlight, and a Mac Catalyst archive uploaded to App Store Connect. |
 
 Repository secrets used (Settings → Secrets and variables → Actions):
 
@@ -305,6 +375,7 @@ Repository secrets used (Settings → Secrets and variables → Actions):
 | `APPLE_TEAM_ID` | the 10-character team ID |
 | `IOS_DIST_P12_BASE64`, `IOS_DIST_P12_PASSWORD` | the exported distribution `.p12` and its password (see "Stored iOS signing identity") |
 | `IOS_PROFILE_BASE64` | the App Store provisioning profile for `app.beech.beach` (see "Stored iOS signing identity") |
+| `IOS_MAC_PROFILE_BASE64` | the Mac App Store provisioning profile for `app.beech.beach` (see "Mac (Catalyst)") |
 
 The release workflow's first run against the real Play account succeeded
 (2026-11-23, run 45192537104): the signed AAB uploaded to the internal
