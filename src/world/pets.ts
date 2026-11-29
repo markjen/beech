@@ -30,6 +30,10 @@ export interface PetKind {
 export const PETS: PetKind[] = [
   { species: 'crab', name: 'Sand crab', habitat: 'land', bucks: 20, feeds: 5, item: 'pet-crab', wildWeight: 40, size: 0.8, landSpeed: 1.2, swimSpeed: 0, top: 0.45 },
   { species: 'sandpiper', name: 'Sandpiper', habitat: 'land', bucks: 28, feeds: 7, item: 'pet-sandpiper', wildWeight: 30, size: 0.75, landSpeed: 2.2, swimSpeed: 0, top: 0.9 },
+  // Octopus top stays 0.55 even though the Classic mesh top is 0.60 —
+  // swimY places local `top` at the surface + 0.05, so raising it would
+  // sink the pet and drown the eyes. The taller dome just rides ~0.05
+  // higher out of the water than the declared top, deliberately.
   { species: 'octopus', name: 'Octopus', habitat: 'sea', bucks: 40, feeds: 10, item: 'pet-octopus', wildWeight: 20, size: 0.9, landSpeed: 0, swimSpeed: 0.7, top: 0.55 },
   { species: 'seal', name: 'Harbor seal', habitat: 'both', bucks: 48, feeds: 12, item: 'pet-seal', wildWeight: 16, size: 1.8, landSpeed: 0.55, swimSpeed: 1.8, top: 0.32 },
   { species: 'turtle', name: 'Sea turtle', habitat: 'both', bucks: 60, feeds: 15, item: 'pet-turtle', wildWeight: 12, size: 1.3, landSpeed: 0.4, swimSpeed: 1.1, top: 0.3 },

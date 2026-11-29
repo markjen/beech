@@ -430,8 +430,10 @@ function addRoundEye(
     b.I.push(inner + s, centre, inner + n);
   }
   // glint: a small pale disc on the upper half of the eye, proud of the
-  // eye face so it reads from above as well as from the front
-  const glintOx = size * 0.08;
+  // eye face so it reads from above as well as from the front. Offset up
+  // and toward the middle of the face (sided by the eye's centre, so it
+  // is inward for both eyes)
+  const glintOx = -Math.sign(cx) * size * 0.08;
   const glintOy = size * 0.3 * hScale;
   const gOut = pushDisc(size * 0.22, depth + size * 0.12, GLINT, hScale, glintOx, glintOy);
   const gIn = pushDisc(size * 0.12, depth + size * 0.16, GLINT, hScale, glintOx, glintOy);
@@ -531,9 +533,10 @@ export function buildOctopusMesh(scene: Scene, appearance?: PetAppearance | null
   }
   // Face: two big round eyes on the front of the crown, tipped up-forward
   // so they read from above as well as from the front. Clearly separated:
-  // the gap between the inner edges is wider than either eye. They sit
-  // low enough on the crown that dome shows above them (mockup A) — eyes
-  // at the very top read as ears, not a face.
+  // the gap between the inner edges (0.155) is nearly as wide as either
+  // eye (0.165), so the two eyes never read as one blob. They sit low
+  // enough on the crown that dome shows above them (mockup A) — eyes at
+  // the very top read as ears, not a face.
   const eyeSize = 0.15;
   const eyeY = 0.46;
   const eyeZ = 0.135;

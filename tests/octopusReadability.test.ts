@@ -67,7 +67,7 @@ describe('octopus readability from the top-down camera', () => {
 
       const eyes = heightsOf(mesh, c.eyes);
       expect(eyes.length).toBeGreaterThan(0);
-      expect(Math.max(...eyes)).toBeGreaterThan(WATERLINE); // peak ≈ 0.56
+      expect(Math.max(...eyes)).toBeGreaterThan(WATERLINE); // peak ≈ 0.54
 
       const glints = heightsOf(mesh, c.eyeGlint);
       expect(glints.length).toBeGreaterThan(0);
@@ -79,7 +79,7 @@ describe('octopus readability from the top-down camera', () => {
       // the eyes would float on nothing.
       const body = heightsOf(mesh, pal.body);
       expect(body.length).toBeGreaterThan(0);
-      expect(Math.max(...body)).toBeGreaterThan(WATERLINE); // crown ≈ 0.58
+      expect(Math.max(...body)).toBeGreaterThan(WATERLINE); // crown ≈ 0.60
 
       // Tentacles tuck under the mantle, below the waterline: their tops
       // must NOT fan out at the surface (the old spider silhouette), and

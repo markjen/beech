@@ -223,7 +223,8 @@ describe('pet appearance full grid (108 combos × 6 species)', () => {
           const tag = JSON.stringify(appearance);
           // tentacles are short curls around the dome, never a star:
           // their widest radius is at most 1.35× the mantle's (the old
-          // waterline fan was ~2.8×, the spider in the screenshot)
+          // waterline fan was ~1.8× by this metric, the spider in the
+          // screenshot)
           expect(radialExtent(accent) / radialExtent(body), `octopus tentacle footprint ${tag}`).toBeLessThanOrEqual(1.35);
           // the dome is a dome: the crown (above y 0.5) is narrower than
           // the base (below y 0.35), not a slab
@@ -234,6 +235,25 @@ describe('pet appearance full grid (108 combos × 6 species)', () => {
           expect(eyeBand.length, `octopus eyes in band ${tag}`).toBeGreaterThan(0);
           expect(Math.min(...eyeBand.map((v) => Math.abs(v.x))), `octopus eye centre gap ${tag}`).toBeGreaterThanOrEqual(0.06);
           expect(Math.max(...eyeBand.map((v) => Math.abs(v.x))), `octopus eyes wide ${tag}`).toBeGreaterThanOrEqual(0.18);
+          // eyes are round discs, not square boxes: the rim verts of each
+          // eye — eye-coloured verts at radius 0.045–0.09 from the eye
+          // centre (the disc's outer ring; the inner ring sits below
+          // 0.045, lash boxes above 0.09) — spread over at least 6 of 8
+          // octants. A square box eye puts its rim verts at 4 diagonal
+          // corners only, so a regression to box eyes fails here even
+          // though the separation checks above still pass
+          for (const side of [-1, 1]) {
+            const eyeCy = appearance.face === 'sleepy-happy' ? 0.48 : 0.46;
+            const rim = eyes.filter((v) => {
+              if (Math.abs(v.x - side * 0.16) >= 0.11 || v.y < 0.36 || v.y > 0.6) return false;
+              const r = Math.hypot(v.x - side * 0.16, v.y - eyeCy);
+              return r >= 0.045 && r <= 0.09;
+            });
+            const octants = new Set(
+              rim.map((v) => Math.floor(((Math.atan2(v.y - eyeCy, v.x - side * 0.16) + Math.PI) / (Math.PI / 4)) % 8)),
+            );
+            expect(octants.size, `octopus eye roundness ${tag}`).toBeGreaterThanOrEqual(6);
+          }
           // glints ride on the top of the eyes, so they read from above
           expect(Math.max(...glints.map((v) => v.y)), `octopus glint height ${tag}`).toBeGreaterThanOrEqual(
             Math.max(...eyes.map((v) => v.y)) - 0.03,
