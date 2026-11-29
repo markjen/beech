@@ -1,4 +1,5 @@
 import { APP_LINKS, codesAllowed, shopMode, type ShopApi, type ShopOffer, type ShopPack } from '../net/shop';
+import { registerNavLayer } from '../input/focusNav';
 import { prizeName } from '../world/items';
 import { icon, type IconName } from './hud';
 import { bucksIcon, bucksWord, sd, setPriceLabel } from './inventory';
@@ -122,6 +123,10 @@ export class Shop {
       void this.redeem(this.root.querySelector<HTMLButtonElement>('[data-act="shop-redeem"]')!);
     });
     this.tabsEl.addEventListener('keydown', (e) => this.onTabKey(e));
+    // the tabs move between themselves with the arrows; the focus navigator
+    // leaves those keys alone (it still moves between the tabs and the rest)
+    this.tabsEl.setAttribute('data-own-arrows', '');
+    registerNavLayer({ el: this.root, label: 'shop', isOpen: () => this.isOpen, close: () => this.close() });
     this.renderTabs();
   }
 

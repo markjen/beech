@@ -86,8 +86,11 @@ Sources: [Cast developer registration](https://support.google.com/cast-developer
 
 ## Still open
 
-- Test on a real Android TV: D-pad focus on the settings sheet, leanback
-  banner (BACKLOG.md, "TV" item). The Android app already declares the
-  leanback launcher; nobody has driven it with a remote yet.
+- Test on a real Android TV: the D-pad navigation is built (arrows move
+  focus, OK activates, Back goes back, across the toolbar, shop, bag,
+  inbox, settings sheet, pet builder and beach management) but nobody has
+  driven it with a real remote yet, and the leanback banner is untested
+  (BACKLOG.md, "TV" item). The Android app already declares the leanback
+  launcher.
 - Phone → TV casting (Cast button in the app) needs the custom receiver
   above.

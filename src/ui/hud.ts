@@ -1,5 +1,7 @@
 import './hud.css';
 
+import { registerNavLayer } from '../input/focusNav';
+
 const ICONS = {
   edit: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 17 9-9a5 5 0 0 1 6-5l-3 3 2 2 3-3a5 5 0 0 1-5 6l-9 9a2.1 2.1 0 0 1-3-3Z"/></svg>`,
   help: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8a4 4 0 1 1 6 3.5c-1.5 1-2 1.7-2 3.5M12 19h.01"/></svg>`,
@@ -233,6 +235,21 @@ export class Hud {
         e.preventDefault();
         this.h.undo();
       }
+    });
+    // D-pad / keyboard: the toolbar is the bottom layer of the focus stack.
+    // Opening and closing go through the palm, like a tap: main.ts's
+    // setCollapsed owns the real state (the collapsed class that hides the
+    // rail, the panels it closes, the tool it resets), not setOpen alone.
+    registerNavLayer({
+      el: this.stack,
+      label: 'toolbar',
+      isOpen: () => this.open,
+      close: () => {
+        if (this.open) this.palmBtn.click();
+      },
+      open: () => {
+        if (!this.open) this.palmBtn.click();
+      },
     });
   }
 

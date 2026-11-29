@@ -1,5 +1,6 @@
 import './overlays.css';
 
+import { registerNavLayer } from '../input/focusNav';
 import { GUIDE_URL, type QualityTier } from '../config';
 import { steamBridge } from '../platform/runtime';
 import type { Beach } from '../world/locations';
@@ -362,6 +363,7 @@ export class SettingsSheet {
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.open) this.hide();
     });
+    registerNavLayer({ el: this.el, label: 'settings', isOpen: () => this.isOpen, close: () => this.hide() });
     this.sync();
   }
 

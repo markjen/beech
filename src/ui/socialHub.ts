@@ -1,4 +1,5 @@
 import type { ShoreBeach } from '../net/account';
+import { registerNavLayer } from '../input/focusNav';
 import { beachById } from '../world/locations';
 import { sortBeachesWestToEast } from './beachMap';
 
@@ -130,6 +131,7 @@ abstract class SimpleDialog implements HubDialog {
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.isOpen) this.close();
     });
+    registerNavLayer({ el: this.el, label: 'hub-dialog', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

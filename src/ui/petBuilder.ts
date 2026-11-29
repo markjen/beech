@@ -20,6 +20,7 @@ import type { Mesh } from '@babylonjs/core/Meshes/mesh';
 import { Scene } from '@babylonjs/core/scene';
 
 import { PET_PALETTES as PALETTE_TRIADS, type RGB } from '../palette';
+import { registerNavLayer } from '../input/focusNav';
 import { buildPetMesh } from '../render/animals';
 import { petKind, type PetSpecies } from '../world/pets';
 import {
@@ -150,6 +151,7 @@ export class PetBuilder {
     this.presetC.addEventListener('click', () => this.applyPreset(peachyAppearance(this.species)));
     this.randomBtn.addEventListener('click', () => this.randomise());
     this.saveBtn.addEventListener('click', () => void this.save());
+    registerNavLayer({ el: this.root, label: 'pet-builder', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

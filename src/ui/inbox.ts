@@ -5,6 +5,7 @@
 // (CLAUDE.md): how it works is in the web guide.
 
 import { GUIDE_URL } from '../config';
+import { registerNavLayer } from '../input/focusNav';
 import type { InboxApi, InboxEntry, InboxSummary } from '../net/account';
 import { icon, type IconName } from './hud';
 import { ago, describeEntry } from './inboxText';
@@ -80,6 +81,7 @@ export class InboxPanel {
       if (e.key === 'Escape' && this.isOpen) this.close();
     });
     this.setSummary(null);
+    registerNavLayer({ el: this.root, label: 'inbox', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

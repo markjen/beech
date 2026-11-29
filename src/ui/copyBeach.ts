@@ -6,6 +6,7 @@
 // is in the web guide.
 
 import { CopyChangedError, ShortError, type CopyApi, type CopyDone, type CopyFit, type MyBeach } from '../net/account';
+import { registerNavLayer } from '../input/focusNav';
 import { decodeSand, fitWorld } from '../sim/sandCodec';
 import { BEACHES, beachById, nearestBeach } from '../world/locations';
 import { nearbyCoordinates } from '../platform/location';
@@ -97,6 +98,7 @@ export class CopySheet {
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.isOpen) this.close();
     });
+    registerNavLayer({ el: this.root, label: 'copy-beach', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {
