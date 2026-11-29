@@ -97,6 +97,16 @@ describe('item catalog', () => {
     expect(rollPlacement(rock, 0.8, () => 0).size).toBeGreaterThan(rollPlacement(rock, 0.6, () => 0.999).size);
   });
 
+  it('the beach umbrella is free, and the bucket has no size to pick', () => {
+    const umbrella = itemById('umbrella')!;
+    expect(umbrella.source).toBe('free');
+    expect(umbrella.unlimited).toBe(true);
+    expect(umbrella.fixedSize).toBe(true);
+    // the bucket stamps a fixed round mold (src/main.ts), so its size
+    // slider is hidden too — it is a tool you own, not a pail you set down
+    expect(itemById('bucket')!.fixedSize).toBe(true);
+  });
+
   it('the golden sand dollar is giant: starts at twice the largest regular sand dollar and scales up', () => {
     const regular = itemById('sanddollar')!;
     const golden = itemById('gold-sanddollar')!;

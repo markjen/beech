@@ -228,6 +228,29 @@ describe('renderIsoBeach', () => {
     expect(best).toBeGreaterThan(20);
   });
 
+  it('draws a beach umbrella as a solid cream disc (not the parasol’s stripes)', () => {
+    const withUmbrella: SavedSand = {
+      nx: 64,
+      ny: 64,
+      delta: new Float32Array(64 * 64),
+      things: [{ kind: 'umbrella', item: '', x: 16, y: 22, angle: 0, size: 1, variant: 0 }],
+    };
+    const bare: SavedSand = { nx: 64, ny: 64, delta: new Float32Array(64 * 64), things: [] };
+    const withImg = renderIsoBeach({ sand: withUmbrella, location: 'bondi', linked: false }, null, null, { width: W, height: H }, 'ocean');
+    const without = renderIsoBeach({ sand: bare, location: 'bondi', linked: false }, null, null, { width: W, height: H }, 'ocean');
+    const [bx, by] = isoScreenPoint(W, H, 'ocean', 16, 22, restHeight(16, 22), 0, 32).map(Math.round);
+    expect(patchDiff(withImg, without, bx, by, 12)).toBeGreaterThan(50);
+    // and it reads differently from a parasol at the same spot
+    const withParasol: SavedSand = {
+      nx: 64,
+      ny: 64,
+      delta: new Float32Array(64 * 64),
+      things: [{ kind: 'parasol', item: '', x: 16, y: 22, angle: 0, size: 1, variant: 0 }],
+    };
+    const parasolImg = renderIsoBeach({ sand: withParasol, location: 'bondi', linked: false }, null, null, { width: W, height: H }, 'ocean');
+    expect(patchDiff(withImg, parasolImg, bx, by, 12)).toBeGreaterThan(0);
+  });
+
   it('renders in well under a second', () => {
     const t0 = Date.now();
     renderIsoBeach(centerPanel, leftMound, rightMound, { width: W, height: H }, 'ocean');

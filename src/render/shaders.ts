@@ -307,6 +307,8 @@ uniform vec3 sandWet;
 uniform vec3 sandDeep;
 uniform vec4 brush;
 uniform vec3 brushCol;
+/** canopy shadows (src/render/shadowSpots.ts): world x, world z, radius, strength — unused slots are zero */
+uniform vec4 shadows[8];
 ${NOISE}
 ${FACET}
 void main() {
@@ -324,6 +326,15 @@ void main() {
   float spec = pow(max(dot(R, -cameraDir), 0.0), 20.0);
   col += sunCol * spec * 0.16 * wet * (1.0 - clamp(vWater * 30.0, 0.0, 1.0));
   col *= 1.0 - vCav * 0.3;
+  // canopy shadows: a soft dark disc under each parasol and umbrella,
+  // pushed away from the sun (a circle, not stretched — it reads fine)
+  float shade = 0.0;
+  for (int i = 0; i < 8; i++) {
+    vec4 s = shadows[i];
+    float d = length(vWorld.xz - s.xy);
+    shade += s.w * (1.0 - smoothstep(s.z * 0.7, s.z, d));
+  }
+  col *= 1.0 - clamp(shade, 0.0, 0.55);
   float d = length(vWorld.xz - brush.xy);
   float w = brush.z * 0.1 + 0.015;
   float ring = 1.0 - smoothstep(0.0, w, abs(d - brush.z));

@@ -14,6 +14,7 @@ import { nearbyCoordinates } from './platform/location';
 import { registerServiceWorker } from './platform/pwa';
 import { tierFromBench } from './platform/quality';
 import { BeachRenderer, ORIGIN_X, ORIGIN_Z } from './render/beachRenderer';
+import { canopyShadowSpots } from './render/shadowSpots';
 import type { AnimalView } from './render/animals';
 import { ObjectView } from './render/objects';
 import { Horizon } from './render/horizon';
@@ -1379,14 +1380,14 @@ async function boot() {
     true,
   );
 
-  const moldCastle = (hit: Hit | null) => {
+  const moldCastle = (hit: Hit | null, shape: CastleShape = castleShape) => {
     if (!hit) return;
     const s = toSim(hit);
     if (isLive(hit.target.beachId)) {
-      send({ type: 'castle', ...s, shape: castleShape });
+      send({ type: 'castle', ...s, shape });
       markDirty();
     } else {
-      neighbors?.moldCastle(hit.target.beachId, s.x, s.y, castleShape);
+      neighbors?.moldCastle(hit.target.beachId, s.x, s.y, shape);
     }
     recordEditTarget(hit.target);
     haptics.impact('medium');
@@ -1455,6 +1456,14 @@ async function boot() {
   };
   const putDown = (hit: Hit) => {
     if (!placing) return;
+    if (placing.id === 'bucket') {
+      // The bucket stamps a sandcastle instead of being set down: a tap
+      // molds a round tower where you tap (the castle tool's round mold),
+      // and the bucket stays in hand — it is a tool you own, not a pail
+      // you use up. Pails placed before this change stay where they are.
+      moldCastle(hit, 'round');
+      return;
+    }
     const p = toSim(hit);
     const size01 = sizeOf(placing.id);
     const first = rollPlacement(placing, size01);
@@ -2559,6 +2568,8 @@ async function boot() {
     const amp = info.waveMul * liveState.waves;
     const camFwd = cam.forward();
     renderer.update(palette, camFwd, (now - t0) / 1000, simTime, info.tide, amp, now);
+    // canopy shadows on the live beach's sand (parasols and umbrellas)
+    renderer.setShadows(canopyShadowSpots(info.objects, 0, palette.sunDir));
     neighbors?.update(palette, camFwd, (now - t0) / 1000, simTime, info.tide, amp, now);
     // the live beach is drawn while it's near the view
     const ownShown = liveShown();

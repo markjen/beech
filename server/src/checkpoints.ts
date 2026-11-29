@@ -20,7 +20,7 @@ const MAX_OBJECTS_JSON = 512 * 1024;
  * ids included, has to be owned. Kept in step with the catalog's `unlimited`
  * items (src/world/items.ts) by a client test.
  */
-export const FREE_ITEMS: ReadonlySet<string> = new Set(['rock', 'driftwood', 'shell', 'seaglass', 'trash', 'seaweed', 'cowrie', 'flag', 'footprints']);
+export const FREE_ITEMS: ReadonlySet<string> = new Set(['rock', 'driftwood', 'shell', 'seaglass', 'trash', 'seaweed', 'cowrie', 'flag', 'footprints', 'umbrella']);
 
 /** checkpoint limits (the rules that use them are proved in limits.ts) */
 export { CHECKPOINTS_PER_BEACH, CHECKPOINT_BYTES_PER_USER } from './limits.js';

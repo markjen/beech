@@ -61,6 +61,7 @@ export type ObjectKind =
   | 'deckchair'
   // from the shop
   | 'parasol'
+  | 'umbrella'
   | 'surfboard'
   | 'sandcastle'
   | 'beachhut'
@@ -74,7 +75,7 @@ export type ObjectKind =
   | 'footprints';
 export const OBJECT_KINDS: ObjectKind[] = [
   'rock', 'driftwood', 'shell', 'seaglass', 'trash', 'seaweed', 'flag', 'conch', 'sanddollar', 'starfish', 'bottle', 'nautilus', 'beachball', 'sandals', 'bucket', 'coral', 'coconut', 'deckchair',
-  'parasol', 'surfboard', 'sandcastle', 'beachhut', 'lighthouse', 'tikitorch',
+  'parasol', 'umbrella', 'surfboard', 'sandcastle', 'beachhut', 'lighthouse', 'tikitorch',
   'palmtree', 'lifeguardtower', 'bonfire', 'hammock', 'towel',
   'footprints',
 ];
@@ -110,6 +111,9 @@ export const BEHAVIOUR: Record<ObjectKind, Behaviour> = {
   // a deckchair (and everything from the shop) is set up on the sand and stays there
   deckchair: 'fixed',
   parasol: 'fixed',
+  // a free beach umbrella: same stance as the parasol, and it shades the
+  // sand (the shadow decal lives in the sand shader)
+  umbrella: 'fixed',
   surfboard: 'fixed',
   sandcastle: 'fixed',
   beachhut: 'fixed',
