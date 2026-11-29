@@ -993,6 +993,18 @@ var ANIMAL_COLORS = {
     belly: hex("#e3d7a5"),
     eyes: hex("#1d1d18"),
     track: hex("#b89f74")
+  },
+  /** the little figure strolling the waterline: warm Monument Valley tones */
+  figure: {
+    skin: hex("#e8b98d"),
+    shirt: hex("#d9603f"),
+    shorts: hex("#4a6e8f"),
+    hat: hex("#e6b96c"),
+    hair: hex("#4a3527"),
+    shoes: hex("#6b4a2f"),
+    eyes: hex("#231e24"),
+    /** a print pressed into damp sand reads as a darker patch of it */
+    print: hex("#8a6f4d")
   }
 };
 var PET_PALETTES = {

@@ -16,11 +16,13 @@ import { tierFromBench } from './platform/quality';
 import { BeachRenderer, ORIGIN_X, ORIGIN_Z } from './render/beachRenderer';
 import { canopyShadowSpots } from './render/shadowSpots';
 import type { AnimalView } from './render/animals';
+import type { FigureView } from './render/waterlineFigure';
 import { ObjectView } from './render/objects';
 import { Horizon } from './render/horizon';
 import { Sky, type SkyDisc } from './render/sky';
 import { Precipitation } from './render/precip';
 import { AnimalController, type AnimalEnv, type AnimalObstacle } from './world/animals';
+import { WaterlineFigureController } from './world/waterlineFigure';
 import { petByItem, petKind, type PetSpecies } from './world/pets';
 import { LiveConditions, type LiveState } from './world/live';
 import { fakeReport, setWeatherReport, shortWeather, usesFahrenheit, weatherFor, weatherGlyph, weatherText } from './world/weather';
@@ -279,6 +281,35 @@ async function boot() {
   const horizon = new Horizon(scene, swell, seed, grid.dx);
   const objectView = new ObjectView(scene, renderer);
   const animals = new AnimalController();
+  // the little figure strolling the waterline (docs/ANIMALS.md): ambient
+  // scenery, always out on your own beach — no server state, no persistence
+  const figure = new WaterlineFigureController();
+  let figureView: FigureView | null = null;
+  let figureViewLoading = false;
+  let figureViewFailedAt = 0;
+  const ensureFigureView = () => {
+    if (figureView || figureViewLoading) return;
+    // A failed chunk load waits a minute before retrying (same as the
+    // sections chunk): without the backoff the frame loop retried on every
+    // frame, and the flag below stayed set forever, so the figure never
+    // drew again after one dropped fetch.
+    if (Date.now() - figureViewFailedAt < 60_000) return;
+    figureViewLoading = true;
+    void import('./render/waterlineFigure')
+      .then(
+        ({ FigureView: View }) => {
+          figureView = new View(scene, renderer);
+          figureView.offsetX = picker.offsetX;
+        },
+        () => {
+          // Only the chunk load is caught here, not errors from the view
+          // itself. The figure stays undrawn; the next frame past the backoff
+          // retries.
+          figureViewFailedAt = Date.now();
+        },
+      )
+      .finally(() => (figureViewLoading = false));
+  };
   let animalView: AnimalView | null = null;
   let animalViewLoading = false;
   let animalViewFailedAt = 0;
@@ -2382,6 +2413,7 @@ async function boot() {
     picker.offsetX = x;
     objectView.setOffsetX(x);
     if (animalView) animalView.offsetX = x;
+    if (figureView) figureView.offsetX = x;
   };
   const chooseLive = () => {
     const nv = neighbors;
@@ -2623,6 +2655,10 @@ async function boot() {
     }
     if (animalSnap.active || animalSnap.food.active) ensureAnimalView();
     animalView?.update(animalSnap, ownShown);
+    figure.update(dt, animalEnv);
+    const figureSnap = figure.snapshot();
+    if (figureSnap.active) ensureFigureView();
+    figureView?.update(figureSnap, ownShown);
     updateVisitPet(dt);
     if (digging) haptics.dig(info.digIntensity);
     cam.camera.getDirectionToRef(Vector3.Right(), right);
@@ -4307,6 +4343,10 @@ async function boot() {
       despawn: () => animals.despawnNow(),
       /** the pet of the other beach under the view (when away) */
       visit: () => ({ code: visitPetCode, offsetX: visitPetX, ...visitAnimals.snapshot(), food: { ...visitAnimals.snapshot().food } }),
+    },
+    /** the little figure strolling the waterline (docs/ANIMALS.md) */
+    figure: {
+      snapshot: () => ({ ...figure.snapshot(), prints: figure.snapshot().prints.slice() }),
     },
     audio,
     pickTool,
