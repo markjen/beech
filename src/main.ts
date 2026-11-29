@@ -70,6 +70,7 @@ import type { Leaderboard } from './ui/leaderboard';
 import { NeighborView } from './render/neighbors';
 import { loadSettings, saveSettings, type Settings, type WaveStrength } from './ui/settingsStore';
 import { initTelemetry, reportError, reportEvent } from './net/telemetry';
+import { loadChunk } from './net/chunkLoad';
 import { APP_VERSION, watchForNewVersion } from './platform/version';
 import { isSteam, steamBridge, usesHostedClient } from './platform/runtime';
 import { unlockSteamAchievement, updateSteamRichPresence } from './platform/steamFeatures';
@@ -3113,6 +3114,11 @@ async function boot() {
       await cpApi.save(here, 'Before import', true);
       void checkpoints.load();
     };
+    // The nine panel chunks load together, and one dropped fetch used to
+    // fail the whole boot ("couldn't start the beach"). Each chunk retries
+    // a failed fetch before giving up (src/net/chunkLoad.ts), so a flaky
+    // network recovers here instead of killing the game; a chunk that stays
+    // down still fails boot, reported once by boot's catch.
     const [
       { CheckpointsSection },
       { AccountPanel },
@@ -3124,15 +3130,15 @@ async function boot() {
       { VendingMachine },
       { DigFind },
     ] = await Promise.all([
-      import('./ui/checkpoints'),
-      import('./ui/accountPanel'),
-      import('./ui/leaderboard'),
-      import('./ui/socialHub'),
-      import('./ui/clawMachine'),
-      import('./ui/shop'),
-      import('./ui/copyBeach'),
-      import('./ui/vendingMachine'),
-      import('./ui/digFind'),
+      loadChunk(() => import('./ui/checkpoints')),
+      loadChunk(() => import('./ui/accountPanel')),
+      loadChunk(() => import('./ui/leaderboard')),
+      loadChunk(() => import('./ui/socialHub')),
+      loadChunk(() => import('./ui/clawMachine')),
+      loadChunk(() => import('./ui/shop')),
+      loadChunk(() => import('./ui/copyBeach')),
+      loadChunk(() => import('./ui/vendingMachine')),
+      loadChunk(() => import('./ui/digFind')),
     ]);
     const checkpoints = new CheckpointsSection(
       cpApi,
