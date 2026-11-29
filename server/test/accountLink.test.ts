@@ -59,18 +59,18 @@ async function devUser(name: string) {
 describe('attach a sign-in to your own account', () => {
   it('lists no identities for a fresh account, then the attached ones', async () => {
     const u = await devUser('Lister');
-    expect((await get('/api/account/identities')).status).toBe(401);
-    expect(((await (await get('/api/account/identities', u.token)).json()) as { identities: string[] }).identities).toEqual([]);
+    expect((await get('/account/identities')).status).toBe(401);
+    expect(((await (await get('/account/identities', u.token)).json()) as { identities: string[] }).identities).toEqual([]);
 
-    const r = await post('/api/account/identities', { provider: 'google', credential: 'google-alice' }, u.token);
+    const r = await post('/account/identities', { provider: 'google', credential: 'google-alice' }, u.token);
     expect(r.status).toBe(200);
     expect(((await r.json()) as { identities: string[] }).identities).toEqual(['google']);
-    expect(((await (await get('/api/account/identities', u.token)).json()) as { identities: string[] }).identities).toEqual(['google']);
+    expect(((await (await get('/account/identities', u.token)).json()) as { identities: string[] }).identities).toEqual(['google']);
   });
 
   it('a later sign-in with the attached identity resolves to the same account', async () => {
     const u = await devUser('Attacher');
-    await post('/api/account/identities', { provider: 'google', credential: 'google-bob' }, u.token);
+    await post('/account/identities', { provider: 'google', credential: 'google-bob' }, u.token);
     const again = await post('/auth/google', { credential: 'google-bob' });
     expect(again.status).toBe(200);
     expect(((await again.json()) as { user: { id: string } }).user.id).toBe(u.user.id);
@@ -78,8 +78,8 @@ describe('attach a sign-in to your own account', () => {
 
   it('attaching the same identity twice is idempotent', async () => {
     const u = await devUser('Twice');
-    expect((await post('/api/account/identities', { provider: 'apple', credential: 'apple-carol', name: 'Carol' }, u.token)).status).toBe(200);
-    const again = await post('/api/account/identities', { provider: 'apple', credential: 'apple-carol', name: 'Carol' }, u.token);
+    expect((await post('/account/identities', { provider: 'apple', credential: 'apple-carol', name: 'Carol' }, u.token)).status).toBe(200);
+    const again = await post('/account/identities', { provider: 'apple', credential: 'apple-carol', name: 'Carol' }, u.token);
     expect(again.status).toBe(200);
     expect(((await again.json()) as { identities: string[] }).identities).toEqual(['apple']);
     const rows = await db.query('SELECT COUNT(*)::text AS n FROM user_identities WHERE user_id = $1 AND provider = $2', [u.user.id, 'apple']);
@@ -88,10 +88,10 @@ describe('attach a sign-in to your own account', () => {
 
   it('attaches Apple and Steam the same way, and lists them sorted', async () => {
     const u = await devUser('AllThree');
-    await post('/api/account/identities', { provider: 'steam', credential: 'steam-dave' }, u.token);
-    await post('/api/account/identities', { provider: 'apple', credential: 'apple-dave' }, u.token);
-    await post('/api/account/identities', { provider: 'google', credential: 'google-dave' }, u.token);
-    expect(((await (await get('/api/account/identities', u.token)).json()) as { identities: string[] }).identities).toEqual([
+    await post('/account/identities', { provider: 'steam', credential: 'steam-dave' }, u.token);
+    await post('/account/identities', { provider: 'apple', credential: 'apple-dave' }, u.token);
+    await post('/account/identities', { provider: 'google', credential: 'google-dave' }, u.token);
+    expect(((await (await get('/account/identities', u.token)).json()) as { identities: string[] }).identities).toEqual([
       'apple',
       'google',
       'steam',
@@ -101,15 +101,15 @@ describe('attach a sign-in to your own account', () => {
   it('refuses an identity that already belongs to another account, and leaves both alone', async () => {
     const a = await devUser('Owner');
     const b = await devUser('Other');
-    await post('/api/account/identities', { provider: 'google', credential: 'google-erin' }, a.token);
-    const r = await post('/api/account/identities', { provider: 'google', credential: 'google-erin' }, b.token);
+    await post('/account/identities', { provider: 'google', credential: 'google-erin' }, a.token);
+    const r = await post('/account/identities', { provider: 'google', credential: 'google-erin' }, b.token);
     expect(r.status).toBe(409);
     const err = ((await r.json()) as { error: string }).error;
     expect(err).toMatch(/already linked to another Beech account/);
     expect(err).toMatch(/link code/);
     // neither account changed: a still has it, b still has nothing
-    expect(((await (await get('/api/account/identities', a.token)).json()) as { identities: string[] }).identities).toEqual(['google']);
-    expect(((await (await get('/api/account/identities', b.token)).json()) as { identities: string[] }).identities).toEqual([]);
+    expect(((await (await get('/account/identities', a.token)).json()) as { identities: string[] }).identities).toEqual(['google']);
+    expect(((await (await get('/account/identities', b.token)).json()) as { identities: string[] }).identities).toEqual([]);
     // and the identity still signs into a's account
     const again = await post('/auth/google', { credential: 'google-erin' });
     expect(((await again.json()) as { user: { id: string } }).user.id).toBe(a.user.id);
@@ -117,10 +117,10 @@ describe('attach a sign-in to your own account', () => {
 
   it('rejects bad credentials, unknown providers, and missing fields', async () => {
     const u = await devUser('Picky');
-    expect((await post('/api/account/identities', { provider: 'google', credential: 'not-a-google-token' }, u.token)).status).toBe(401);
-    expect((await post('/api/account/identities', { provider: 'facebook', credential: 'x' }, u.token)).status).toBe(400);
-    expect((await post('/api/account/identities', { provider: 'google' }, u.token)).status).toBe(400);
-    expect((await post('/api/account/identities', { credential: 'google-x' }, u.token)).status).toBe(400);
+    expect((await post('/account/identities', { provider: 'google', credential: 'not-a-google-token' }, u.token)).status).toBe(401);
+    expect((await post('/account/identities', { provider: 'facebook', credential: 'x' }, u.token)).status).toBe(400);
+    expect((await post('/account/identities', { provider: 'google' }, u.token)).status).toBe(400);
+    expect((await post('/account/identities', { credential: 'google-x' }, u.token)).status).toBe(400);
   });
 });
 
@@ -144,7 +144,7 @@ describe('the beechshore account page and the shore token', () => {
 
   it('the shore token can read and attach connected sign-ins', async () => {
     const u = await scopedUser('ShoreReader');
-    await post('/api/account/identities', { provider: 'google', credential: 'google-fay' }, u.token);
+    await post('/account/identities', { provider: 'google', credential: 'google-fay' }, u.token);
     const read = await accountApi('/identities', u.scoped);
     expect(read.status).toBe(200);
     expect(((await read.json()) as { identities: string[] }).identities).toEqual(['google']);
@@ -153,10 +153,10 @@ describe('the beechshore account page and the shore token', () => {
     expect(attached.status).toBe(200);
     expect(((await attached.json()) as { identities: string[] }).identities).toEqual(['apple', 'google']);
     // and the game session sees the new identity too
-    expect(((await (await get('/api/account/identities', u.token)).json()) as { identities: string[] }).identities).toEqual(['apple', 'google']);
+    expect(((await (await get('/account/identities', u.token)).json()) as { identities: string[] }).identities).toEqual(['apple', 'google']);
     // a 409 when the identity belongs to another account still holds on the shore
     const other = await scopedUser('ShoreOther');
     expect((await accountApi('/identities', other.scoped, { provider: 'apple', credential: 'apple-fay' })).status).toBe(409);
-    expect(((await (await get('/api/account/identities', other.token)).json()) as { identities: string[] }).identities).toEqual([]);
+    expect(((await (await get('/account/identities', other.token)).json()) as { identities: string[] }).identities).toEqual([]);
   });
 });

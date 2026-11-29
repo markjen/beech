@@ -69,6 +69,24 @@ describe('root app: unknown /api paths are JSON 404s, the SPA still serves', () 
     expect((await root.request('/api/me')).status).toBe(401);
   });
 
+  it('the connected-sign-ins routes are reachable at their public paths (no doubled /api)', async () => {
+    // Regression: these two routes were registered in the API sub-app with
+    // the /api prefix already on them, so once the root app mounted the
+    // sub-app under /api they only answered at /api/api/account/identities
+    // and every client call to /api/account/identities got a JSON 404.
+    expect((await root.request('/api/account/identities')).status).toBe(401);
+    const signIn = await root.request('/api/auth/dev', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Root' }),
+    });
+    expect(signIn.status).toBe(200);
+    const { token } = (await signIn.json()) as { token: string };
+    const r = await root.request('/api/account/identities', { headers: { Authorization: `Bearer ${token}` } });
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ identities: [] });
+  });
+
   it('the SPA still serves for / and for non-/api paths', async () => {
     for (const path of ['/', '/some/deep/route']) {
       const r = await root.request(path);

@@ -76,7 +76,7 @@ describe('Apple token revocation on account delete', () => {
   it('exchanges the web auth code with redirectUri on POST /api/account/identities and revokes on DELETE /account', async () => {
     const dev = (await (await req('/auth/dev', 'POST', { name: 'WebLinker' })).json()) as { token: string };
     const attach = await req(
-      '/api/account/identities',
+      '/account/identities',
       'POST',
       {
         provider: 'apple',
