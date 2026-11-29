@@ -236,13 +236,20 @@ export class Hud {
         this.h.undo();
       }
     });
-    // D-pad / keyboard: the toolbar is the bottom layer of the focus stack
+    // D-pad / keyboard: the toolbar is the bottom layer of the focus stack.
+    // Opening and closing go through the palm, like a tap: main.ts's
+    // setCollapsed owns the real state (the collapsed class that hides the
+    // rail, the panels it closes, the tool it resets), not setOpen alone.
     registerNavLayer({
       el: this.stack,
       label: 'toolbar',
       isOpen: () => this.open,
-      close: () => this.setOpen(false),
-      open: () => this.setOpen(true),
+      close: () => {
+        if (this.open) this.palmBtn.click();
+      },
+      open: () => {
+        if (!this.open) this.palmBtn.click();
+      },
     });
   }
 

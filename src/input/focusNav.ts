@@ -14,9 +14,10 @@ import { isEditableTarget } from './gestures';
  *
  * Layers register themselves at construction, in paint order (the last
  * registered open layer is on top). The navigator always works inside the
- * topmost open layer; when nothing is open the arrow keys keep doing what
- * they do today (panning the camera / walking in chair view) and Enter
- * opens the toolbar and focuses it.
+ * topmost open layer; when nothing is open — or only the toolbar is, and
+ * focus isn't in it yet — the arrow keys keep doing what they do today
+ * (panning the camera / walking in chair view) and Enter opens the toolbar
+ * and focuses it.
  *
  * The geometry (`pickNext`) is pure and unit-tested; the rest is thin DOM
  * glue (collect visible controls, focus one, scroll it into view).
@@ -122,7 +123,15 @@ export class FocusNavigator {
   constructor(layers: NavLayer[] = navLayers) {
     this.layers = layers;
     // a pointer takes over: the ring is a D-pad/keyboard thing, not a mouse one
-    window.addEventListener('pointerdown', () => this.clearRing(), true);
+    // (and the toolbar lets go of the arrows again: they pan the camera)
+    window.addEventListener(
+      'pointerdown',
+      () => {
+        this.clearRing();
+        this.focusedLayer = null;
+      },
+      true,
+    );
   }
 
   /** The topmost open layer, or null when the beach itself is showing. */
@@ -135,6 +144,16 @@ export class FocusNavigator {
 
   get engaged(): boolean {
     return this.topLayer() !== null;
+  }
+
+  /**
+   * Whether the D-pad / arrows belong to the UI right now: a panel is open,
+   * or focus is in the toolbar. The toolbar alone, open while you play,
+   * leaves them (and a gamepad's A) to the beach until Enter brings focus in.
+   */
+  get capturing(): boolean {
+    const top = this.topLayer();
+    return top !== null && (top.label !== 'toolbar' || this.focusedLayer === top);
   }
 
   /** The control the navigator would act on in the top layer, if any. */
@@ -242,8 +261,12 @@ export class FocusNavigator {
       return false;
     }
     // a layer is open but focus hasn't landed in it yet (it opened under a
-    // pointer, or under the previous key): the key only brings focus in
+    // pointer, or under the previous key): the key only brings focus in.
+    // The toolbar is the exception for the arrows: it stays open while you
+    // play, so until Enter (or Tab) brings focus into it they keep panning
+    // the camera, as they do with nothing open.
     if (this.focusedLayer !== top) {
+      if (isArrow && top.label === 'toolbar') return false;
       this.focusLayer(top);
       return true;
     }

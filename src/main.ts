@@ -2162,7 +2162,7 @@ async function boot() {
     },
     toggleView: () => cycleView(),
     toggleSettings: () => sheet.toggleOpen(),
-    navEngaged: () => focusNav.enabled && focusNav.engaged,
+    navEngaged: () => focusNav.enabled && focusNav.capturing,
     navMove: (dir) => focusNav.move(dir),
     navActivate: () => focusNav.activate(),
     navBack: () => focusNav.back(),

@@ -118,8 +118,8 @@ export class GamepadController {
     const justPressed = (idx: number) => pressed(idx) && !this.prevButtons[idx];
     const navMode = this.h.navEngaged?.() ?? false;
 
-    // UI focus navigation: with a panel open (or focus engaged), the D-pad,
-    // A and B belong to the focused control, not the beach.
+    // UI focus navigation: with a panel open (or focus in the toolbar), the
+    // D-pad, A and B belong to the focused control, not the beach.
     if (navMode) {
       const now = performance.now();
       const dirs: [number, NavDir][] = [
@@ -152,7 +152,8 @@ export class GamepadController {
         this.h.navBack?.();
       }
     } else if (justPressed(14) || justPressed(15) || justPressed(2)) {
-      // with nothing open, D-pad Left/Right and X open the toolbar instead
+      // with nothing open (or only the toolbar, unfocused), D-pad Left/Right
+      // and X open the toolbar and bring focus into it
       this.h.interacted();
       this.h.navEngage?.();
     }

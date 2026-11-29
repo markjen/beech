@@ -129,6 +129,8 @@ export class BeachFileDialog {
     });
     registerNavLayer({ el: this.root, label: 'beach-file', isOpen: () => this.isOpen, close: () => this.close() });
   }
+
+  /** Pick a file and show what it holds. */
   async pick(): Promise<void> {
     const file = await pickFile();
     if (file) await this.show(file.name, await file.text());
