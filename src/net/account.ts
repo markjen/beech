@@ -1341,10 +1341,20 @@ export class DigFindApi {
   }
 
   /** What you've dug up so far, newest first (the "found" collection). */
-  async list(): Promise<{ item: string; rarity: string; at: number }[]> {
+  async list(): Promise<{
+    finds: { item: string; rarity: string; at: number }[];
+    /** per-item totals, all time (no cap) */
+    counts: { item: string; count: number }[];
+    /** what this week's set can bury — the finds you haven't made yet */
+    diggable: string[];
+  }> {
     const res = await this.account.fetch('/api/dig-finds');
     if (!res.ok) throw await errorOf(res, 'could not load your finds');
-    return ((await res.json()) as { finds: { item: string; rarity: string; at: number }[] }).finds;
+    return (await res.json()) as {
+      finds: { item: string; rarity: string; at: number }[];
+      counts: { item: string; count: number }[];
+      diggable: string[];
+    };
   }
 
   /** One roll for a finished dig stroke: `found` false is a normal miss. */

@@ -2,7 +2,8 @@ import { petKind, type PetSpecies } from '../world/pets';
 import { sameAppearance, type PetAppearance } from '../world/petAppearance';
 import { registerNavLayer } from '../input/focusNav';
 import { icon, itemIcon, type IconName } from './hud';
-import { EXTRAS, isAvailable, type Item } from '../world/items';
+import { buildFoundCollection, type FoundEntry } from './foundCollection';
+import { EXTRAS, isAvailable, WASH_ASHORE, type Item } from '../world/items';
 
 /**
  * The bag: a small tray of things you can put on the beach. Pick one, then
@@ -29,9 +30,11 @@ export class InventoryTray {
   /** how many of each non-free item you own, and how many are on the beach */
   private owned = new Map<string, number>();
   private extraBeachesInUse: number | null = null;
-  /** the "found" collection: kept from the sea (by item, on this beach), and dug up (newest first) */
+  /** the "found" collection: kept from the sea (by item, on this beach), and dug up (server counts, all time) */
   private keptFromSea = new Map<string, number>();
-  private dugUp: { item: string; rarity: string }[] = [];
+  private dugCounts = new Map<string, number>();
+  /** what this week's vending set can bury (GET /api/dig-finds) */
+  private diggable: string[] = [];
   /** one-of-a-kind things you own: who found each first */
   private foundBy = new Map<string, string>();
   private placed = new Map<string, number>();
@@ -135,12 +138,13 @@ export class InventoryTray {
     this.render();
   }
 
-  /** What you've found: things the sea brought in that you kept, and what you've dug up. */
-  setFound(keptFromSea: Map<string, number>, dugUp?: { item: string; rarity: string }[]): void {
+  /** What you've found: things the sea brought in that you kept, and what you've dug up (server counts). */
+  setFound(keptFromSea: Map<string, number>, dugUp?: Map<string, number>, diggable?: string[]): void {
     const same = [...keptFromSea].sort().join() === [...this.keptFromSea].sort().join();
     this.keptFromSea = keptFromSea;
-    if (dugUp) this.dugUp = dugUp;
-    if (!same || dugUp) this.render();
+    if (dugUp) this.dugCounts = dugUp;
+    if (diggable) this.diggable = diggable;
+    if (!same || dugUp || diggable) this.render();
   }
 
   setElsewhere(m: Map<string, number>): void {
@@ -369,19 +373,51 @@ export class InventoryTray {
     this.pick(item);
   }
 
-  /** "Found": what the sea brought that you kept (pick a stray up and put it down), and what you've dug up. */
+  /** "Found": the collection — every item the sea can bring in or digging can turn up, with how many you've kept, rare finds first. */
   private foundSection(): HTMLElement {
     const sec = document.createElement('div');
     sec.className = 'inv-found-list';
-    const name = (id: string, n: number) => `${this.items.find((x) => x.id === id)?.name ?? id}${n > 1 ? ` × ${n}` : ''}`;
-    const sea = [...this.keptFromSea].map(([id, n]) => name(id, n));
-    const dug = new Map<string, number>();
-    for (const d of this.dugUp) dug.set(d.item, (dug.get(d.item) ?? 0) + 1);
-    const rare = this.dugUp.filter((d) => d.rarity !== 'common').length;
-    const lines: string[] = [];
-    lines.push(sea.length ? `<b>Kept from the sea</b> ${sea.join(' · ')}` : '<b>Kept from the sea</b> nothing yet: pick up something the waves bring in (hold on it) and put it down to keep it');
-    if (this.dugUp.length) lines.push(`<b>Dug up</b> ${[...dug].map(([id, n]) => name(id, n)).join(' · ')}${rare ? ` <i>(${rare} rare or better)</i>` : ''}`);
-    sec.innerHTML = `<div class="inv-title">Found</div>${lines.map((l) => `<p>${l}</p>`).join('')}`;
+    const c = buildFoundCollection({
+      items: this.items,
+      washAshore: WASH_ASHORE,
+      diggable: this.diggable,
+      keptFromSea: this.keptFromSea,
+      dugUp: this.dugCounts,
+    });
+    const title = document.createElement('div');
+    title.className = 'inv-title';
+    title.textContent = 'Found';
+    sec.appendChild(title);
+    const summary = document.createElement('p');
+    if (!c.entries.some((e) => e.found)) {
+      summary.textContent =
+        'Nothing yet: pick up something the waves bring in (hold on it) and put it down to keep it — or dig, and you might turn something up.';
+    } else {
+      summary.textContent = `${c.seaTotal} kept from the sea on this beach · ${c.dugTotal} dug up · ${c.foundTotal} of ${c.entries.length} found`;
+    }
+    sec.appendChild(summary);
+    if (c.rare.length) {
+      const rare = document.createElement('p');
+      const name = (e: FoundEntry) => `${escapeText(e.name)}${e.count > 1 ? ` × ${e.count}` : ''}`;
+      rare.innerHTML = `<b>★ Rare finds</b> ${c.rare.map(name).join(' · ')}`;
+      sec.appendChild(rare);
+    }
+    const grid = document.createElement('div');
+    grid.className = 'inv-grid inv-found-grid';
+    for (const e of c.entries) {
+      const tile = document.createElement('div');
+      tile.className = `inv-item found-tile rarity-${e.rarity}`;
+      if (!e.found) tile.classList.add('found-missing');
+      const source = e.sources.includes('sea') && e.sources.includes('dig') ? 'sea · dug up' : e.sources.includes('sea') ? 'from the sea' : 'dug up';
+      tile.innerHTML = `${itemIcon(e.item)}<b>${escapeText(e.name)}</b><span>${e.found ? `× ${e.count} · ${source}` : `not found yet · ${source}`}</span>`;
+      const kept = [
+        ...(e.sea ? [`${e.sea} kept from the sea`] : []),
+        ...(e.dug ? [`${e.dug} dug up`] : []),
+      ].join(' · ');
+      tile.title = e.found ? `${e.name}: ${kept}` : `${e.name}: not found yet — ${source}`;
+      grid.appendChild(tile);
+    }
+    sec.appendChild(grid);
     return sec;
   }
 

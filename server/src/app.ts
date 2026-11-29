@@ -2027,7 +2027,21 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       `SELECT item_id, rarity, created_at FROM pulls WHERE user_id = $1 AND pool = 'dig' ORDER BY created_at DESC LIMIT 200`,
       [c.get('user').id],
     );
-    return c.json({ finds: rows.map((r) => ({ item: r.item_id, rarity: r.rarity, at: Number(r.created_at) })) });
+    // per-item totals, with no cap: the "found" collection counts from
+    // these, so the totals stay right past 200 finds
+    const counts = await db.query<{ item_id: string; n: string }>(
+      `SELECT item_id, COUNT(*) AS n FROM pulls WHERE user_id = $1 AND pool = 'dig' GROUP BY item_id ORDER BY n DESC, item_id`,
+      [c.get('user').id],
+    );
+    // what this week's set can bury, so the collection can show what you
+    // haven't dug up yet (past sets' items stay listed, from `finds`)
+    const set = currentSet(clock());
+    const diggable = set ? Object.values(set.items).flat() : [];
+    return c.json({
+      finds: rows.map((r) => ({ item: r.item_id, rarity: r.rarity, at: Number(r.created_at) })),
+      counts: counts.map((r) => ({ item: r.item_id, count: Number(r.n) })),
+      diggable,
+    });
   });
 
   // GET /pane?beach=ID: the expanded status pane's chips (palm-first UI): the

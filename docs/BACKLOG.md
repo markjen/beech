@@ -234,6 +234,14 @@ picked up.
 - [ ] **Push follow-ups**: try a real device on each platform once the
   owner setup is done (headless Chromium can't subscribe, so delivery is
   tested against a fake push service only).
+- [ ] **Sand 404 on /api/beaches/mine/<uuid>/sand**: clients request sand
+  state for a beach the server doesn't resolve (6 occurrences in the last
+  24h as of Nov 29, 2026, each a different beach UUID — Nov 28 17:25Z rev
+  00262, Nov 29 01:28Z x2 rev 00264, 02:57Z and 04:53Z rev 00267, 06:42:28Z
+  on current rev 00276-s8w; desktop Chrome, iOS CriOS, Android BeechPush
+  webview — cross-platform, systematic not one-off; 404 so low severity).
+  Likely a stale/deleted/other-user beach ID; investigate and quiet the
+  noise.
 
 ## Ideas
 
@@ -565,7 +573,11 @@ picked up.
   brought in (hold on it) and put it down, and it's yours: no longer wild,
   marked `found`, saved, never taken back. The bag's "Found" section lists
   what you've kept from the sea and what you've dug up (`GET
-  /api/dig-finds`), with how many were rare or better.
+  /api/dig-finds`), with how many were rare or better. Extended 2026-11-29
+  (PR #238): the section is now a collection — one tile per findable item
+  (washed in, in this week's set, or already dug up) with how many kept,
+  rare finds first with their own line; dug-up counts come from the server
+  with no cap. Design in [FOUND_COLLECTION.md](FOUND_COLLECTION.md).
 - [x] **Ask from the shore** (2026-11-24): a beach at the end of a stretch
   (the walk shows a free side) whose matching side of yours is free has
   "ask to be neighbors" on its name tag; it sends the usual request

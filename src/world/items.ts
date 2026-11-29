@@ -98,6 +98,15 @@ export const ITEMS: Item[] = [
 export const itemById = (id: string): Item | undefined => ITEMS.find((i) => i.id === id);
 
 /**
+ * What the sea washes in on its own (washIn in src/sim/objects.ts): pick
+ * one up and put it down and it's yours — the "found" collection's sea half
+ * (docs/FOUND_COLLECTION.md). The server's mirror is WASH_IN in
+ * server/src/itemCatalog.ts; server/test/itemCatalog.test.ts keeps the two
+ * in step (the root suite has no server dependencies, so it can't).
+ */
+export const WASH_ASHORE: string[] = ['driftwood', 'shell', 'seaglass', 'trash', 'seaweed', 'cowrie'];
+
+/**
  * Things you can own that aren't placed on the sand. An extra beach is used
  * from the beaches list (see docs/MULTI_BEACH.md, not built yet).
  */
