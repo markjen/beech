@@ -25,7 +25,7 @@ function MathMax(a: int, b: int): int { if a >= b then a else b }
 
 datatype PlacedObject = PlacedObject(id: int, kind: ObjectKind, item: string, x: int, y: int, angle: int, size: int, base: Option<int>, variant: int, wild: Option<bool>, found: Option<bool>)
 
-datatype ObjectKind = rock | driftwood | shell | seaglass | trash | seaweed | flag | conch | sanddollar | starfish | bottle | nautilus | beachball | sandals | bucket | coral | coconut | deckchair | parasol | surfboard | sandcastle | beachhut | lighthouse | tikitorch | palmtree | lifeguardtower | bonfire | hammock | towel | footprints
+datatype ObjectKind = rock | driftwood | shell | seaglass | trash | seaweed | flag | conch | sanddollar | starfish | bottle | nautilus | beachball | sandals | bucket | coral | coconut | deckchair | parasol | umbrella | surfboard | sandcastle | beachhut | lighthouse | tikitorch | palmtree | lifeguardtower | bonfire | hammock | towel | footprints
 
 datatype ObjectsToSaveResult = ObjectsToSaveResult(keep: seq<PlacedObject>, dropped: int)
 
