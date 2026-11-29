@@ -253,6 +253,15 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Sandcastle builder: place towers from the keyboard** (2026-11-29;
+  PR #249): Space adds a tower at the plot centre (or the nearest free spot
+  to it) with the chosen shape and size, selected so the arrow keys can
+  nudge it straight away; Delete removes it. The keyboard edits are pure
+  functions in `src/world/castleDesign.ts` (`addCastleTower`,
+  `nudgeCastleTower`, `removeCastleTower`, `findFreeTowerSpot`), tested in
+  `tests/castleDesign.test.ts`. Also fixes the arrows never reaching the
+  plot: the D-pad navigator (#219) swallowed them, so the canvas now
+  carries `data-own-arrows` like the shop's tabs. Awaiting outside review.
 - [x] **Sand 404 on /api/beaches/mine/<uuid>/sand** (2026-11-29; PR #248):
   not a stale/deleted/other-user ID — the beach was owned all along, it
   just had never been saved: a beach row is created with sand NULL
