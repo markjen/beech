@@ -85,6 +85,11 @@ export class PetBuilder {
   private mode: 'day' | 'night' = 'day';
   private raf = 0;
   private last = 0;
+  /** preview turntable: the face starts toward the camera and the pet
+   * sways gently left/right, so the face you're editing is toward you
+   * the whole time (a full spin only shows the face a third of the time,
+   * and the screenshot that started this fix caught it mid-turn) */
+  private previewTime = 0;
   private angle = 0;
 
   constructor(parent: HTMLElement) {
@@ -268,8 +273,15 @@ export class PetBuilder {
     this.stopPreview();
     this.engine = new Engine(this.canvas, true, { stencil: true });
     this.scene = new Scene(this.engine);
-    // fixed camera, no input: the preview rotates itself
-    new ArcRotateCamera('preview-cam', -1.1, 0.85, 2.1, new Vector3(0, 0.18, 0), this.scene);
+    // 3/4 front view like mockup A (docs/PET_BUILDER.md): a lower camera
+    // than the top-down play camera, and the pet's face (+Z) turned
+    // toward it. beta 1.15 ≈ 66° from vertical; the face-forward angle
+    // follows from the camera azimuth: the face direction after
+    // rotation.y = θ is (sin θ, cos θ) in (x, z), and the camera sits at
+    // (cos α, sin α) in (x, z), so θ = atan2(cos α, sin α).
+    const cameraAlpha = -1.1;
+    const faceAngle = Math.atan2(Math.cos(cameraAlpha), Math.sin(cameraAlpha));
+    new ArcRotateCamera('preview-cam', cameraAlpha, 1.15, 2.1, new Vector3(0, 0.18, 0), this.scene);
     new HemisphericLight('preview-hemi', new Vector3(0, 1, 0), this.scene);
     new DirectionalLight('preview-dir', new Vector3(-0.4, -1, 0.3), this.scene);
     // the diorama: sand under everything, water over it for sea pets
@@ -290,13 +302,17 @@ export class PetBuilder {
     }
     this.applyLights();
     this.rebuildMesh();
-    this.angle = 0;
+    this.previewTime = 0;
+    this.angle = faceAngle;
     this.last = performance.now();
     const loop = (t: number) => {
       if (!this.isOpen || !this.engine || !this.scene) return;
       const dt = Math.min((t - this.last) / 1000, 0.1);
       this.last = t;
-      this.angle += dt * 0.5;
+      // gentle sway around the face-forward angle (±0.5 rad), never a
+      // full spin: the face stays toward the camera while the pet turns
+      this.previewTime += dt;
+      this.angle = faceAngle + 0.5 * Math.sin(this.previewTime * 0.5);
       if (this.mesh) this.mesh.rotation.y = this.angle;
       this.scene.render();
       this.raf = requestAnimationFrame(loop);

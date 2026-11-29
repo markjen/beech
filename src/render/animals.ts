@@ -371,48 +371,204 @@ export function buildSandpiperMesh(scene: Scene, appearance?: PetAppearance | nu
  * Exported for tests/octopusReadability.test.ts, which pins the
  * above-the-waterline geometry.
  */
+/**
+ * A round eye: a small faceted disc facing +Z, tipped up-forward, with a
+ * pale glint disc on its upper half. Box eyes read as squares from the
+ * front (the screenshot's goggles) and merge into one black blob from
+ * above; a disc reads round from the front AND from the top-down camera,
+ * where only its top edge and glint show. `hScale` squashes the disc for
+ * sleepy-happy (a calm half-closed eye). Lashes, freckles, blush and the
+ * tiny smile are geometry, not texture — small boxes at the cheek anchors,
+ * in the accent tone (blush/freckles) or the eye tone (lashes/smile).
+ * Eyes, glints and all face detail pass alpha 0 so the camo tint never
+ * washes them out.
+ */
+function addRoundEye(
+  b: Builder,
+  cx: number,
+  cy: number,
+  cz: number,
+  size: number,
+  rx: number,
+  hScale: number,
+  face: string,
+  accent: RGB,
+): void {
+  // the disc: outer ring, inner ring a touch proud, centre — all EYE
+  const seg = 8;
+  const rOut = size * 0.55;
+  const rIn = size * 0.36;
+  const depth = size * 0.2;
+  const rot = (dx: number, dy: number, dz: number): [number, number, number] => {
+    const c = Math.cos(rx);
+    const s = Math.sin(rx);
+    return [cx + dx, cy + dy * c - dz * s, cz + dy * s + dz * c];
+  };
+  const pushDisc = (r: number, z: number, col: RGB, yScale: number, ox = 0, oy = 0): number => {
+    const base = b.P.length / 3;
+    for (let i = 0; i < seg; i++) {
+      const a = (i / seg) * Math.PI * 2;
+      const [x, y, zz] = rot(ox + Math.cos(a) * r, oy + Math.sin(a) * r * yScale, z);
+      b.P.push(x, y, zz);
+      b.C.push(col[0], col[1], col[2], 0);
+      b.UV.push(0, 0);
+    }
+    return base;
+  };
+  const outer = pushDisc(rOut, 0, EYE, hScale);
+  const inner = pushDisc(rIn, depth, EYE, hScale);
+  const centre = b.P.length / 3;
+  {
+    const [x, y, z] = rot(0, 0, depth);
+    b.P.push(x, y, z);
+    b.C.push(EYE[0], EYE[1], EYE[2], 0);
+    b.UV.push(0, 0);
+  }
+  for (let s = 0; s < seg; s++) {
+    const n = (s + 1) % seg;
+    b.I.push(outer + s, inner + s, outer + n, outer + n, inner + s, inner + n);
+    b.I.push(inner + s, centre, inner + n);
+  }
+  // glint: a small pale disc on the upper half of the eye, proud of the
+  // eye face so it reads from above as well as from the front
+  const glintOx = size * 0.08;
+  const glintOy = size * 0.3 * hScale;
+  const gOut = pushDisc(size * 0.22, depth + size * 0.12, GLINT, hScale, glintOx, glintOy);
+  const gIn = pushDisc(size * 0.12, depth + size * 0.16, GLINT, hScale, glintOx, glintOy);
+  const gCentre = b.P.length / 3;
+  {
+    // glint centre sits up and slightly toward the middle of the face
+    const [x, y, z] = rot(glintOx, glintOy, depth + size * 0.16);
+    b.P.push(x, y, z);
+    b.C.push(GLINT[0], GLINT[1], GLINT[2], 0);
+    b.UV.push(0, 0);
+  }
+  for (let s = 0; s < seg; s++) {
+    const n = (s + 1) % seg;
+    b.I.push(gOut + s, gIn + s, gOut + n, gOut + n, gIn + s, gIn + n);
+    b.I.push(gIn + s, gCentre, gIn + n);
+  }
+  const side = cx < 0 ? -1 : 1;
+  if (face === 'lash-freckle') {
+    // lashes sit on the top edge of the eye, not above the dome
+    for (const dx of [-0.45, 0, 0.45]) {
+      addBox(b, cx + dx * size, cy + size * 0.5, cz + size * 0.15, size * 0.16, size * 0.3, size * 0.16, EYE, 0, 0, rx, 0, dx * 0.5, 0);
+    }
+    // freckles: two accent dots on the cheek below the eye, on the dome
+    for (const dy of [0, 1]) {
+      addBox(b, cx + side * size * 0.15, cy - size * (0.55 + dy * 0.35), cz + size * 0.05, size * 0.18, size * 0.18, size * 0.18, accent, 0, 0, rx, 0, 0, 0);
+    }
+  }
+  if (face === 'classic-round') {
+    // blush: one soft accent patch on the cheek below the eye
+    addBox(b, cx + side * size * 0.15, cy - size * 0.62, cz + size * 0.05, size * 0.4, size * 0.3, size * 0.2, accent, 0, 0, rx, 0, 0, 0);
+  }
+}
+
+/**
+ * Octopus: a faceted dome mantle (rings, like the crab's carapace — never
+ * stacked slabs), eight short tentacles tucked under the mantle with their
+ * tips curled up in the vertical plane, and two big round disc eyes with
+ * glints on the front of the crown. Mockup A (docs/PET_BUILDER.md): the
+ * dome and the eyes are what read from above — the tentacles are short
+ * curls peeking out around the base, never straight splayed star legs.
+ * Mantle top ≥ 0.55 at unit size, so it breaks the swim line (see swimY);
+ * the eyes sit on the crown front, tipped up-forward, with their glints
+ * on top so they read from the top-down camera too. The tentacles live
+ * under the mantle, below the waterline, and show through the shallow
+ * water (the water shader keeps shallows see-through) — the old design
+ * fanned them out at the waterline, which is exactly what made the pet
+ * read as a spider from above. Still a single merged low-poly mesh
+ * (1 draw call); eyes/glints/detail pass alpha 0 so the camo tint
+ * (capped at 0.35) never washes them out.
+ */
 export function buildOctopusMesh(scene: Scene, appearance?: PetAppearance | null): Mesh {
   const b = makeBuilder();
   const a = resolveAppearance('octopus', appearance);
   const pal = paletteFor('octopus', a);
-  // Body: the mantle, tipped back a little; the crown is narrower than the
-  // base so the top reads as a dome, not a flat slab. Every body keeps the
-  // crown top at or above 0.55.
-  const mantle =
+  // Body: faceted dome. Every body keeps the crown top at or above 0.55
+  // and the same footprint within the proportion lock — bodies differ in
+  // roundness, never in size.
+  const dome =
     a.body === 'round-voxel'
-      ? { base: [0.46, 0.3, 0.46, 0.29, 0.15] as const, crown: [0.36, 0.15, 0.36, 0.48, 0.2] as const, under: [0.38, 0.13, 0.32] as const }
+      ? { seg: 6, rx: 0.25, rz: 0.25, yMid: 0.28, yTop: 0.51, yBot: 0.1 }
       : a.body === 'soft-round'
-        ? { base: [0.38, 0.32, 0.42, 0.3, 0.25] as const, crown: [0.28, 0.15, 0.3, 0.48, 0.3] as const, under: [0.32, 0.13, 0.28] as const }
-        : { base: [0.42, 0.34, 0.46, 0.3, 0.25] as const, crown: [0.3, 0.16, 0.32, 0.47, 0.3] as const, under: [0.36, 0.14, 0.3] as const };
-  addBox(b, 0, mantle.base[3], -0.06, mantle.base[0], mantle.base[1], mantle.base[2], pal.body, 0, 0, mantle.base[4], 0, 0);
-  addBox(b, 0, mantle.crown[3], -0.12, mantle.crown[0], mantle.crown[1], mantle.crown[2], pal.body, 0, 0, mantle.crown[4], 0, 0);
-  addBox(b, 0, 0.14, 0.08, mantle.under[0], mantle.under[1], mantle.under[2], pal.belly, 0, 0, 0, 0, 0);
+        ? { seg: 8, rx: 0.24, rz: 0.23, yMid: 0.32, yTop: 0.53, yBot: 0.12 }
+        : { seg: 8, rx: 0.23, rz: 0.24, yMid: 0.3, yTop: 0.56, yBot: 0.1 };
+  const { seg, rx, rz, yMid, yTop, yBot } = dome;
+  const midRing = b.P.length / 3;
+  for (let s = 0; s < seg; s++) {
+    const ang = (s / seg) * Math.PI * 2;
+    // slightly broader in front than back, like a real octopus mantle
+    const frontWiden = Math.sin(ang) > 0 ? 1.05 : 0.92;
+    b.P.push(Math.cos(ang) * rx * frontWiden, yMid, Math.sin(ang) * rz);
+    b.C.push(pal.body[0], pal.body[1], pal.body[2], 1);
+    b.UV.push(0, 0);
+  }
+  const topRing = b.P.length / 3;
+  for (let s = 0; s < seg; s++) {
+    const ang = (s / seg) * Math.PI * 2;
+    b.P.push(Math.cos(ang) * rx * 0.62, yTop, Math.sin(ang) * rz * 0.62);
+    b.C.push(pal.body[0], pal.body[1], pal.body[2], 1);
+    b.UV.push(0, 0);
+  }
+  const topCenter = b.P.length / 3;
+  b.P.push(0, yTop + 0.04, 0);
+  b.C.push(pal.body[0], pal.body[1], pal.body[2], 1);
+  b.UV.push(0, 0);
+  const botCenter = b.P.length / 3;
+  b.P.push(0, yBot, 0);
+  b.C.push(pal.belly[0], pal.belly[1], pal.belly[2], 1);
+  b.UV.push(0, 0);
+  for (let s = 0; s < seg; s++) {
+    const n = (s + 1) % seg;
+    // upper bevel
+    b.I.push(midRing + s, topRing + s, midRing + n, midRing + n, topRing + s, topRing + n);
+    // flat crown
+    b.I.push(topRing + s, topCenter, topRing + n);
+    // underside
+    b.I.push(midRing + n, botCenter, midRing + s);
+  }
   // Face: two big round eyes on the front of the crown, tipped up-forward
-  addFace(
-    b,
-    [
-      { x: -0.13, y: 0.53, z: 0.08, size: 0.12, rx: -0.4 },
-      { x: 0.13, y: 0.53, z: 0.08, size: 0.12, rx: -0.4 },
-    ],
-    a.face,
-    pal.accent,
-  );
-  // Detail: eight tentacles in two segments, curled and tucked under the
-  // mantle at the waterline. Shared radii for every variant (proportion
-  // lock); only the curl changes.
-  const curl =
+  // so they read from above as well as from the front. Clearly separated:
+  // the gap between the inner edges is wider than either eye. They sit
+  // low enough on the crown that dome shows above them (mockup A) — eyes
+  // at the very top read as ears, not a face.
+  const eyeSize = 0.15;
+  const eyeY = 0.46;
+  const eyeZ = 0.135;
+  // sleepy-happy: a calm half-closed eye — squashed to 0.6 and lifted 0.02,
+  // so even the squashed eye's top stays above the 0.50 swim line (at 0.45
+  // squash the eye submerged). The lift keeps the whole face together.
+  const sleepy = a.face === 'sleepy-happy';
+  for (const side of [-1, 1]) {
+    addRoundEye(b, side * 0.16, eyeY + (sleepy ? 0.02 : 0), eyeZ, eyeSize, -0.35, sleepy ? 0.6 : 1, a.face, pal.accent);
+  }
+  if (a.face === 'classic-round') {
+    // tiny smile between and below the eyes (mockup A): three small dark
+    // boxes, a shallow "w" — geometry, not texture
+    addBox(b, 0, 0.38, 0.21, 0.028, 0.02, 0.025, EYE, 0, 0, 0, 0, 0, 0);
+    addBox(b, -0.032, 0.39, 0.205, 0.022, 0.02, 0.025, EYE, 0, 0, 0, 0, 0.3, 0);
+    addBox(b, 0.032, 0.39, 0.205, 0.022, 0.02, 0.025, EYE, 0, 0, 0, 0, -0.3, 0);
+  }
+  // Detail: eight tentacles in two segments, tucked under the mantle with
+  // their tips curled up in the vertical plane (rz, applied before the
+  // yaw, lifts the tip — a yaw-only curl reads as straight legs from
+  // above). Shared radii for every variant (proportion lock); only the
+  // curl changes, never the spread: the footprint stays ~1.3× the mantle.
+  const tent =
     a.detail === 'curled-tips'
-      ? { innerLen: 0.34, outerLen: 0.26, innerY: 0.47, outerY: 0.5, curl: 0.55 }
+      ? { r1: 0.17, y1: 0.14, len1: 0.18, rz1: -0.2, r2: 0.22, y2: 0.19, len2: 0.13, curl: 0.75 }
       : a.detail === 'little-curls'
-        ? { innerLen: 0.26, outerLen: 0.2, innerY: 0.46, outerY: 0.48, curl: 1.2 }
-        : { innerLen: 0.34, outerLen: 0.26, innerY: 0.47, outerY: 0.48, curl: 0.9 };
+        ? { r1: 0.15, y1: 0.13, len1: 0.14, rz1: -0.35, r2: 0.25, y2: 0.21, len2: 0.1, curl: 1.45 }
+        : { r1: 0.16, y1: 0.13, len1: 0.17, rz1: -0.35, r2: 0.23, y2: 0.2, len2: 0.13, curl: 1.15 };
   for (let i = 0; i < 8; i++) {
     const ang = (i / 8) * Math.PI * 2 + Math.PI / 8;
     const g = i % 2 === 0 ? 1 : -1;
     const ca = Math.cos(ang);
     const sa = Math.sin(ang);
-    addBox(b, ca * 0.3, curl.innerY, sa * 0.3 + 0.04, curl.innerLen, 0.1, 0.14, pal.accent, g, 0, 0, -ang, 0, 0);
-    addBox(b, ca * 0.52, curl.outerY, sa * 0.52 + 0.04, curl.outerLen, 0.08, 0.11, pal.accent, g, 0, 0, -ang + curl.curl, 0, 0);
+    addBox(b, ca * tent.r1, tent.y1, sa * tent.r1 + 0.02, tent.len1, 0.09, 0.1, pal.accent, g, 0, 0, -ang, tent.rz1, 0);
+    addBox(b, ca * tent.r2, tent.y2, sa * tent.r2 + 0.02, tent.len2, 0.075, 0.09, pal.accent, g, 0, 0, -ang, tent.curl, 0);
   }
   return finishAnimal(scene, b, 'petOctopus');
 }
