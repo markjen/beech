@@ -313,14 +313,18 @@ export class NeighborView {
       if (Date.now() - this.sectionsLoadFailedAt < 60_000) return;
       this.sectionsLoading = true;
       void import('./sections')
-        .then(({ SectionLayer }) => {
-          this.sections = new SectionLayer(this.scene, (c) => r.createPropMaterial(c), () => r.createSandGroundMaterial());
-          this.syncSections();
-        })
-        .catch(() => {
-          // The rows stay undrawn; the next sync past the backoff retries.
-          this.sectionsLoadFailedAt = Date.now();
-        })
+        .then(
+          ({ SectionLayer }) => {
+            this.sections = new SectionLayer(this.scene, (c) => r.createPropMaterial(c), () => r.createSandGroundMaterial());
+            this.syncSections();
+          },
+          () => {
+            // Only the chunk load is caught here, not errors from the
+            // layer itself. The rows stay undrawn; the next sync past the
+            // backoff retries.
+            this.sectionsLoadFailedAt = Date.now();
+          },
+        )
         .finally(() => (this.sectionsLoading = false));
       return;
     }
