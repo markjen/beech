@@ -111,6 +111,9 @@ await b.evaluate(() => {
   const nv = window.__beech.neighbors();
   window.__beech.cam.goTo(nv.xFor(1), true);
 });
+// the view settled on the second beach: it becomes the live one, with a toast
+const toasted = await b.waitForFunction(() => [...document.querySelectorAll('.hint')].some((el) => (el.textContent ?? '').startsWith('Now on ')), null, { timeout: 10000 }).then(() => true).catch(() => false);
+check(toasted, 'walking across to the second beach says "Now on …"');
 await b.waitForFunction(() => window.__beech.neighbors().snapshot('left') !== null, null, { timeout: 15000 });
 await b.waitForTimeout(400);
 await selectDirt(b);
