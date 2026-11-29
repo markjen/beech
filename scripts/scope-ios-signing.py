@@ -148,7 +148,9 @@ def main():
     if args.mac_profile_name:
         new_settings = set_setting(
             new_settings,
-            "PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]",
+            # Conditional keys must be quoted in a pbxproj ("[", "=" and
+            # "*" are not valid in a bare key); Xcode writes them this way.
+            '"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]"',
             f'"{args.mac_profile_name}"',
         )
     new_settings = set_setting(
@@ -168,7 +170,7 @@ def main():
     )
     mac_count = len(
         re.findall(
-            r"PROVISIONING_PROFILE_SPECIFIER\[sdk=macosx\*\] = ", new_text
+            r'"PROVISIONING_PROFILE_SPECIFIER\[sdk=macosx\*\]" = ', new_text
         )
     )
     if plain_count != (1 if args.profile_name else 0):
@@ -195,7 +197,7 @@ def main():
     ):
         fail("PROVISIONING_PROFILE_SPECIFIER not found in App Release settings")
     if args.mac_profile_name and (
-        f'PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*] = "{args.mac_profile_name}";'
+        f'"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]" = "{args.mac_profile_name}";'
         not in check.group(1)
     ):
         fail(
@@ -217,7 +219,7 @@ def main():
         scoped += f', PROVISIONING_PROFILE_SPECIFIER = "{args.profile_name}"'
     if args.mac_profile_name:
         scoped += (
-            f', PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*] = '
+            f', "PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]" = '
             f'"{args.mac_profile_name}"'
         )
     print(

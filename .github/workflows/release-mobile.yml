@@ -25,7 +25,9 @@ on:
       macos:
         description: Upload Mac (Catalyst) build to App Store Connect
         type: boolean
-        default: true
+        # off until the Catalyst build is known to work (docs/MOBILE.md,
+        # "Mac (Catalyst)"): a failing job turns the whole run red
+        default: false
   workflow_run:
     workflows: ["Deploy production (Google Cloud Run)"]
     types: [completed]
@@ -248,7 +250,11 @@ jobs:
     # profile exists (IOS_MAC_PROFILE_BASE64), the job fails fast at
     # the secret check below — the same behaviour the iOS job had
     # before its secrets were set.
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') }}
+    # The auto-build only runs once the repo variable MAC_AUTO_BUILD is
+    # '1': until the Catalyst archive works, a failing Mac job would mark
+    # every post-deploy run failed, and the "ahead of auto builds" guards
+    # (iOS and Mac) only count successful runs.
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos) || (github.event_name == 'workflow_run' && vars.MAC_AUTO_BUILD == '1' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

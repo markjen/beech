@@ -180,8 +180,12 @@ target or app. The App Store Connect record already has a macOS 1.0
 version ("Prepare for Submission"); it shares the listing, privacy
 answers, and age rating with iOS — only the screenshots and the build
 are per-platform. `release-mobile.yml` has a `macos` job that mirrors
-the iOS job: manual dispatch, or an automatic build after every
-successful production deploy, with the build number taken from the
+the iOS job: manual dispatch (the `macos` input, off by default), or
+an automatic build after every successful production deploy once the
+repo variable `MAC_AUTO_BUILD` is `1` (leave it unset until the known
+blocker below is resolved: a failing Mac job marks the whole run
+failed, and the "manual build number must be ahead of auto builds"
+guards only count successful runs), with the build number taken from the
 workflow's run number (build numbers are per-platform in App Store
 Connect, so the Mac train and the iOS train can share a number). It
 archives with `-destination 'generic/platform=macOS,variant=Mac
@@ -206,7 +210,7 @@ include the Push Notifications entitlement. Until the secret exists,
 the `macos` job fails fast at its secret check, naming
 `IOS_MAC_PROFILE_BASE64` — the same behaviour the iOS job had before
 its secrets were set. The workflow injects the profile as the
-SDK-conditional `PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]` via
+SDK-conditional `"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]"` (quoted, as Xcode writes conditional keys) via
 `scripts/scope-ios-signing.py --mac-profile-name` (the iOS build
 keeps using the plain specifier), so the package targets keep
 automatic signing.
@@ -357,7 +361,7 @@ Already set in `Info.plist`:
 | Workflow | When | What |
 |---|---|---|
 | `mobile.yml` | push to `main` touching app code, or manual | Android debug APK plus release AAB (signed if secrets exist), and an iOS simulator build with no signing. Artifacts are uploaded. |
-| `release-mobile.yml` | manual, plus an automatic iOS and Mac build after each successful production deploy (see "iOS auto-build" above; Mac: "Mac (Catalyst)") | Signed AAB to the Play **internal** track (draft), an iOS archive uploaded to App Store Connect / TestFlight, and a Mac Catalyst archive uploaded to App Store Connect. |
+| `release-mobile.yml` | manual, plus an automatic iOS build after each successful production deploy (see "iOS auto-build" above) and a Mac one once `MAC_AUTO_BUILD` is `1` ("Mac (Catalyst)") | Signed AAB to the Play **internal** track (draft), an iOS archive uploaded to App Store Connect / TestFlight, and a Mac Catalyst archive uploaded to App Store Connect. |
 
 Repository secrets used (Settings → Secrets and variables → Actions):
 
