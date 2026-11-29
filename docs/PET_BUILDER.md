@@ -67,16 +67,20 @@ brown spider with goggles:
   round crown, narrower than the base, top ≥ 0.55 at unit size.**
 
 What the fix got right — keep it: eyes and mantle crown above the swim line,
-arms at the waterline not trailing on the seabed, eyes/glints exempt from
+tentacles tucked under the mantle below the swim line (visible through the
+see-through shallow water) and never splayed flat at it, eyes/glints exempt from
 camo tint (alpha = 0 in the builder), one merged flat-shaded mesh, one draw
 call.
 
 ## Builder flow
 
 Single modal sheet (`src/ui/petBuilder.ts`), not a wizard. The pet sits on a
-small sand diorama in the centre, turning slowly. Every tap rebuilds it
-instantly from the real mesh. There is nothing to unlock and nothing to get
-wrong.
+small sand diorama in the centre, face toward you, swaying gently (±0.5 rad
+around the face-forward angle) — it never spins away, so the face is always
+visible. Every tap rebuilds it instantly from the real mesh. There is nothing
+to unlock and nothing to get wrong. The card grows with the viewport (up to
+600px) so each row's options fit on one line; rows wrap only on phones, where
+the card is genuinely too narrow.
 
 1. **Enter.** Three entry points, same sheet:
    - (a) immediately after adopting or buying a pet — "Make it yours?"
@@ -235,9 +239,10 @@ small accent-tone boxes on the cheek anchor, not a texture.
 - Mantle height at least 0.55 at unit size, crown narrower than base, top
   above the swim line at all times.
 - Eight tentacles, each in two segments with a curl at the tip, tucked so
-  the tips point in or up. Maximum splay angle and segment lengths are
-  constants in the builder, shared by all three Detail variants — variants
-  change curl, not spread.
+  the tips point in or up — the whole tentacle stays below the swim line
+  (shallow water is see-through, so they still read in the water). Maximum
+  splay angle and segment lengths are constants in the builder, shared by
+  all three Detail variants — variants change curl, not spread.
 - Eyes on the front of the crown, tipped up-forward for the play camera,
   round in silhouette. Glint on every eye.
 - Camo cap (applies to every sea pet): tint blend capped at **0.35**, down
@@ -363,7 +368,9 @@ family test that caught B.
    when any option or palette changes. Implemented as a geometry harness
    (`tests/petAppearanceGrid.test.ts`, NullEngine): every combo must build
    a valid mesh, keep its footprint within ±10% of Classic, keep the sea
-   pets' tops above the waterline, and keep eyes + glints present.
+   pets' tops above the waterline, keep the octopus's tentacles below the
+   waterline with a footprint ≤ 1.35× the mantle, and keep eyes + glints
+   present and separated from a 3/4 view as well as from above.
 4. **Set test.** One pet from each species, all in mixed palettes and
    bodies, placed together: they read as one family. This is the test B
    failed and A / C pass.
