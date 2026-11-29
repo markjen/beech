@@ -512,8 +512,28 @@ export class CameraController {
     if (performance.now() - this.lastPanAt > 80) this.panVel.setAll(0);
   }
 
+  /**
+   * True while the view is still moving on its own: a programmatic glide
+   * (goTo / goToZ, e.g. the home button or the beach map) or the inertia
+   * left after a flicked pan. A tap on the sand reads this before
+   * stopping the glide, so it can tell a glide-stopping tap from a tap
+   * at rest (src/input/gestures.ts, tapSand).
+   */
+  get gliding(): boolean {
+    return this.glideX !== null || this.glideZ !== null || this.panVel.lengthSquared() > 1e-6;
+  }
+
+  /**
+   * Stop the view moving: the post-pan inertia and any programmatic
+   * glide. A drag already cancels a glide (panScreen), and a tap used to
+   * cancel one only when a frame happened to run while the pointer was
+   * down (update's panning flag); stopping it here, on pointerdown,
+   * makes a tap stop a glide every time.
+   */
   stopGlide(): void {
     this.panVel.setAll(0);
+    this.glideX = null;
+    this.glideZ = null;
   }
 
   rotate(dAlpha: number): void {

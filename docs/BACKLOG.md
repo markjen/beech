@@ -141,10 +141,6 @@ picked up.
   row's sand stays with its position rather than its copy (playable sand
   is the leading sand rows, INLAND_SECTIONS.md); draw the rows in
   beechshore.com's 3D views (the flat pictures have them since 2026-11-27).
-- [ ] **Palm-first UI, follow-ups**: (stars and finds-today chips done
-  2026-11-27; no credit/sand-bucks chip: Mark, 2026-11-26, the balance is
-  only useful in the shop). Tap-the-sand-to-close was left out:
-  a tap is also how you stop a glide.
 - [ ] **Live beaches, next**: SSE instead of polling if the 5 s polls show up in
   Cloud Run costs; one
   saving device per owner (a lease) if two devices fighting shows up
@@ -423,6 +419,13 @@ picked up.
   to an *i*); the Inbox hub (Inbox, Leaderboard, Starred, Visit by
   code); the Bag as a modal; Manage tabs Beaches, Checkpoints, Settings,
   Help; four-step wave strength; reverse isometric view. See STATUS.md.
+- [x] **Palm-first UI, follow-ups** (2026-11-29, PR #233): stars and
+  finds-today chips done 2026-11-27; no credit/sand-bucks chip (Mark,
+  2026-11-26, the balance is only useful in the shop). Tap-the-sand-to-close
+  done: a tap on the sand closes the rail like the × — unless that tap
+  stopped a glide, in which case it only stops the glide (the next tap,
+  at rest, closes). A drag pans, a tap with a tool in hand digs or places.
+  See STATUS.md, "Tap the sand to close".
 - [x] **Live beaches L1–L5** (2026-11-24): the sea keeps working while
   you're away. Owned things the sea carries out go back in the bag; the
   server catches a beach up on read (half tide cycles at its real place,
