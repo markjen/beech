@@ -139,10 +139,32 @@ resource "google_logging_metric" "http_latency" {
   depends_on = [google_project_service.logging]
 }
 
+# The metric counts only errors from builds we shipped: a 12-hex git
+# SHA. Anything else is a copy built outside our CI, and its errors are
+# noise, not signal. Evidence, beech-prod 2026-11-29 (62 client_error
+# lines in 24h): 50 carried bare base36-timestamp build ids (mx17zde9,
+# mx1gc66z, mx0zvvi1, mx0jce6y, ...) — vite.config.ts buildId() stamps
+# a bare timestamp ONLY when there is no BUILD_ID, no GITHUB_SHA, and
+# a failed git rev-parse, i.e. a copy built outside CI (a bare
+# `docker build` of the public repo copies no .git and passes no
+# BUILD_ID; the Dockerfile warns the id is then a timestamp no server
+# can compare). All our pipelines stamp a 12-hex SHA (BUILD_ID in the
+# Docker deploys; GITHUB_SHA in CI Vite builds, which is what the
+# native shells bundle). The 50 noise lines were all platform web,
+# path /: "Importing a module script failed." (20), "Failed to start
+# the audio device" (12), "could not reach Google" (10), "WebGL not
+# supported" (6), "Failed to fetch dynamically imported module" (2).
+# The other 12 lines were real 12-hex builds — iOS sign-in failures
+# and "Worker is not defined" — all kept by this filter. Side effect,
+# by design: local/dev builds (build "dev", or the "sha-timestamp"
+# form) no longer trip the alert either. The raw lines stay in Logs
+# Explorer; only the alert excludes them. Which external system builds
+# the timestamped copies is NOT established (5 distinct builds in 24h)
+# — do not assert a source. Set 2026-11-29 with the threshold change.
 resource "google_logging_metric" "client_errors" {
   project = var.project_id
   name    = "beech_client_errors_total"
-  filter  = "${local.beech_log_filter} AND jsonPayload.event=\"client_error\""
+  filter  = "${local.beech_log_filter} AND jsonPayload.event=\"client_error\" AND jsonPayload.build=~\"^[0-9a-f]{12}$\""
   metric_descriptor {
     metric_kind = "DELTA"
     value_type  = "INT64"
@@ -616,16 +638,16 @@ resource "google_monitoring_alert_policy" "client_errors" {
   combiner              = "OR"
   notification_channels = [google_monitoring_notification_channel.email.id]
   documentation {
-    content   = "More than 3 client errors were reported in 10 minutes (web, Android, or iOS). Check Logs Explorer with: resource.type=\"cloud_run_revision\" resource.labels.service_name=\"beech\" jsonPayload.event=\"client_error\" — each line includes platform, version, build, category, source, message, and stack."
+    content   = "More than 10 client errors were reported in 10 minutes, sustained for 5 minutes (web, Android, or iOS). The metric counts only errors from builds we shipped (12-hex git SHA build id); copies built outside CI and local/dev builds are excluded — the raw lines are still in Logs Explorer. Check Logs Explorer with: resource.type=\"cloud_run_revision\" resource.labels.service_name=\"beech\" jsonPayload.event=\"client_error\" — each line includes platform, version, build, category, source, message, and stack."
     mime_type = "text/markdown"
   }
   conditions {
-    display_name = "more than 3 client errors in 10 minutes"
+    display_name = "more than 10 client errors in 10 minutes"
     condition_threshold {
       filter          = "metric.type=\"logging.googleapis.com/user/beech_client_errors_total\" AND resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"beech\""
-      duration        = "0s"
+      duration        = "300s"
       comparison      = "COMPARISON_GT"
-      threshold_value = 3
+      threshold_value = 10
       aggregations {
         alignment_period   = "600s"
         per_series_aligner = "ALIGN_SUM"
