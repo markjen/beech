@@ -194,8 +194,10 @@ picked up.
   current Apple/Google paid-random-item policies.
 - [ ] **More prizes**: each pool item needs a catalog entry, a kind, a mesh
   and an icon; `tests/items.test.ts` keeps the pools and catalog in step.
-- [ ] **TV**: test on a real Android TV (D-pad focus on the settings sheet,
-  leanback banner). Add Chromecast / AirPlay casting for phones → TV
+- [ ] **TV**: test on a real Android TV (the D-pad navigation is built —
+  arrows move focus, OK activates, Back goes back — but nobody has driven
+  it with a real remote yet; leanback banner also untested). Add Chromecast
+  / AirPlay casting for phones → TV
   (an in-app cast button needs a custom Cast receiver app — $5 console
   registration; tab casting from Chrome works today, see
   [CHROME_TV_CAST.md](CHROME_TV_CAST.md)).

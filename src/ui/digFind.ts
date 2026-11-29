@@ -1,4 +1,5 @@
 import { itemById, prizeName, type Rarity } from '../world/items';
+import { registerNavLayer } from '../input/focusNav';
 import { itemIcon } from './hud';
 
 const RARITY_NAME: Record<string, string> = { common: 'Common', uncommon: 'Uncommon', rare: 'Rare', legendary: 'Legendary', unique: 'One of a kind' };
@@ -39,6 +40,7 @@ export class DigFind {
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.isOpen) this.close();
     });
+    registerNavLayer({ el: this.root, label: 'dig-find', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

@@ -5,6 +5,7 @@
 // notes in the game UI).
 
 import type { SectionCounts } from '../net/account';
+import { registerNavLayer } from '../input/focusNav';
 import { SECTIONS, SECTIONS_ON_SALE, SECTION_BUCKS, SECTION_ROWS, sectionById } from '../world/sections';
 import { setPriceLabel } from './inventory';
 
@@ -77,6 +78,7 @@ export class SectionsEditor {
     foot.append(this.saveBtn, cancel);
     this.root.append(this.title, this.list, this.add, this.status, foot);
     parent.appendChild(this.root);
+    registerNavLayer({ el: this.root, label: 'sections', isOpen: () => this.isOpen, close: () => this.hide() });
   }
 
   get isOpen(): boolean {

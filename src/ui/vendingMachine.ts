@@ -1,4 +1,5 @@
 import type { PullApi, PullPool } from '../net/account';
+import { registerNavLayer } from '../input/focusNav';
 import { itemById, prizeName, type Rarity } from '../world/items';
 import { GUIDE_URL } from '../config';
 import { itemIcon } from './hud';
@@ -91,6 +92,7 @@ export class VendingMachine {
         this.balls.push({ x: 0.28 + col * 0.11, y: 0.24 + row * 0.13, c });
       }
     }
+    registerNavLayer({ el: this.root, label: 'vending', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

@@ -10,6 +10,7 @@
 //   earn their gifts, then forgotten locally.
 
 import type { GuideStepResult } from '../net/account';
+import { registerNavLayer } from '../input/focusNav';
 import { guideStepById, guideSteps, nextStep, progress, type GuideStep, type GuideStepId } from '../world/guide';
 import { prizeName } from '../world/items';
 import { GUIDE_URL } from '../config';
@@ -138,6 +139,7 @@ export class BeachGuide {
       if (e.key === 'Escape' && this.isOpen) this.close();
     });
     this.render();
+    registerNavLayer({ el: this.root, label: 'guide', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   /** what counts as done right now */

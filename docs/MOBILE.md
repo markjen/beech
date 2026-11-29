@@ -390,7 +390,16 @@ touchscreen, and a 320×180 TV banner, so the same APK/AAB installs on
 Android TV. To list it for TV in Play Console, add the TV form factor and TV
 screenshots (1920×1080). Capture them with
 `node scripts/shot.mjs "http://localhost:5173/?tv=1&nointro" tv.png 1920 1080 8000`.
-On TV, the arrow keys look around and V switches between views.
+On TV, the D-pad / arrow keys drive the whole UI: with a panel open (the
+toolbar, shop, bag, inbox, settings, pet builder, beach management) they
+move between buttons, OK / Enter activates, and Back / Escape goes back.
+With nothing open, the arrows look around (or walk in the chair view) and V
+switches between views, as on desktop. A controller does the same: D-pad
+moves, A activates, B goes back, and D-pad Left/Right or X opens the
+toolbar. The focus ring is a thick outline around the button you’re on
+(`src/input/focusNav.ts`), and the geometry is covered by
+`tests/focusNav.test.ts`. Still open: driving it with a real remote on a
+real TV (BACKLOG.md, "TV" item).
 
 ## Sign-in
 

@@ -1,0 +1,13 @@
+/* D-pad / keyboard focus: the ring the focus navigator draws around the
+   control it is on. Deliberately louder than :focus-visible — on a TV the
+   viewer sits metres away, and programmatic .focus() doesn't reliably
+   trigger :focus-visible. Same treatment as .hud-btn:focus-visible, so it
+   reads as the game's own focus, not the browser's. */
+.dpad-focus {
+  outline: 3px solid var(--ui-fg, #fff) !important;
+  outline-offset: 2px;
+  box-shadow:
+    0 0 0 3px var(--ui-fg, #fff),
+    0 0 0 6px rgb(0 0 0 / 0.45),
+    0 6px 18px var(--ui-shadow, rgb(0 0 0 / 0.3));
+}

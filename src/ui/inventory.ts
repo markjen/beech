@@ -1,5 +1,6 @@
 import { petKind, type PetSpecies } from '../world/pets';
 import { sameAppearance, type PetAppearance } from '../world/petAppearance';
+import { registerNavLayer } from '../input/focusNav';
 import { icon, itemIcon, type IconName } from './hud';
 import { EXTRAS, isAvailable, type Item } from '../world/items';
 
@@ -98,6 +99,7 @@ export class InventoryTray {
     this.modal.addEventListener('click', (e) => {
       if (e.target === this.modal) this.setOpen(false);
     });
+    registerNavLayer({ el: this.modal, label: 'bag', isOpen: () => this.isOpen, close: () => this.setOpen(false) });
   }
 
   /** The tiles at the top of the bag (signed-in builds: the claw and capsule machines). */
@@ -734,6 +736,7 @@ export class TradeDialog {
         this.close();
       }
     }, true);
+    registerNavLayer({ el: this.root, label: 'trade', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

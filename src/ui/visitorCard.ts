@@ -4,6 +4,7 @@
 // status only (CLAUDE.md): how it works is in the web guide.
 
 import { GUIDE_URL, NOTE_MAX_CHARS } from '../config';
+import { registerNavLayer } from '../input/focusNav';
 import type { InboxApi, VisitCard } from '../net/account';
 import { icon, type IconName } from './hud';
 import { aPrize } from './inboxText';
@@ -57,6 +58,7 @@ export class VisitorCard {
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.isOpen) this.close();
     });
+    registerNavLayer({ el: this.root, label: 'visitor', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

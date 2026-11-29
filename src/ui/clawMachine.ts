@@ -1,4 +1,5 @@
 import type { PullApi, PullPool } from '../net/account';
+import { registerNavLayer } from '../input/focusNav';
 import { itemById, prizeName, type Rarity } from '../world/items';
 import { GUIDE_URL } from '../config';
 import { itemIcon } from './hud';
@@ -95,6 +96,7 @@ export class ClawMachine {
       const roll = r();
       this.capsules.push({ x: 0.32 + r() * 0.58, y: 0.72 + r() * 0.2, c: roll < 0.08 ? CAPSULE.legendary : roll < 0.35 ? CAPSULE.rare : CAPSULE.common });
     }
+    registerNavLayer({ el: this.root, label: 'claw', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

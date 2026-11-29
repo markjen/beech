@@ -261,6 +261,7 @@ export function guideHtml(now: number): string {
   <li><kbd>1</kbd>–<kbd>5</kbd> pick a tool; <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or the arrow keys pan (or walk in the chair view); <kbd>Q</kbd>/<kbd>E</kbd> turn; <kbd>R</kbd>/<kbd>F</kbd> tilt; <kbd>+</kbd>/<kbd>-</kbd> zoom.</li>
   <li><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Z</kbd> undo, with <kbd>Shift</kbd> (or <kbd>Ctrl</kbd>+<kbd>Y</kbd>) to redo.</li>
   <li><kbd>V</kbd> cycles the view; <kbd>H</kbd> opens or closes the toolbar, like the palm.</li>
+  <li>With a panel open — the shop, the bag, the inbox, settings, the pet builder — the arrow keys move between its buttons, <kbd>Enter</kbd> uses the one you’re on, and <kbd>Esc</kbd> goes back. With nothing open, <kbd>Enter</kbd> opens the toolbar. A TV remote and a controller work the same way: D-pad to move, OK / A to use, Back / B to go back.</li>
 </ul>
 <h3>The toolbar</h3>
 <p>Top to bottom: <b>Inbox</b> (signed-in builds), <b>Hand</b>, <b>Dirt</b> · <b>Bag</b>, <b>Store</b> · <b>View</b>, <b>Manage</b>, then <b>Undo</b> (hold it to redo) and the × that closes the toolbar. Every time the toolbar opens, the hand is picked, so you start out just looking around. On short screens (a phone on its side) the toolbar lies along the bottom instead.</p>

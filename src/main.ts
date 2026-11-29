@@ -75,6 +75,7 @@ import { isSteam, steamBridge, usesHostedClient } from './platform/runtime';
 import { unlockSteamAchievement, updateSteamRichPresence } from './platform/steamFeatures';
 import { canSchedulePetReminders, requestPetReminderPermission, setPetHungerReminder } from './platform/petNotify';
 import { GamepadController } from './input/gamepad';
+import { FocusNavigator } from './input/focusNav';
 import type { BeachFileDialog, BeachFileHost } from './ui/beachFileDialog';
 
 // Unhandled errors + one page-load timing sample go to /api/client-events,
@@ -1287,6 +1288,24 @@ async function boot() {
     },
     () => pickTool(tool),
   );
+
+  // D-pad / keyboard navigation (Android TV remote, Steam controller,
+  // keyboard): arrows move focus, Enter activates, Escape goes back.
+  // Panels register themselves in navLayers at construction; the navigator
+  // always works inside the topmost open layer. Capture phase, so a handled
+  // key never also pans the camera or closes a second layer.
+  const focusNav = new FocusNavigator();
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (focusNav.handleKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    true,
+  );
+
   const moldCastle = (hit: Hit | null) => {
     if (!hit) return;
     const s = toSim(hit);
@@ -1831,9 +1850,13 @@ async function boot() {
 
   const begin = () => {
     audio.start();
+    focusNav.enabled = true;
   };
   const skipIntro = params.has('smoke') || params.has('nointro');
   const start = skipIntro ? null : new StartScreen(uiRoot, begin, isTouch);
+  // while the title card is up, Enter dismisses it (the start screen's own
+  // key handler), not the focus navigator
+  focusNav.enabled = !start?.visible;
 
   const gestures = new Gestures(canvas, cam, {
     tap: dropVisitSnack,
@@ -2139,6 +2162,11 @@ async function boot() {
     },
     toggleView: () => cycleView(),
     toggleSettings: () => sheet.toggleOpen(),
+    navEngaged: () => focusNav.enabled && focusNav.engaged,
+    navMove: (dir) => focusNav.move(dir),
+    navActivate: () => focusNav.activate(),
+    navBack: () => focusNav.back(),
+    navEngage: () => focusNav.engage(),
     interacted: () => {
       if (start?.visible) begin();
       else audio.start();

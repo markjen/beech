@@ -40,6 +40,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'A boardwalk row’s sand now matches the beach’s sand, and the stray grass tufts around the deck are gone.',
       'Your octopus is readable from above now — its eyes sit on top of the mantle and its arms fan out at the waterline, instead of hiding underwater.',
       'The merch store has a whole new lineup — 27 things, from top-view tees to puzzles, with anything showing off beech sold at cost.',
+      'The whole game now works from a keyboard, a TV remote, or a controller: the arrow keys (or D-pad) move between buttons, Enter (or OK) uses the one you’re on, and Escape (or Back) goes back — in the toolbar, the shop, the bag, the inbox, settings, the pet builder and beach management.',
     ],
   },
   {

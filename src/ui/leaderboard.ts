@@ -1,4 +1,5 @@
 import type { Board, BoardEntry } from '../net/account';
+import { registerNavLayer } from '../input/focusNav';
 import { beachById } from '../world/locations';
 
 /** What the leaderboard needs from the app. */
@@ -73,6 +74,7 @@ export class Leaderboard {
     });
     for (const t of this.root.querySelectorAll<HTMLButtonElement>('.board-tabs button'))
       t.addEventListener('click', () => this.show(t.dataset.board as Board));
+    registerNavLayer({ el: this.root, label: 'leaderboard', isOpen: () => this.isOpen, close: () => this.close() });
   }
 
   get isOpen(): boolean {

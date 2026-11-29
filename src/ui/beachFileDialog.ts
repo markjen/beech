@@ -4,6 +4,7 @@
 // src/world/beachFile.ts.
 
 import { isMobileApp, steamBridge } from '../platform/runtime';
+import { registerNavLayer } from '../input/focusNav';
 import { PROFILE, WORLD_SIZE_X } from '../config';
 import { applyRockCover, type PlacedObject } from '../sim/objects';
 import { buildRestProfile, restHeight } from '../sim/profile';
@@ -126,9 +127,8 @@ export class BeachFileDialog {
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.isOpen) this.close();
     });
+    registerNavLayer({ el: this.root, label: 'beach-file', isOpen: () => this.isOpen, close: () => this.close() });
   }
-
-  /** Pick a file and show what it holds. */
   async pick(): Promise<void> {
     const file = await pickFile();
     if (file) await this.show(file.name, await file.text());
