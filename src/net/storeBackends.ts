@@ -14,14 +14,26 @@ import type { Snapshot, SnapshotCache } from './snapshotCache';
 export function beachBackend(account: Account | null, opts: { saveLocal: boolean; fresh?: boolean; snapshots?: SnapshotCache }): StoreBackend {
   const shore = account ? new NeighborApi(account) : null;
   const backend: StoreBackend = {
-    async load(ref) {
+    async load(ref, o) {
       if (ref.id === LOCAL_BEACH) {
         if (!opts.saveLocal || opts.fresh) return null;
         const kept = await loadLocalBeach().catch(() => null);
         return kept ? { location: kept.location, nx: 0, ny: 0, bytes: kept.bytes, updatedAt: kept.savedAt } : null;
       }
       if (!account) return null;
-      if (ref.owned) return account.loadBeach(ref.id);
+      if (ref.owned) {
+        // Never saved, so the server holds no sand for it: a beach row is
+        // created with sand NULL (sign-in makes the home beach, POST
+        // /beaches/mine an extra one), and updated_at stays NULL until the
+        // first save — every sand write sets it (save, copy/restore; the
+        // catch-up sim only writes where sand already exists). Asking for
+        // it anyway is the recurring GET /mine/:id/sand 404 (one per new
+        // user sign-in and per new extra beach), so skip the request and
+        // start it fresh, as the store does after that 404 today. A reload
+        // still fetches: another device may have saved it since.
+        if (ref.updatedAt === null && !o?.reload) return null;
+        return account.loadBeach(ref.id);
+      }
       if (!ref.code || !shore) return null;
       return shore.beachByCode(ref.code);
     },

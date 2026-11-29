@@ -227,14 +227,6 @@ picked up.
 - [ ] **Push follow-ups**: try a real device on each platform once the
   owner setup is done (headless Chromium can't subscribe, so delivery is
   tested against a fake push service only).
-- [ ] **Sand 404 on /api/beaches/mine/<uuid>/sand**: clients request sand
-  state for a beach the server doesn't resolve (6 occurrences in the last
-  24h as of Nov 29, 2026, each a different beach UUID — Nov 28 17:25Z rev
-  00262, Nov 29 01:28Z x2 rev 00264, 02:57Z and 04:53Z rev 00267, 06:42:28Z
-  on current rev 00276-s8w; desktop Chrome, iOS CriOS, Android BeechPush
-  webview — cross-platform, systematic not one-off; 404 so low severity).
-  Likely a stale/deleted/other-user beach ID; investigate and quiet the
-  noise.
 
 ## Ideas
 
@@ -265,6 +257,17 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Sand 404 on /api/beaches/mine/<uuid>/sand** (2026-11-29; PR #248):
+  not a stale/deleted/other-user ID — the beach was owned all along, it
+  just had never been saved: a beach row is created with sand NULL
+  (sign-in makes the home beach, POST /beaches/mine an extra one) and
+  the first load 404s in sendBeach ("no saved beach yet"). The log
+  proves it: two of the 404ing beaches got their first PUT /sand 200s
+  minutes later. Fix is client-side: the backend skips the fetch when
+  the ref says updatedAt is null on a first load (every sand write sets
+  updated_at, so null means no sand yet); reloads still fetch. The
+  server 404 stays: still correct for a genuinely unknown beach.
+  Awaiting outside review.
 - [x] **Walk across to your own beach** (2026-11-29; agent): when the
   view settles on one of your other connected beaches for about a second
   it becomes the live one, with a "Now on …" toast (`LiveAnnouncer` in
