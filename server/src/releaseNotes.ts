@@ -17,9 +17,10 @@ export interface ReleaseNote {
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
     date: '2026-11-29',
-    title: 'beech on X and Instagram',
+    title: 'beech on X and Instagram, and connected sign-ins work again',
     changes: [
       'beech is on X and Instagram now, as @playbeechgames: the links are at the bottom of beech.games, the guide and beechshore.com.',
+      'The connected sign-ins list in the account panel works again — it was showing “could not load connected sign-ins” instead of your Google, Apple and Steam sign-ins, so linking another sign-in from the game didn’t work either.',
     ],
   },
   {
@@ -36,7 +37,6 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'A new sand extension now previews as beach sand right away, instead of showing as pale scenery with dune lips and grass until you save.',
       'A boardwalk row’s sand now matches the beach’s sand, and the stray grass tufts around the deck are gone.',
       'Your octopus is readable from above now — its eyes sit on top of the mantle and its arms fan out at the waterline, instead of hiding underwater.',
-      'The connected sign-ins list in the account panel works again — it was showing “could not load connected sign-ins” instead of your Google, Apple and Steam sign-ins, so linking another sign-in from the game didn’t work either.',
       'The merch store has a whole new lineup — 27 things, from top-view tees to puzzles, with anything showing off beech sold at cost.',
     ],
   },
