@@ -126,8 +126,6 @@ The single list of what's left to do, for the owner and for agents.
 
 ## In progress
 
-- **Reload stale tabs** (agent): keep a save the server refused as out of date (426) on the device, so reloading to pick up the new version doesn't lose unsaved edits.
-
 ## Up next (engineering)
 
 - [x] **Staging e2e smoke fails on every commit since staging-first went live** (2026-11-29): 9 consecutive failures of the Deploy staging workflow's e2e job ("E2E smoke against staging (anonymous play, no sign-in)") — eea0172, 058ab5d, 4d69e5b, ece7d56, e041801, 93042d0, f5d4370, 6ab7ede, 39a3978; no green staging run since the gate went live. The deploy job succeeds each time (staging is up); the smoke can't drive the game at all — dig doesn't change the sand, undo/redo do nothing, V/E/R chair controls dead, rock placement counts wrong — then the script crashes at scripts/smoke.mjs:339 because `window.__beech.info()` is undefined (two runs also had a TypeError reading 'tickMs', two a page.goto timeout). Identical across commits, so this is systematic (smoke vs. staging), not a feature regression. Consequence: the Deploy production gate blocks every prod deploy. Fix is a code/test change: find why the sim/debug hook doesn't answer the smoke's probes on staging. Evidence: Deploy staging runs 46285802100, 46286858731, 46287267383, 46288009757, 46288899639, 46289753119, 46290488109, 46291115446 all failed at the e2e step (plus eea0172); runs 46288636925 and 46287613193 were cancelled by rapid merges, not failures. Production is healthy on the previous build (health 200). 10th failure: Deploy staging run 46311736511 (d0832fe) — PR #251 fixed every gameplay probe (look, dig, undo/redo, build, bulldozer, chair dig/walk, tilt, rock place/undo/redo, phone settings all passed on staging) and the run failed only at the final page-errors check in scripts/smoke.mjs:334 on Google Sign-In noise: two `Failed to load resource … 403` lines plus `[GSI_LOGGER]: The given origin is not allowed for the given client ID` — the staging origin is not an Authorized JavaScript origin on the Google web OAuth client. This PR (smoke-gsi-tolerance) tolerates exactly that pair in the smoke, narrowly (a 403 is excused only when backed by an actual accounts.google.com 403 response). Google sign-in on staging itself is still broken until the owner adds the staging origin to the Google web OAuth client's Authorized JavaScript origins (owner portal step, not something the smoke can do). **Resolved 2026-11-29: Deploy staging run 46313817139 (0cd8493, PR #253) went fully green — first green staging run since the gate went live — and unblocked the Deploy production run 46314112611, which succeeded; prod health 200. The Google-sign-in-on-staging owner step above is still open.**
@@ -642,7 +640,11 @@ picked up.
   on an older build (426 `stale build`, `X-App-Hosted: 1`); packaged apps
   are never refused for their build. The deploy workflow stamps the same
   SHA into the web bundle (`BUILD_ID`) and the server, and the smoke test
-  checks the two agree.
+  checks the two agree. Extended 2026-11-29 (PR #256): a refused save is
+  kept on the device (`src/net/outdatedSaves.ts`) and the next load restores
+  it and saves it again under the new build, and the Reload button saves
+  first — so the reload no longer loses unsaved edits. A kept save is
+  dropped when the server moved on since (another save, or a restore).
 - [x] **One active editor** (2026-11-24): after an older instance overwrote
   Riley's beach over a restore, only one tab/device/app edits at a time.
   A per-user edit token (`edit_sessions`, migration 25), claimed when a
