@@ -29,6 +29,9 @@ The single list of what's left to do, for the owner and for agents.
   Store Connect and the Play Console, the same SKUs in Xsolla's catalog, and
   Steam item ids 1101–1105. Update the store listings' in-app purchase
   wording. Once the new app is live, take the old item products off sale.
+  (Server side done 2026-11-28: the server refuses new real-money purchases
+  of the old item products. Still open: remove them from sale in App Store
+  Connect, the Play Console, and Steam.)
 - [ ] **Watch the trade-in economy**: free claw, vending and dig finds trade
   in at full value (your call, 2026-11-26). Check the `trade_ins` and
   `credit_ledger` totals after the first weeks.
@@ -156,8 +159,8 @@ picked up.
   asked for more sandcastle shapes (Discord #feedback, 2026-11-23);
   Mark (2026-11-24) chose a mini-game instead — let users build and
   customize a detailed sandcastle (towers, walls, moat, decorations)
-  rather than adding more preset shapes. The shop sandcastle ($1.99,
-  legendary) stays as is.
+  rather than adding more preset shapes. The shop sandcastle (20 beech
+  bucks, legendary) stays as is.
 - [ ] **Little figure walking the waterline**: from the footprints
   line (Rose, Discord #feedback 2026-11-23). A small ambient figure
   strolling the waterline in chair view, leaving fading footprints

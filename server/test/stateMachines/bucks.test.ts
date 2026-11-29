@@ -179,10 +179,23 @@ describe('beech bucks: one transition at a time', () => {
     expect(await (await tradeIn(b)).json()).toMatchObject({ credited: 5 });
   });
 
-  it('an old app’s item receipt still grants the thing; its refund takes back the bucks of a trade-in', async () => {
+  it('an old app’s item purchase still refunds: its refund takes back the bucks of a trade-in', async () => {
     const w = await person();
     const token = `t-${++tx}`;
-    expect((await s.post('/store/purchase', w.token, { platform: 'dev', productId: 'item_lighthouse', token })).status).toBe(200);
+    // The old item products are off sale for real money, so no new receipt
+    // for one is accepted; a purchase recorded before the cutoff is still
+    // on the books, and its refund still takes back what was traded in.
+    const [row] = await s.db.query<{ id: string }>(
+      `INSERT INTO purchases (user_id, store, transaction_id, product_id, environment, purchased_at, granted_at)
+       VALUES ($1, 'dev', $2, 'item_lighthouse', 'Dev', $3, $3) RETURNING id`,
+      [w.id, token, s.clock.now],
+    );
+    await s.db.query(
+      `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, purchase_id)
+       VALUES ($1, 'lighthouse', 1, 'shop', $2, $3)`,
+      [w.id, s.clock.now, row.id],
+    );
+    expect((await s.post('/store/purchase', w.token, { platform: 'dev', productId: 'item_lighthouse', token: `t-${++tx}` })).status).toBe(404);
     expect(await (await tradeIn(w, 'lighthouse')).json()).toMatchObject({ credited: 30 });
     await refund(token);
     expect(await balance(w)).toEqual({ bal: 0, debt: 0 });

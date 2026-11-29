@@ -31,8 +31,8 @@ Shoreline  ├──────────────┼───────
   (e.g. only two beaches, which can never form a trio), the section shows
   the pier in the bag and the unlock rule instead of hiding it. Put the
   unlock rule in the player guide.
-- The pier is a shop offer (`item_pier`, **30 beech bucks**, the $2.99
-  tier; see [BEECH_BUCKS.md](BEECH_BUCKS.md)) that adds one `pier` to the
+- The pier is a shop offer (`item_pier`, **30 beech bucks**, the retired
+  $2.99 store tier; see [BEECH_BUCKS.md](BEECH_BUCKS.md)) that adds one `pier` to the
   bag. It's bought like any other offer (`POST /store/buy`, one statement),
   so there is no pending checkout to track: real money only ever buys
   packs. **Buy pier** in the beach list buys it and opens the preview;

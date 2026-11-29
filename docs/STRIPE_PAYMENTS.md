@@ -22,9 +22,9 @@ on small items:
 
 | Product | Price | Stripe 2.9% + $0.30 | Xsolla at 5% |
 |---|---|---|---|
-| Parasol / deckchair | $0.99 | $0.33 (keep $0.66) | $0.05 (keep $0.94) |
-| Extra beach | $2.99 | $0.39 (keep $2.60) | $0.15 (keep $2.84) |
-| Founder's pack | $9.99 | $0.59 (keep $9.40) | $0.50 (keep $9.49) |
+| 10-buck pack | $0.99 | $0.33 (keep $0.66) | $0.05 (keep $0.94) |
+| 33-buck pack | $2.99 | $0.39 (keep $2.60) | $0.15 (keep $2.84) |
+| 130-buck pack | $9.99 | $0.59 (keep $9.40) | $0.50 (keep $9.49) |
 
 Stripe only wins on nothing in this catalog at these prices — it is a
 backup for when Xsolla cannot take payment at all, not a cheaper route.
@@ -200,8 +200,8 @@ payment that still arrives for it is granted, because the player paid.
    (`beech-stripe-game-secret-key`, `beech-stripe-webhook-secret`),
    `STRIPE_SANDBOX` was dropped from `deploy-gcp.yml` and Xsolla was
    switched off there (its sandbox token error 0401-2000 is still open
-   with partner support). Remaining: buy the $0.99 parasol with a real
-   card, refund it, and check it leaves the bag. Going live means
+   with partner support). Remaining: buy the $0.99 pack with a real
+   card, refund it, and check the bucks leave the balance. Going live means
    owning tax/VAT, PCI scope and chargebacks — see "The tradeoff"
    above. (Do not point the game at `beech-stripe-secret-key` for the
    live key: the merch store already mounts it, and the two checkouts

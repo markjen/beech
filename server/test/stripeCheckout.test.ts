@@ -185,8 +185,8 @@ describe('stripe checkout', () => {
     const p = await signIn('stripe-buyer-1');
     expect((await req('/store/stripe-checkout', json('POST', { productId: 'bucks_30' }))).status).toBe(401);
     expect((await req('/store/stripe-checkout', json('POST', { productId: 'nope' }), p.token)).status).toBe(404);
-    // a code on something that is not a pack is refused before paying
-    expect((await req('/store/stripe-checkout', json('POST', { productId: 'beach_1', promoCode: 'PACKPLUS' }), p.token)).status).toBe(400);
+    // a legacy item product is not sold for real money at all, code or no code
+    expect((await req('/store/stripe-checkout', json('POST', { productId: 'beach_1', promoCode: 'PACKPLUS' }), p.token)).status).toBe(404);
     sessionCalls = [];
     const o = await checkout(p.token);
     expect(o.url).toBe(`https://checkout.stripe.test/pay/cs_test_${o.order}`);

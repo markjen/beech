@@ -6,10 +6,16 @@
 // pack's grant is the pseudo-item `bucks`, which goes to the balance, not
 // the bag.
 //
-// The old app versions in the stores still sell PRODUCTS for real money
-// (`usd`, the price tier set in the stores): their receipts keep granting
-// the things, until those products are taken off sale. The pricing plan is
-// docs/PRICING.md.
+// The legacy entries below (the Founder's pack, extra beaches, single items,
+// snack packs, the pier and the pets) stay in PRODUCTS as the beech-bucks
+// catalog: they are what the shop sells for bucks, what "buy what's missing"
+// suggests, and what sets trade-in values. They are NOT for sale for real
+// money anywhere: `realMoneyProductById` only ever returns a pack, so no
+// store checkout (Apple, Google, Steam, Xsolla, Stripe) can start one, and
+// their old Steam item ids (1001–1018) are retired — Steam item defs
+// 1001–1018 must not be created (docs/STEAM.md). Old receipts still verify
+// (`storeProductById` resolves the old ids), and refunds still revoke what
+// they granted. The pricing plan is docs/PRICING.md.
 //
 // Item ids must exist in the app's catalog (src/world/items.ts, or EXTRAS
 // for an extra beach); tests/items.test.ts keeps the two in step.
@@ -19,7 +25,7 @@ import { SECTIONS, SECTIONS_ON_SALE, SECTION_BUCKS } from './sections.js';
 
 export interface Product {
   id: string;
-  /** stable integer itemid sent to Steam ISteamMicroTxn/InitTxn (packs, and the old item products) */
+  /** stable integer itemid sent to Steam ISteamMicroTxn/InitTxn (packs only now; the old item products' Steam ids 1001–1018 are retired) */
   steamItemId?: number;
   /**
    * sold only for beech bucks: not in any store, Steam or web checkout, and not
@@ -29,7 +35,7 @@ export interface Product {
   name: string;
   /** what you get */
   grants: { item: string; quantity: number }[];
-  /** US price tier (USD) to set in the stores: a pack's price, or an old app's price for an offer */
+  /** US price tier (USD): a pack's price. A legacy entry's usd is its retired store price, kept for records and admin display — it is not sold for real money anywhere. */
   usd: number;
   /** price in beech bucks (offers; a pack: how many it gives) */
   bucks: number;
@@ -44,7 +50,6 @@ export interface Product {
 export const PRODUCTS: Product[] = [
   {
     id: 'pack_founder',
-    steamItemId: 1001,
     name: "Founder's pack",
     grants: [
       { item: 'beach', quantity: 2 },
@@ -58,22 +63,22 @@ export const PRODUCTS: Product[] = [
     blurb: 'Two extra beaches, a lighthouse, a beach hut, a parasol and two tiki torches',
     featured: true,
   },
-  { id: 'beach_1', steamItemId: 1002, name: 'Extra beach', grants: [{ item: 'beach', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A whole new beach of your own, anywhere on the shore' },
-  { id: 'beach_3', steamItemId: 1003, name: 'Three extra beaches', grants: [{ item: 'beach', quantity: 3 }], usd: 6.99, bucks: 70, blurb: 'Three new beaches (save 22%)' },
-  { id: 'item_lighthouse', steamItemId: 1004, name: 'Lighthouse', grants: [{ item: 'lighthouse', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A striped lighthouse whose lamp shines at night' },
-  { id: 'item_beachhut', steamItemId: 1005, name: 'Beach hut', grants: [{ item: 'beachhut', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A painted hut on stilts' },
-  { id: 'item_sandcastle', steamItemId: 1006, name: 'Sandcastle', grants: [{ item: 'sandcastle', quantity: 1 }], usd: 1.99, bucks: 20, blurb: 'Turrets, battlements and a flag' },
-  { id: 'item_surfboard', steamItemId: 1007, name: 'Surfboard', grants: [{ item: 'surfboard', quantity: 1 }], usd: 1.49, bucks: 15, blurb: 'Stuck upright in the sand' },
-  { id: 'item_tikitorch', steamItemId: 1008, name: 'Tiki torches', grants: [{ item: 'tikitorch', quantity: 2 }], usd: 1.49, bucks: 15, blurb: 'A pair, with flames that flicker' },
-  { id: 'item_parasol', steamItemId: 1009, name: 'Parasol', grants: [{ item: 'parasol', quantity: 1 }], usd: 0.99, bucks: 10, blurb: 'Red and white stripes' },
-  { id: 'item_deckchair', steamItemId: 1010, name: 'Deckchair', grants: [{ item: 'deckchair', quantity: 1 }], usd: 0.99, bucks: 10, blurb: 'Striped canvas, facing the sea' },
-  { id: 'item_palmtree', steamItemId: 1011, name: 'Palm tree', grants: [{ item: 'palmtree', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A tall palm with spreading fronds' },
-  { id: 'item_lifeguardtower', steamItemId: 1012, name: 'Lifeguard tower', grants: [{ item: 'lifeguardtower', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A tower, a cabin and a ramp, watching over the beach' },
-  { id: 'item_bonfire', steamItemId: 1013, name: 'Bonfire', grants: [{ item: 'bonfire', quantity: 1 }], usd: 1.49, bucks: 15, blurb: 'Stones, logs and a flickering flame' },
-  { id: 'item_hammock', steamItemId: 1014, name: 'Hammock', grants: [{ item: 'hammock', quantity: 1 }], usd: 1.49, bucks: 15, blurb: 'Two posts and a slung cloth, made for naps' },
-  { id: 'item_towel', steamItemId: 1015, name: 'Beach towel', grants: [{ item: 'towel', quantity: 1 }], usd: 0.99, bucks: 10, blurb: 'Striped, lying flat on the sand' },
-  { id: 'food_pack_10', steamItemId: 1016, name: 'Beach snacks (10)', grants: [{ item: 'crab-treat', quantity: 10 }], usd: 0.99, bucks: 10, blurb: 'Ten treats to attract and feed beach animals' },
-  { id: 'food_pack_35', steamItemId: 1017, name: 'Beach snacks (35)', grants: [{ item: 'crab-treat', quantity: 35 }], usd: 2.99, bucks: 30, blurb: 'Thirty-five treats to attract and feed beach animals' },
+  { id: 'beach_1', name: 'Extra beach', grants: [{ item: 'beach', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A whole new beach of your own, anywhere on the shore' },
+  { id: 'beach_3', name: 'Three extra beaches', grants: [{ item: 'beach', quantity: 3 }], usd: 6.99, bucks: 70, blurb: 'Three new beaches (save 22%)' },
+  { id: 'item_lighthouse', name: 'Lighthouse', grants: [{ item: 'lighthouse', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A striped lighthouse whose lamp shines at night' },
+  { id: 'item_beachhut', name: 'Beach hut', grants: [{ item: 'beachhut', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A painted hut on stilts' },
+  { id: 'item_sandcastle', name: 'Sandcastle', grants: [{ item: 'sandcastle', quantity: 1 }], usd: 1.99, bucks: 20, blurb: 'Turrets, battlements and a flag' },
+  { id: 'item_surfboard', name: 'Surfboard', grants: [{ item: 'surfboard', quantity: 1 }], usd: 1.49, bucks: 15, blurb: 'Stuck upright in the sand' },
+  { id: 'item_tikitorch', name: 'Tiki torches', grants: [{ item: 'tikitorch', quantity: 2 }], usd: 1.49, bucks: 15, blurb: 'A pair, with flames that flicker' },
+  { id: 'item_parasol', name: 'Parasol', grants: [{ item: 'parasol', quantity: 1 }], usd: 0.99, bucks: 10, blurb: 'Red and white stripes' },
+  { id: 'item_deckchair', name: 'Deckchair', grants: [{ item: 'deckchair', quantity: 1 }], usd: 0.99, bucks: 10, blurb: 'Striped canvas, facing the sea' },
+  { id: 'item_palmtree', name: 'Palm tree', grants: [{ item: 'palmtree', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A tall palm with spreading fronds' },
+  { id: 'item_lifeguardtower', name: 'Lifeguard tower', grants: [{ item: 'lifeguardtower', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A tower, a cabin and a ramp, watching over the beach' },
+  { id: 'item_bonfire', name: 'Bonfire', grants: [{ item: 'bonfire', quantity: 1 }], usd: 1.49, bucks: 15, blurb: 'Stones, logs and a flickering flame' },
+  { id: 'item_hammock', name: 'Hammock', grants: [{ item: 'hammock', quantity: 1 }], usd: 1.49, bucks: 15, blurb: 'Two posts and a slung cloth, made for naps' },
+  { id: 'item_towel', name: 'Beach towel', grants: [{ item: 'towel', quantity: 1 }], usd: 0.99, bucks: 10, blurb: 'Striped, lying flat on the sand' },
+  { id: 'food_pack_10', name: 'Beach snacks (10)', grants: [{ item: 'crab-treat', quantity: 10 }], usd: 0.99, bucks: 10, blurb: 'Ten treats to attract and feed beach animals' },
+  { id: 'food_pack_35', name: 'Beach snacks (35)', grants: [{ item: 'crab-treat', quantity: 35 }], usd: 2.99, bucks: 30, blurb: 'Thirty-five treats to attract and feed beach animals' },
   { id: 'item_pier', bucksOnly: true, name: 'Pier', grants: [{ item: 'pier', quantity: 1 }], usd: 2.99, bucks: 30, blurb: 'A timber pier out over the water, for the middle of three of your beaches side by side' },
   // inland beach sections (docs/INLAND_SECTIONS.md): one product per type,
   // beech bucks only, all SECTION_BUCKS. Only SECTIONS_ON_SALE are sold for
@@ -83,13 +88,13 @@ export const PRODUCTS: Product[] = [
     return { id: `item_${s.id.replace('-', '_')}`, bucksOnly: true, name: s.name, grants: [{ item: s.id, quantity: 1 }], usd: SECTION_BUCKS / 10, bucks: SECTION_BUCKS, blurb: s.blurb, ...(onSale ? {} : { offSale: true }) };
   }),
   // pets: one product per species, priced from the pet table (docs/PETS.md).
-  // Beech bucks only; the crab keeps its old store listing for old app versions.
+  // Beech bucks only — no pet has a store item (the crab's old Steam id is retired).
   ...PETS.map((p): Product => ({
     id: p.product,
-    ...(p.legacySteamItemId ? { steamItemId: p.legacySteamItemId } : { bucksOnly: true }),
+    bucksOnly: true,
     name: `Pet ${p.name.toLowerCase()}`,
     grants: [{ item: p.item, quantity: 1 }],
-    usd: p.legacySteamItemId ? 1.99 : p.bucks / 10,
+    usd: p.bucks / 10,
     bucks: p.bucks,
     blurb: p.blurb,
   })),
@@ -113,13 +118,10 @@ export const PACKS: Product[] = [
   { id: 'bucks_200', steamItemId: 1105, name: '280 beech bucks', grants: [{ item: 'bucks', quantity: 280 }], usd: 19.99, bucks: 280, blurb: 'For a stretch of shore — plus 80 free, the best value per buck', featured: true },
 ];
 export const packById = (id: string): Product | undefined => PACKS.find((p) => p.id === id);
-/** What a real-money receipt can be for: a pack, or (from an old app version) an offer. */
+/** What a real-money receipt can be for: a pack, or (from an old app version) an offer. Old receipts still verify; nothing new can be bought for real money except a pack. */
 export const storeProductById = (id: string): Product | undefined => packById(id) ?? productById(id);
-/** What real money can start a purchase of (stores, Steam, card): packs, and the old item products. */
-export const realMoneyProductById = (id: string): Product | undefined => {
-  const p = storeProductById(id);
-  return p && !p.bucksOnly ? p : undefined;
-};
+/** What real money can start a purchase of (stores, Steam, card): packs only. The legacy item products are beech-bucks offers, never a real-money purchase. */
+export const realMoneyProductById = (id: string): Product | undefined => packById(id);
 /** beech bucks a real-money product gives (0 for an old app's offer, which gives things) */
 export const bucksIn = (p: Product): number => p.grants.filter((g) => g.item === 'bucks').reduce((t, g) => t + g.quantity, 0);
 

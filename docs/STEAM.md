@@ -58,8 +58,11 @@ Linking used to refuse any account that already had saved data (409). It now mer
 
 ## Monetization: Steam Microtransactions (S3)
 
-- **Model:** Free-to-Play on Steam with all 10 consumable products (`$0.99`–`$9.99`) from `server/src/products.ts` sold via Steam Wallet (`ISteamMicroTxn`). All prices clear Valve's ~$0.49 minimum transaction threshold. Valve takes 30%.
-- **Optional DLC:** `pack_founder` (`$9.99`) can also be listed as a one-time Steam DLC for store-page visibility once the store page is live.
+- **Model:** Free-to-Play on Steam with the 5 beech-bucks pack products
+  (`bucks_10` … `bucks_200`, `$0.99`–`$19.99`) from `server/src/products.ts`
+  sold via Steam Wallet (`ISteamMicroTxn`). All prices clear Valve's ~$0.49
+  minimum transaction threshold. Valve takes 30%. The old item products
+  are off sale for real money and must not be created as Steam items.
 - **Claw & vending machines:** Remain 100% free (no paid random draws).
 - **Flow:**
   1. `POST /api/store/steam/init { productId }` creates a `steam_orders` row (`BIGSERIAL` numeric `order_id`, migration 19) and calls `ISteamMicroTxn/InitTxn/v3` (or `ISteamMicroTxnSandbox/InitTxn/v3` when `STEAM_SANDBOX=1`).
@@ -106,28 +109,19 @@ Required 2024+ Steam graphical asset sizes (older dimensions are rejected):
 - Submit final build for Valve Build Review (3–5 days), disable `STEAM_SANDBOX`, promote `staging` → `default`, and launch.
 
 **Steamworks Partner portal — owner steps (Mark; cannot be done from the repo):**
-- Create the `ISteamMicroTxn` item definitions for the `steamItemId`s in `server/src/products.ts`, with prices matching the `usd` column exactly (Steam rejects a purchase whose price doesn't match the definition):
+- Create the `ISteamMicroTxn` item definitions for the packs only, with
+  prices matching the `usd` column exactly (Steam rejects a purchase whose
+  price doesn't match the definition). The old item definitions
+  (`steamItemId` 1001–1018: founder's pack, beaches, items, snacks, pet
+  crab) are retired — do not create them:
 
   | `steamItemId` | Product | Price (USD) |
   |---:|---|---:|
-  | 1001 | Founder's pack | 9.99 |
-  | 1002 | Extra beach | 2.99 |
-  | 1003 | Three extra beaches | 6.99 |
-  | 1004 | Lighthouse | 2.99 |
-  | 1005 | Beach hut | 2.99 |
-  | 1006 | Sandcastle | 1.99 |
-  | 1007 | Surfboard | 1.49 |
-  | 1008 | Tiki torches | 1.49 |
-  | 1009 | Parasol | 0.99 |
-  | 1010 | Deckchair | 0.99 |
-  | 1011 | Palm tree | 2.99 |
-  | 1012 | Lifeguard tower | 2.99 |
-  | 1013 | Bonfire | 1.49 |
-  | 1014 | Hammock | 1.49 |
-  | 1015 | Beach towel | 0.99 |
-  | 1016 | Beach snacks (10) | 0.99 |
-  | 1017 | Beach snacks (35) | 2.99 |
-  | 1018 | Pet sand crab | 1.99 |
+  | 1101 | 10 beech bucks | 0.99 |
+  | 1102 | 33 beech bucks | 2.99 |
+  | 1103 | 60 beech bucks | 4.99 |
+  | 1104 | 130 beech bucks | 9.99 |
+  | 1105 | 280 beech bucks | 19.99 |
 
 - Create the 10 achievement definitions (IDs in `src/platform/steamFeatures.ts`, S4): `FIRST_DIG`, `BURIED_FIND`, `CHAIR_VIEW`, `NIGHT_BEACH`, `WALK_SHORE`, `FIRST_NEIGHBOR`, `CLAW_WIN`, `VENDING_PULL`, `CHECKPOINT_SAVED`, `FIVE_BEACHES`.
 - Create the Rich Presence `#Status_*` display tokens matching the presence strings in S4.

@@ -3061,8 +3061,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // the app ties each purchase to the account that made it
     if (v!.account && v!.account !== me) fail(403, 'that purchase belongs to another account');
     const now = clock();
-    // Record it once, then grant (a pack's beech bucks, or an old app's
-    // things) and any creator credit in the same transaction.
+    // Record it once, then grant a pack's beech bucks (and any creator
+    // credit) in the same transaction. (grantPurchase still knows how to
+    // grant an old app's things, for purchase rows recorded before the
+    // legacy products came off sale — see the notification handlers below.)
     const { rows, promo, refunded } = await db.withTransaction(async (tx) => {
       // a refund notification may have come first (specs/tla/ShopOrders.tla, NRecord)
       await lockStoreTransaction(tx, v.store, v.transactionId);
@@ -3252,8 +3254,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       if (!packById(productId ?? '')) fail(400, 'only sand-dollar packs are sold here');
       returnUrl = mount === 'game' ? new URL('/shore/account', cfg.xsolla?.returnUrl ?? 'https://play.beech.games/').toString() : `${(cfg.shoreUrl ?? 'https://beechshore.com').replace(/\/$/, '')}/account`;
     }
-    // the web sells beech-buck packs (docs/BEECH_BUCKS.md); item products stay
-    // accepted for a page loaded before the beech-bucks release
+    // the web sells beech-buck packs (docs/BEECH_BUCKS.md); a page loaded
+    // before the beech-bucks release that still offers an item product gets
+    // a 404 for it now — real money buys packs only
     const product = realMoneyProductById(productId ?? '');
     if (!product) fail(404, 'no such product');
     if (rawCountry !== undefined && (typeof rawCountry !== 'string' || !/^[A-Za-z]{2}$/.test(rawCountry))) {
@@ -3583,8 +3586,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const me = c.get('user').id;
     if (!checkoutLimiter(me)) return c.json({ error: 'slow down' }, 429);
     const { productId } = await body<{ productId?: string }>(c);
-    // Steam sells beech-buck packs (docs/BEECH_BUCKS.md); the item products stay
-    // on sale here for the Steam builds already out (PR #118 review)
+    // Steam sells beech-buck packs (docs/BEECH_BUCKS.md); the old item
+    // products are off sale for real money, so they 404 here now
     const product = realMoneyProductById(productId ?? '');
     if (!product) fail(404, 'no such product');
 

@@ -17,13 +17,13 @@ like the other things in your bag.
    befriending is quick: 5 to 20 snacks. Checked by tests on both sides so a
    future price change can't break it.
 4. **Beech bucks only.** Pets are offers in the beech-bucks shop
-   (`/store/catalog`), bought on every platform with beech bucks. New pet
-   products have no App Store, Play, Steam or Xsolla item: `bucksOnly` keeps
+   (`/store/catalog`), bought on every platform with beech bucks. No pet
+   has an App Store, Play, Steam or Xsolla listing: `bucksOnly` keeps
    them out of `/store/products` and refuses them at `/store/purchase`,
-   `/store/web-checkout` and `/store/steam/init`. Only `pet_crab` keeps its
-   old listing, for the app versions already in the stores, until those
-   listings come off sale. The pier (`item_pier`) is `bucksOnly` too: it
-   never had a store item, so the Steam id it was given is dropped.
+   `/store/web-checkout` and `/store/steam/init`. The crab's old listing
+   came off sale with the rest on 2026-11-28. The pier (`item_pier`) is
+   `bucksOnly` too: it never had a store item, so the Steam id it was
+   given is dropped.
 5. **Pets are items.** A pet you own is on one of your beaches or in your bag.
    Pick it up on the beach (long-press) to carry it to a new spot, or put it
    in your bag; place it from the bag on any of your beaches with no pet.

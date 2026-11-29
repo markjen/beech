@@ -379,14 +379,15 @@ describe('the shop', () => {
 
   it('lists and grants each new shop centrepiece at its catalog price', async () => {
     const shopper = await signIn('Shopper');
-    const { products } = (await (await req('/store/products')).json()) as { products: { id: string; usd: number; grants: unknown[] }[] };
-    const prices = { palmtree: 2.99, lifeguardtower: 2.99, bonfire: 1.49, hammock: 1.49, towel: 0.99 };
-    for (const [item, usd] of Object.entries(prices)) {
+    await db.query('UPDATE users SET credit_cents = 10000 WHERE id = $1', [shopper.user.id]);
+    const { offers } = (await (await req('/store/catalog')).json()) as { offers: { id: string; bucks: number; grants: unknown[] }[] };
+    const prices = { palmtree: 30, lifeguardtower: 30, bonfire: 15, hammock: 15, towel: 10 };
+    for (const [item, bucks] of Object.entries(prices)) {
       const productId = `item_${item}`;
-      expect(products.find((p) => p.id === productId)).toMatchObject({ usd, grants: [{ item, quantity: 1 }] });
-      const response = await buy(shopper.token, { platform: 'dev', productId, token: `centrepiece-${item}` });
+      expect(offers.find((p) => p.id === productId)).toMatchObject({ bucks, grants: [{ item, quantity: 1 }] });
+      const response = await req('/store/credit-purchase', json('POST', { productId }), shopper.token);
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ already: false, product: productId });
+      expect(await response.json()).toMatchObject({ product: productId });
     }
     expect(await owned(shopper.token)).toEqual({ palmtree: 1, lifeguardtower: 1, bonfire: 1, hammock: 1, towel: 1 });
   });
@@ -394,47 +395,46 @@ describe('the shop', () => {
   it('grants a checked purchase once, ties it to its account, and takes it back on a refund', async () => {
     const hal = await signIn('Hal');
     const ivy = await signIn('Ivy');
+    const balance = async (t: string) => ((await (await req('/credit', {}, t)).json()) as { bucks: number }).bucks;
     const tx = (id: string, extra: Record<string, unknown> = {}) =>
-      JSON.stringify({ transactionId: id, productId: 'pack_founder', environment: 'Sandbox', purchasedAt: 1, account: hal.user.id, ...extra });
-    // a founder's pack on iOS: two beaches and four things
-    const r1 = await buy(hal.token, { platform: 'ios', productId: 'pack_founder', jws: tx('A-1') });
+      JSON.stringify({ transactionId: id, productId: 'bucks_100', environment: 'Sandbox', purchasedAt: 1, account: hal.user.id, ...extra });
+    // a beech-buck pack on iOS: 130 bucks to the balance
+    const r1 = await buy(hal.token, { platform: 'ios', productId: 'bucks_100', jws: tx('A-1') });
     expect(r1.status).toBe(200);
-    expect(await r1.json()).toMatchObject({ already: false, product: 'pack_founder' });
-    expect(await owned(hal.token)).toMatchObject({ beach: 2, lighthouse: 1, beachhut: 1, parasol: 1, tikitorch: 2 });
-    expect(((await (await req('/beaches/mine', {}, hal.token)).json()) as { allowance: number }).allowance).toBe(3);
+    expect(await r1.json()).toMatchObject({ already: false, product: 'bucks_100' });
+    expect(await balance(hal.token)).toBe(130);
     // the same purchase again (an app retry): fine, nothing extra
-    const r2 = await buy(hal.token, { platform: 'ios', productId: 'pack_founder', jws: tx('A-1') });
+    const r2 = await buy(hal.token, { platform: 'ios', productId: 'bucks_100', jws: tx('A-1') });
     expect(await r2.json()).toMatchObject({ already: true });
-    expect((await owned(hal.token)).beach).toBe(2);
+    expect(await balance(hal.token)).toBe(130);
     // someone else can't use Hal's receipt
-    expect((await buy(ivy.token, { platform: 'ios', productId: 'pack_founder', jws: tx('A-1', { account: undefined }) })).status).toBe(409);
-    expect((await buy(ivy.token, { platform: 'ios', productId: 'pack_founder', jws: tx('A-2') })).status).toBe(403); // tied to Hal
-    // the store didn't confirm it; wrong product; unknown product
-    expect((await buy(hal.token, { platform: 'ios', productId: 'pack_founder', jws: tx('A-3', { bad: true }) })).status).toBe(402);
-    expect((await buy(hal.token, { platform: 'ios', productId: 'beach_1', jws: tx('A-4') })).status).toBe(400);
+    expect((await buy(ivy.token, { platform: 'ios', productId: 'bucks_100', jws: tx('A-1', { account: undefined }) })).status).toBe(409);
+    expect((await buy(ivy.token, { platform: 'ios', productId: 'bucks_100', jws: tx('A-2') })).status).toBe(403); // tied to Hal
+    // the store didn't confirm it; an old item product is not for sale; unknown product
+    expect((await buy(hal.token, { platform: 'ios', productId: 'bucks_100', jws: tx('A-3', { bad: true }) })).status).toBe(402);
+    expect((await buy(hal.token, { platform: 'ios', productId: 'beach_1', jws: tx('A-4') })).status).toBe(404);
     expect((await buy(hal.token, { platform: 'ios', productId: 'nope', jws: tx('A-5') })).status).toBe(404);
-    expect((await buy(hal.token, { platform: 'ios', productId: 'beach_1' })).status).toBe(400);
-    expect((await req('/store/purchase', json('POST', { platform: 'ios', productId: 'beach_1', jws: tx('A-6') }))).status).toBe(401);
+    expect((await buy(hal.token, { platform: 'ios', productId: 'beach_1' })).status).toBe(404);
+    expect((await req('/store/purchase', json('POST', { platform: 'ios', productId: 'bucks_100', jws: tx('A-6') }))).status).toBe(401);
 
-    // Google: a single beach
-    const g = await buy(hal.token, { platform: 'android', productId: 'beach_1', token: JSON.stringify({ transactionId: 'GPA.1', environment: 'Test', purchasedAt: 2 }) });
+    // Google: a smaller pack
+    const g = await buy(hal.token, { platform: 'android', productId: 'bucks_30', token: JSON.stringify({ transactionId: 'GPA.1', environment: 'Test', purchasedAt: 2 }) });
     expect(g.status).toBe(200);
-    expect((await owned(hal.token)).beach).toBe(3);
+    expect(await balance(hal.token)).toBe(163);
 
-    // refunds: Apple notification for the pack, Google push for the beach
+    // refunds: Apple notification for the pack, Google push for the other
     expect((await req('/store/apple/notifications', json('POST', { signedPayload: JSON.stringify({ refund: 'A-1' }) }))).status).toBe(200);
-    expect(await owned(hal.token)).toEqual({ beach: 1 });
+    expect(await balance(hal.token)).toBe(33);
     expect((await req('/store/google/rtdn', json('POST', { order: 'GPA.1' }))).status).toBe(401); // not from Google
     expect((await req('/store/google/rtdn', { ...json('POST', { order: 'GPA.1' }), headers: { 'Content-Type': 'application/json', Authorization: 'Bearer from-google' } })).status).toBe(204);
-    expect(await owned(hal.token)).toEqual({});
-    expect(((await (await req('/beaches/mine', {}, hal.token)).json()) as { allowance: number }).allowance).toBe(1);
+    expect(await balance(hal.token)).toBe(0);
   });
 
   it('a pretend store only in development', async () => {
     const jo = await signIn('Jo');
-    const r = await buy(jo.token, { platform: 'dev', productId: 'item_parasol', token: 'dev-1' });
+    const r = await buy(jo.token, { platform: 'dev', productId: 'bucks_10', token: 'dev-1' });
     expect(r.status).toBe(200);
-    expect((await owned(jo.token)).parasol).toBe(1);
+    expect(((await (await req('/credit', {}, jo.token)).json()) as { bucks: number }).bucks).toBe(10);
   });
 });
 
