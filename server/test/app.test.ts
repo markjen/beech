@@ -775,6 +775,26 @@ describe('vending machine', () => {
     }
   });
 
+  it('a dev grant of a one-of-a-kind item taken by someone else is refused, not crashed on', async () => {
+    // a dev grant claims the item too, so a later draw can't claim it for
+    // someone else and then crash on the inventory index (migration 51)
+    await db.query("DELETE FROM unique_items WHERE item_id = 'nautilus'");
+    await db.query("DELETE FROM inventory WHERE item_id = 'nautilus'");
+    try {
+      const dee = await signIn('Dee');
+      expect((await req('/dev/grant', json('POST', { item: 'nautilus' }), dee.token)).status).toBe(204);
+      const inv = ((await (await req('/inventory', {}, dee.token)).json()) as { items: { item: string; foundBy?: string }[] }).items;
+      expect(inv.find((i) => i.item === 'nautilus')?.foundBy).toBe('Dee');
+      const dan = await signIn('Dan');
+      const refused = await req('/dev/grant', json('POST', { item: 'nautilus' }), dan.token);
+      expect(refused.status).toBe(409);
+      expect(((await refused.json()) as { error: string }).error).toMatch(/already owns/);
+    } finally {
+      await db.query("DELETE FROM unique_items WHERE item_id = 'nautilus'");
+      await db.query("DELETE FROM inventory WHERE item_id = 'nautilus'");
+    }
+  });
+
   it('a ball from the vending machine does not spend the claw’s free go', async () => {
     const uma = await signIn('Uma');
     expect((await req('/pulls/vending', { method: 'POST' }, uma.token)).status).toBe(200);

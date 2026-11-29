@@ -374,7 +374,7 @@ player pulls from two devices, a second from one.
 
 | Action | Route | Code |
 | --- | --- | --- |
-| `FreeDraw` | `POST /pulls/:pool` | reads `pull_state.count` (and the claw's history for the starter gifts), then draws; a unique is claimed first (`claimUnique`: `INSERT … ON CONFLICT DO UPDATE … WHERE owner_id IS NULL`, else a rare) |
+| `FreeDraw` | `POST /pulls/:pool` | reads `pull_state.count` (and the claw's history for the starter gifts), then draws; a unique is claimed first (`claimUnique`: `INSERT … ON CONFLICT DO UPDATE … WHERE owner_id IS NULL`, else a rare) — on either machine, so a pool that gains a unique item can't duplicate-grant it; a partial unique index on `inventory` (migration 51) refuses a second live row outright |
 | `FreeClaim` | the same | one statement: `UPDATE pull_state … WHERE next_at <= now AND count = $seen`, the pull log and the grant in its `WITH` |
 | `PaidDraw`, `PaidClaim` | `POST /pulls/:pool/paid` | the same draw (no starters); `claimPaidPull`: one statement, `UPDATE users … WHERE credit_cents >= price`, the ledger, the log and the grant |
 | `Release` | both | a claim that lost (or threw) lets its unique go: `… WHERE owner_id = me AND found_at = now` |

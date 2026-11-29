@@ -147,14 +147,14 @@ describe('catch-up on read', () => {
     expect(castleTop(b.bytes)).toBe(500);
   });
 
-  it('two days later: the sea has worn the castle down, taken the owned nautilus and washed things up', async () => {
+  it('two days later: the sea has worn the castle down, taken the owned starfish and washed things up', async () => {
     const { token, user } = await signIn('Ben');
-    await req(app, '/dev/grant', json('POST', { item: 'nautilus' }), token);
+    await req(app, '/dev/grant', json('POST', { item: 'starfish' }), token);
     const start = beach([
-      { id: 1, kind: 'nautilus', item: 'nautilus', x: 20, y: 12 }, // under water
+      { id: 1, kind: 'starfish', item: 'starfish', x: 20, y: 12 }, // under water
       { id: 2, kind: 'flag', item: 'flag', x: 6, y: 30 }, // high and dry
     ]);
-    expect((await save(token, start, { nautilus: 1 })).status).toBe(200);
+    expect((await save(token, start, { starfish: 1 })).status).toBe(200);
     const saved = await load(token);
     t += 2 * 24 * H;
     // a neighbor's or visitor's read catches it up too; here the owner's
@@ -164,13 +164,13 @@ describe('catch-up on read', () => {
     expect(b.simulatedUntil).toBe(t);
     expect(castleTop(b.bytes)).toBeLessThan(250);
     const objs = objectsOf(b.bytes);
-    expect(objs.some((o) => o.item === 'nautilus')).toBe(false);
+    expect(objs.some((o) => o.item === 'starfish')).toBe(false);
     expect(objs.some((o) => o.item === 'flag')).toBe(true);
     expect(objs.some((o) => o.wild)).toBe(true);
-    // the server's own count: no nautilus placed any more (it's back in the bag)
+    // the server's own count: no starfish placed any more (it's back in the bag)
     const row = (await db.query<{ items: Record<string, number> | string }>('SELECT items FROM beach WHERE id = $1', [user.id]))[0];
     const items = typeof row.items === 'string' ? JSON.parse(row.items) : row.items;
-    expect(items.nautilus ?? 0).toBe(0);
+    expect(items.starfish ?? 0).toBe(0);
     // what happened, for "while you were away"
     const ev = await events(user.id);
     expect(ev.length).toBe(1);
@@ -186,7 +186,7 @@ describe('catch-up on read', () => {
     };
     const tide = list.checkpoints.find((c) => c.kind === 'tide')!;
     expect(tide.name).toBe('Before the tide');
-    expect(tide.items).toEqual({ nautilus: 1 });
+    expect(tide.items).toEqual({ starfish: 1 });
     expect(tide.id).toBe(ev[0].checkpoint);
     expect(list.named).toBe(0);
     expect(list.bytesUsed).toBe(0);
@@ -194,7 +194,7 @@ describe('catch-up on read', () => {
     const again = await load(token);
     expect(again.version).toBe(b.version);
     // a device still holding the old sand can't save it back over the sea's work
-    expect((await save(token, start, { nautilus: 1 }, saved.epoch)).status).toBe(409);
+    expect((await save(token, start, { starfish: 1 }, saved.epoch)).status).toBe(409);
     // the next long gap replaces the one "Before the tide", it doesn't add another
     t += 2 * 24 * H;
     await load(token);
@@ -276,6 +276,9 @@ describe('config', () => {
 });
 
 describe('while you were away', () => {
+  // the placed item here is a starfish, not the nautilus: a one-of-a-kind
+  // item has one owner in the whole game (migration 51), so three tests in
+  // one database can't each hold one. The tide doesn't care which it is.
   const away = async (tok: string) =>
     ((await (await req(app, '/beach/away', {}, tok)).json()) as {
       away: { from: number; to: number; highTides: number; lost: number; broughtIn: number; checkpoint: string | null } | null;
@@ -283,8 +286,8 @@ describe('while you were away', () => {
 
   it('sums what the sea did since you last looked, once, with the "Before the tide" to put back', async () => {
     const { token, user } = await signIn('Hal');
-    await req(app, '/dev/grant', json('POST', { item: 'nautilus' }), token);
-    await save(token, beach([{ id: 1, kind: 'nautilus', item: 'nautilus', x: 20, y: 12 }]), { nautilus: 1 });
+    await req(app, '/dev/grant', json('POST', { item: 'starfish' }), token);
+    await save(token, beach([{ id: 1, kind: 'starfish', item: 'starfish', x: 20, y: 12 }]), { starfish: 1 });
     expect(await away(token)).toBeNull();
     const start = t;
     t += 2 * 24 * H;
@@ -307,15 +310,15 @@ describe('while you were away', () => {
     expect(r.status).toBe(200);
     const b = await load(token);
     expect(castleTop(b.bytes)).toBe(500);
-    expect(objectsOf(b.bytes).some((o) => o.item === 'nautilus')).toBe(true);
+    expect(objectsOf(b.bytes).some((o) => o.item === 'starfish')).toBe(true);
   });
 
   it('the sea writes one inbox row per beach per day instead of a card', async () => {
     const { token, user } = await signIn('Mara');
-    await req(app, '/dev/grant', json('POST', { item: 'nautilus' }), token);
+    await req(app, '/dev/grant', json('POST', { item: 'starfish' }), token);
     // start of a UTC day, so both catch-ups below fall on the same one
     t = Math.ceil(t / 86400000) * 86400000;
-    await save(token, beach([{ id: 1, kind: 'nautilus', item: 'nautilus', x: 20, y: 12 }]), { nautilus: 1 });
+    await save(token, beach([{ id: 1, kind: 'starfish', item: 'starfish', x: 20, y: 12 }]), { starfish: 1 });
     const inbox = async () =>
       (
         (await (await req(app, '/inbox', {}, token)).json()) as {
@@ -343,7 +346,7 @@ describe('while you were away', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].count).toBe(2);
     expect(Number(rows[0].payload.tides)).toBeGreaterThanOrEqual(1);
-    expect(rows[0].payload.lost).toBe(1); // the nautilus is already back in the bag
+    expect(rows[0].payload.lost).toBe(1); // the starfish is already back in the bag
     expect(rows[0].payload.checkpoint).toBe(cp.id); // still the original pre-away beach
   });
 

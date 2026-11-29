@@ -11,7 +11,7 @@ import { Hono, type Context } from 'hono';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { guideHtml, releaseNotesHtml } from './guide.js';
+import { guideHtml, releaseNotesHtml, uniqueFinders } from './guide.js';
 import { storyHtml } from './story.js';
 import { appleAppSiteAssociation, assetLinks } from './appLinks.js';
 import { createRateLimiter, httpLogger, logEvent } from './observability.js';
@@ -198,12 +198,13 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
   root.route('/api', api);
   // the user guide, help and release notes (the game itself shows no notes);
   // rendered per request so this week's vending set and the odds are current
-  const guide = (html: () => string) => (c: Context) => {
+  // (and the guide's one-of-a-kind items name who found them first)
+  const guide = (html: () => string | Promise<string>) => async (c: Context) => {
     c.header('Cache-Control', 'no-cache');
-    return c.html(html());
+    return c.html(await html());
   };
-  root.get('/guide', guide(() => guideHtml(Date.now())));
-  root.get('/guide/', guide(() => guideHtml(Date.now())));
+  root.get('/guide', guide(async () => guideHtml(Date.now(), await uniqueFinders(db))));
+  root.get('/guide/', guide(async () => guideHtml(Date.now(), await uniqueFinders(db))));
   root.get('/guide/releases', guide(releaseNotesHtml));
   root.get('/story', guide(storyHtml));
   root.get('/help', (c) => c.redirect('/guide', 301));

@@ -135,6 +135,32 @@ describe('digging finds', () => {
     }
   });
 
+  it('a dug-up unique that is taken gives a rare instead, and names the first finder', async () => {
+    // the test above already found it: free it so this test owns the claim
+    await db.query("DELETE FROM unique_items WHERE item_id = 'nautilus'");
+    await db.query("DELETE FROM inventory WHERE item_id = 'nautilus'");
+    const first = await signIn('digger-first');
+    const second = await signIn('digger-second');
+    forcedRand = () => 0.005; // chance 0.005 < 0.1; draw 0.005 < 0.03: unique
+    try {
+      const r1 = await dig(first.token);
+      expect(r1.status).toBe(200);
+      expect(await r1.json()).toMatchObject({ found: true, item: 'nautilus', rarity: 'unique' });
+      // the same dice for someone else: the nautilus is taken, so a rare
+      const r2 = await dig(second.token);
+      expect(r2.status).toBe(200);
+      const won = (await r2.json()) as { found: boolean; item: string; rarity: string };
+      expect(won).toMatchObject({ found: true, rarity: 'rare' });
+      expect(won.item).not.toBe('nautilus');
+      expect(await owned(first.token, 'nautilus')).toBe(1);
+      expect(await owned(second.token, 'nautilus')).toBe(0);
+      const inv = ((await (await req('/inventory', {}, first.token)).json()) as { items: { item: string; foundBy?: string }[] }).items;
+      expect(inv.find((i) => i.item === 'nautilus')?.foundBy).toBe('digger-first');
+    } finally {
+      forcedRand = null;
+    }
+  });
+
   it('three finds a day, then the beach is done until tomorrow', async () => {
     const { token } = await signIn('digger-cap');
     forcedRand = () => 0.05; // always a hit
