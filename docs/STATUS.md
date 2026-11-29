@@ -311,6 +311,16 @@ accepted the repo's default branch, so the deploy job ran only there.
   Both are undoable. Shop, mystery box and claw machine tiles show as
   "coming soon". (Later: the claw and the vending machine replaced them;
   the vending machine's paid balls are the mystery box, Mark 2026-11-27.)
+- **Bucket** (2026-11-29): a tap with the Week 2 vending bucket in hand
+  stamps a round sandcastle (the castle tool's round mold,
+  `BeachSim.moldCastle`) instead of setting a pail down, and the bucket
+  stays in hand — it is never used up. Pails placed before this change
+  stay where they are.
+- **Beach umbrella** (2026-11-29): free and unlimited, a solid cream
+  canopy (the shop parasol stays striped). It shades the sand: a shadow
+  decal in the sand shader (`src/render/shadowSpots.ts`, up to 8 spots),
+  pushed away from the sun and fed per frame for the live beach and each
+  neighbour beach. The shop parasol casts one too.
 - **Signed out** (accounts build), the bag shows "You’re not signed in" with a
   sign-in button at the top (`InventoryTray.setSignIn`); the sandbox build
   doesn't.

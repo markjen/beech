@@ -222,6 +222,8 @@ var PROP_COLORS = {
   deckchair: [hex("#4f86c6"), hex("#e46f5a"), hex("#3fa58f")],
   // the shop: [main, accent, trim, lamp]
   parasol: [hex("#f06b5a"), hex("#fbf3e4")],
+  /** a plain-canvas beach umbrella: cream canopy, red knob — solid, so it reads apart from the striped shop parasol */
+  umbrella: [hex("#f7ead0"), hex("#e46f5a")],
   surfboard: [hex("#f2efe3"), hex("#2f8fd0")],
   sandcastle: [hex("#e9cf9c"), hex("#e0533f")],
   beachhut: [hex("#6cc3d5"), hex("#f2f0e8"), hex("#e46f5a")],

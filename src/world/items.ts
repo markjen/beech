@@ -44,6 +44,10 @@ export const ITEMS: Item[] = [
   { id: 'seaweed', name: 'Seaweed', kind: 'seaweed', rarity: 'common', source: 'free', unlimited: true, size: [0.15, 0.6], variants: 3 },
   { id: 'cowrie', name: 'Cowrie', kind: 'shell', rarity: 'rare', source: 'free', unlimited: true, size: [0.05, 0.2], variants: 3 },
   { id: 'flag', name: 'Flag', kind: 'flag', rarity: 'common', source: 'free', unlimited: true, size: [0.4, 0.4], variants: 4, fixedSize: true },
+  // A plain-canvas beach umbrella, free like the parasol's shape but
+  // solid, not striped — and it shades the sand (the shadow decal lives
+  // in the sand shader, src/render/shadowSpots.ts).
+  { id: 'umbrella', name: 'Beach umbrella', kind: 'umbrella', rarity: 'common', source: 'free', unlimited: true, size: [1, 1], variants: 1, fixedSize: true },
   // A trail pressed into the sand until the water reaches it.
   { id: 'footprints', name: 'Footprints', kind: 'footprints', rarity: 'common', source: 'free', unlimited: true, size: [0.5, 2.0], variants: 3 },
   // won from the claw machine (server/src/pulls.ts); you can place as many as you own
@@ -90,9 +94,13 @@ export const ITEMS: Item[] = [
   // Week 2 of the vending machine ("Beach day", server/src/vending.ts).
   // Three genuinely new kinds this time, so each has its own look from
   // its kind palette (src/palette.ts) — no ITEM_LOOKS needed.
+  // The bucket is a tool you own, not a pail you set down: tapping with
+  // it in hand stamps a round sandcastle (the castle tool's round mold,
+  // src/main.ts), and it stays in hand — so its size is fixed and it is
+  // never placed, though pails placed before this change stay put.
   { id: 'beach-ball', name: 'Beach ball', kind: 'beachball', rarity: 'common', source: 'pull', unlimited: false, size: [0.25, 0.6], variants: 3 },
   { id: 'sandals', name: 'Sandals', kind: 'sandals', rarity: 'uncommon', source: 'pull', unlimited: false, size: [0.15, 0.35], variants: 2 },
-  { id: 'bucket', name: 'Bucket', kind: 'bucket', rarity: 'rare', source: 'pull', unlimited: false, size: [0.2, 0.4], variants: 2 },
+  { id: 'bucket', name: 'Bucket', kind: 'bucket', rarity: 'rare', source: 'pull', unlimited: false, size: [0.2, 0.4], variants: 2, fixedSize: true },
 ];
 
 export const itemById = (id: string): Item | undefined => ITEMS.find((i) => i.id === id);

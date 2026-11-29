@@ -37,6 +37,7 @@ Unlimited, yours from the start. Place as many as you like.
 | Cowrie | `shell` | rare | 0.05–0.2 | 3 | tumble | `src/render/objects.ts` |
 | Flag | `flag` | common | 0.4 fixed | 4 | fixed | `src/render/objects.ts` |
 | Footprints | `footprints` | common | 0.5–2.0 | 3 | wash | `src/render/objects.ts` |
+| Beach umbrella | `umbrella` | common | 1 fixed | 1 | fixed | `src/render/objects.ts` |
 
 Footprints are a trail of prints pressed into the sand — darker than
 the dry sand around them, so they read as dips. Tap to set down one
@@ -49,6 +50,13 @@ walking the waterline from the same backlog line did not ship with
 them: there is no character mesh, walk animation, or fading-decal
 system in the app, so it would need a new render subsystem rather
 than an item — it stays a backlog to-do (`docs/BACKLOG.md`).
+
+The beach umbrella is a plain cream canopy on a pole with a red knob —
+solid, so it reads apart from the striped shop parasol. It shades the
+sand: the sand shader darkens a soft disc under each canopy (parasol
+and umbrella), offset away from the sun (`src/render/shadowSpots.ts`
+computes the spots, `shadows[8]` in `src/render/shaders.ts` draws
+them; at most 8 at a time).
 
 ## Wash-ashore finds
 
@@ -138,13 +146,16 @@ this week out.
 |---|---|---|---|---|---|---|
 | Beach ball | `beachball` | common | 0.25–0.6 | 3 | float | `src/render/objects.ts` |
 | Sandals | `sandals` | uncommon | 0.15–0.35 | 2 | tumble | `src/render/objects.ts` |
-| Bucket | `bucket` | rare | 0.2–0.4 | 2 | fixed | `src/render/objects.ts` |
+| Bucket | `bucket` | rare | 0.2 fixed | 2 | fixed | `src/render/objects.ts` |
 
 The beach ball floats like driftwood (its draft is about a third of its
-radius); the sandals tumble in the swash like shells; the bucket stands
-upright where you put it. Each is the only item of its kind, so the kind
-palette is its look — no `ITEM_LOOKS` entry — and the ball's stripes
-alternate a bright colour (red, blue or yellow by variant) with white.
+radius); the sandals tumble in the swash like shells. The bucket is not
+set down at all: tap the sand with it in hand and it stamps a round
+sandcastle (the castle tool's round mold) where you tap, and the bucket
+stays in your hand — pails placed before this change stay where they
+are. Each is the only item of its kind, so the kind palette is its look
+— no `ITEM_LOOKS` entry — and the ball's stripes alternate a bright
+colour (red, blue or yellow by variant) with white.
 
 ## Shop
 

@@ -931,6 +931,16 @@ function drawThings(img: Uint8Array, W: number, H: number, things: Thing[], look
         }
         break;
       }
+      case 'umbrella': {
+        // solid cream canopy, like the parasol's shape without the stripes
+        const r = m(1.3, 9);
+        for (let i = 0; i < 8; i++) {
+          const t0 = (i / 8) * Math.PI * 2 + a;
+          const t1 = ((i + 1) / 8) * Math.PI * 2 + a;
+          parts.push([[[px, py], [px + Math.cos(t0) * r, py + Math.sin(t0) * r], [px + Math.cos(t1) * r, py + Math.sin(t1) * r]], C('#f7ead0')]);
+        }
+        break;
+      }
       case 'surfboard':
         parts.push([rect(px, py, m(1.5, 10.5), m(0.39, 3.3), a).map((p, i) => (i % 2 ? p : p)) as Pt[], C('#f2c14e')]);
         parts.push([rect(px, py, m(1.5, 10.5), m(0.06, 1.2), a), C('#e2574c')]);
@@ -1452,6 +1462,8 @@ function drawIsoThing(img: Uint8Array, W: number, H: number, pl: { t: Thing; bx:
   const tall: Record<string, [number, number, number]> = {
     lighthouse: [3.3, 0.75, 30],
     parasol: [1.5, 2.7, 18],
+    // the free umbrella is smaller than the shop parasol (1.75 m tall, 1.8 m canopy, unscaled — the parasol is 2.7 m at SHOP_SCALE)
+    umbrella: [1.0, 1.55, 12],
     palmtree: [3.6, 2.25, 30],
     sandcastle: [1.65, 1.95, 18],
     beachhut: [2.1, 2.1, 21],
@@ -1558,6 +1570,16 @@ function drawIsoThing(img: Uint8Array, W: number, H: number, pl: { t: Thing; bx:
       fillPoly(img, W, H, [[bx - r * 0.33, cy], [bx, cy - r * 0.55], [bx + r * 0.33, cy]], C('#ffffff'));
       break;
     }
+    case 'umbrella': {
+      // same stance as the parasol, but a solid cream canopy — no stripes
+      const poleH = h * 0.55;
+      fillPoly(img, W, H, R(bx, by - poleH / 2, 1, poleH / 2), C('#8a6b4a'));
+      const cy = by - poleH;
+      const r = w / 2;
+      fillPoly(img, W, H, [[bx - r, cy], [bx, cy - r * 0.55], [bx + r, cy]], C('#f7ead0'));
+      fillPoly(img, W, H, circle(bx, cy - r * 0.55, Math.max(1.5, w * 0.06), 6), C('#e46f5a'));
+      break;
+    }
     case 'palmtree': {
       fillPoly(img, W, H, R(bx, by - h * 0.35, 1.5, h * 0.35), C('#6b4a2f'));
       const tx = bx;
@@ -1638,6 +1660,7 @@ export function beachIsoPng(
 function footprint(t: Thing): number {
   switch (t.kind) {
     case 'parasol':
+    case 'umbrella':
     case 'beachhut':
     case 'surfboard':
       return 4;

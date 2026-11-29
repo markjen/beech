@@ -87,6 +87,16 @@ const BEHAVIOUR_WORDS: Record<ItemBehaviour, string> = {
   wash: 'Washes away when the water reaches it.',
 };
 
+/**
+ * What an item does, for the ones whose behaviour line doesn't say
+ * enough — it replaces that line. The bucket is a stamping tool, not a
+ * thing that stays put; the umbrella stays put and shades the sand.
+ */
+const ITEM_WORDS: Record<string, string> = {
+  bucket: 'Tap the sand to stamp a round sandcastle; the bucket stays in your hand.',
+  umbrella: 'Stays where you put it, and shades the sand under it.',
+};
+
 const byName = (a: string, b: string) => displayName(a).localeCompare(displayName(b));
 const byTierThenName = (a: string, b: string) => ORDER.indexOf(itemRarity(a)) - ORDER.indexOf(itemRarity(b)) || byName(a, b);
 
@@ -109,7 +119,7 @@ function catalogRow(id: string, foundBy: ReadonlyMap<string, string> = new Map()
   const price = single && !single.offSale ? ` · ${bucks(single.bucks)}` : '';
   // The glow line is for placed things: extras with no behaviour (beach
   // snacks, the pet crab) aren't placed on the sand, and pets don't glow.
-  const words = [single?.blurb ?? '', behaviour ? BEHAVIOUR_WORDS[behaviour] : '', behaviour && itemGlows(id) ? 'Glows and sparkles on the sand.' : '']
+  const words = [single?.blurb ?? '', ITEM_WORDS[id] ?? '', behaviour && !ITEM_WORDS[id] ? BEHAVIOUR_WORDS[behaviour] : '', behaviour && itemGlows(id) ? 'Glows and sparkles on the sand.' : '']
     .filter(Boolean)
     .map(sentence)
     .join(' ');
@@ -301,10 +311,10 @@ export function guideHtml(now: number, foundBy: ReadonlyMap<string, string> = ne
 </ul>
 <p>Every stroke can be undone. Waves wear down what you build, and the sea fills holes near the water.</p>
 
-<p>Pick the round or square sandcastle mold under Dirt, and tap the sand to make a tower. Put towers together, shape connecting walls with Build, dig a moat, and decorate from the bag. Or open Build a sandcastle under Dirt to design a whole castle first — towers, walls, a moat and a flag — and stamp it down in one tap. Sandcastles erode with the beach and can be undone.</p>
+<p>Pick the round or square sandcastle mold under Dirt, and tap the sand to make a tower. Put towers together, shape connecting walls with Build, dig a moat, and decorate from the bag. Or open Build a sandcastle under Dirt to design a whole castle first — towers, walls, a moat and a flag — and stamp it down in one tap. Sandcastles erode with the beach and can be undone. A bucket from the vending machine stamps a round tower with one tap, and stays in your hand.</p>
 
 <h2 id="bag">Your bag</h2>
-<p>The <b>Bag</b> (in the toolbar) opens in the middle of the screen and holds things to set on the sand. Signed in, the claw machine and the item capsule machine are tiles at the top of it. Rocks, driftwood, shells, sea glass, flags, trash, seaweed, cowries and footprints are free and never run out. Pick one, choose its size with the slider, then tap the sand to set it down. With footprints, drag across the sand instead and it leaves a trail of prints along the path you draw. To move something you've set down, press and hold it until it lifts, drag it where it should go and let go (one undo puts it back). Use the vacuum or bulldozer to pick things back up; they go back in your bag.</p>
+<p>The <b>Bag</b> (in the toolbar) opens in the middle of the screen and holds things to set on the sand. Signed in, the claw machine and the item capsule machine are tiles at the top of it. Rocks, driftwood, shells, sea glass, flags, trash, seaweed, cowries, footprints and a beach umbrella are free and never run out. The umbrella shades the sand under it. Pick one, choose its size with the slider, then tap the sand to set it down. With footprints, drag across the sand instead and it leaves a trail of prints along the path you draw. To move something you've set down, press and hold it until it lifts, drag it where it should go and let go (one undo puts it back). Use the vacuum or bulldozer to pick things back up; they go back in your bag.</p>
 <p>Rocks shape how water flows and where sand settles. Driftwood floats when the water is deep enough and strands when it drains. Shells, sea glass, trash and seaweed move in fast water. Footprints stay where you put them. The sea washes things in now and then, including the occasional cowrie, and only a few strays stay at once. Hold one to pick it up, then put it down to keep it. Your bag lists what you've kept under Found.</p>
 <p>Things you won or bought show how many you have left to place. Long press an owned thing to trade it in or gift it to the owner of another beach (see <a href="#shop">Shop</a>).</p>
 

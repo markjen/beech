@@ -43,7 +43,7 @@ function countIn(m: map<string, int>, item: string): int
     0
 }
 
-const FREE_ITEMS: set<string> := {"rock", "driftwood", "shell", "seaglass", "trash", "seaweed", "cowrie", "flag", "footprints"}
+const FREE_ITEMS: set<string> := {"rock", "driftwood", "shell", "seaglass", "trash", "seaweed", "cowrie", "flag", "footprints", "umbrella"}
 
 method shortfallUnsorted(need: map<string, int>, owned: map<string, int>, elsewhere: map<string, int>) returns (res: seq<Short>)
   ensures forall i: nat :: ((i < |res|) ==> (((((res[i].item in need) && !((res[i].item in FREE_ITEMS))) && ((res[i].item in need) && (var i_value := need[res[i].item]; (i_value == res[i].need)))) && (res[i].have == bagLeft(owned, elsewhere, res[i].item))) && (res[i].need > res[i].have)))

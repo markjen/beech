@@ -158,6 +158,7 @@ var OBJECT_KINDS = [
   "coconut",
   "deckchair",
   "parasol",
+  "umbrella",
   "surfboard",
   "sandcastle",
   "beachhut",
@@ -200,6 +201,9 @@ var BEHAVIOUR = {
   // a deckchair (and everything from the shop) is set up on the sand and stays there
   deckchair: "fixed",
   parasol: "fixed",
+  // a free beach umbrella: same stance as the parasol, and it shades the
+  // sand (the shadow decal lives in the sand shader)
+  umbrella: "fixed",
   surfboard: "fixed",
   sandcastle: "fixed",
   beachhut: "fixed",
@@ -860,6 +864,8 @@ var PROP_COLORS = {
   deckchair: [hex("#4f86c6"), hex("#e46f5a"), hex("#3fa58f")],
   // the shop: [main, accent, trim, lamp]
   parasol: [hex("#f06b5a"), hex("#fbf3e4")],
+  /** a plain-canvas beach umbrella: cream canopy, red knob — solid, so it reads apart from the striped shop parasol */
+  umbrella: [hex("#f7ead0"), hex("#e46f5a")],
   surfboard: [hex("#f2efe3"), hex("#2f8fd0")],
   sandcastle: [hex("#e9cf9c"), hex("#e0533f")],
   beachhut: [hex("#6cc3d5"), hex("#f2f0e8"), hex("#e46f5a")],

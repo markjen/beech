@@ -15,6 +15,7 @@ import type { PlacedObject } from '../sim/objects';
 import type { Swell } from '../sim/waves';
 import { BeachRenderer, OCEAN_REACH, ORIGIN_Z } from './beachRenderer';
 import { ObjectView } from './objects';
+import { canopyShadowSpots } from './shadowSpots';
 import { PierLayer, type PierSpot } from './pier';
 import type { SectionLayer, SectionSpot } from './sections';
 import { sandRowsOf, sectionJoins } from '../world/sections';
@@ -1207,6 +1208,10 @@ export class NeighborView {
     if (ext.right + c < AHEAD) void this.more('right');
     for (const e of this.entries.values()) {
       e.slot?.renderer?.update(p, camForward, time, simTime, tide, amp, now);
+      // canopy shadows on this beach's sand (parasols and umbrellas)
+      if (e.slot?.renderer) {
+        e.slot.renderer.setShadows(canopyShadowSpots(this.store.objectsOf(e.beach.id) ?? [], this.xFor(e.index), p.sunDir));
+      }
       // things that moved in a new snapshot glide to their new places
       e.slot?.objects?.glide(dt);
     }

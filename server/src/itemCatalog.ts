@@ -48,6 +48,7 @@ export const CATALOG_ITEMS: CatalogItem[] = [
   { id: 'seaweed', name: 'Seaweed', rarity: 'common', source: 'free', size: [0.15, 0.6], variants: 3 },
   { id: 'cowrie', name: 'Cowrie', rarity: 'rare', source: 'free', size: [0.05, 0.2], variants: 3 },
   { id: 'flag', name: 'Flag', rarity: 'common', source: 'free', size: [0.4, 0.4], variants: 4, fixedSize: true },
+  { id: 'umbrella', name: 'Beach umbrella', rarity: 'common', source: 'free', size: [1, 1], variants: 1, fixedSize: true },
   { id: 'footprints', name: 'Footprints', rarity: 'common', source: 'free', size: [0.5, 2.0], variants: 3 },
   { id: 'conch', name: 'Conch', rarity: 'common', source: 'pull', size: [0.1, 0.35], variants: 3 },
   { id: 'sanddollar', name: 'Sand dollar', rarity: 'common', source: 'pull', size: [0.06, 0.16], variants: 2 },
@@ -77,7 +78,7 @@ export const CATALOG_ITEMS: CatalogItem[] = [
   { id: 'nautilus', name: 'Nautilus', rarity: 'unique', source: 'pull', size: [0.12, 0.3], variants: 3 },
   { id: 'beach-ball', name: 'Beach ball', rarity: 'common', source: 'pull', size: [0.25, 0.6], variants: 3 },
   { id: 'sandals', name: 'Sandals', rarity: 'uncommon', source: 'pull', size: [0.15, 0.35], variants: 2 },
-  { id: 'bucket', name: 'Bucket', rarity: 'rare', source: 'pull', size: [0.2, 0.4], variants: 2 },
+  { id: 'bucket', name: 'Bucket', rarity: 'rare', source: 'pull', size: [0.2, 0.4], variants: 2, fixedSize: true },
 ];
 
 export const catalogItemById = (id: string): CatalogItem | undefined => CATALOG_ITEMS.find((i) => i.id === id);

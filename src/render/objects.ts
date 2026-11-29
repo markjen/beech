@@ -559,6 +559,44 @@ function bucketMesh(scene: Scene, o: PlacedObject): { body: Mesh; handle: Mesh }
 }
 
 /**
+ * A plain-canvas beach umbrella: one solid canopy, a little smaller than
+ * the shop parasol's, with a knob on top — so it reads apart from the
+ * parasol's stripes. A free item, so it renders at scale 1 (unlike the
+ * shop pieces, which render at SHOP_SCALE).
+ */
+function umbrellaMesh(scene: Scene, o: PlacedObject): { pole: Mesh; canopy: Mesh; knob: Mesh } {
+  const standUp = (g: { P: number[]; I: number[] }) => {
+    // the lathe runs along x; stand it up (as the parasol's tower does)
+    for (let k = 0; k < g.P.length; k += 3) {
+      const x = g.P[k];
+      g.P[k] = g.P[k + 1];
+      g.P[k + 1] = x;
+    }
+    return g;
+  };
+  const pg = standUp(lathe([[-0.25, 0.025], [1.9, 0.02]], 6));
+  const pole = finish(scene, `umb${o.id}`, pg.P, pg.I);
+  const R = 0.9;
+  const seg = 10;
+  const P: number[] = [];
+  const I: number[] = [];
+  for (let k = 0; k < seg; k++) {
+    const a0 = (k / seg) * Math.PI * 2;
+    const a1 = ((k + 1) / seg) * Math.PI * 2;
+    const b = P.length / 3;
+    P.push(0, 1.92, 0, Math.cos(a0) * R, 1.58, Math.sin(a0) * R, Math.cos(a1) * R, 1.58, Math.sin(a1) * R);
+    I.push(b, b + 1, b + 2);
+  }
+  orient(P, I, () => [0, 1.5, 0]);
+  const canopy = finish(scene, `umbcanopy${o.id}`, P, I);
+  const kg = standUp(lathe([[1.9, 0.02], [2.02, 0.05]], 6));
+  const knob = finish(scene, `umbknob${o.id}`, kg.P, kg.I);
+  canopy.parent = pole;
+  knob.parent = pole;
+  return { pole, canopy, knob };
+}
+
+/**
  * A branching coral fragment: a low base with a few tapered arms rising
  * from it, each a 4-sided prism along its own direction.
  */
@@ -1022,6 +1060,12 @@ class PropBank {
       root = bk.body;
       root.material = set[vendingVariant % set.length];
       bk.handle.material = this.poleMat;
+    } else if (o.kind === 'umbrella') {
+      const um = umbrellaMesh(this.scene, o);
+      root = um.pole;
+      root.material = this.poleMat;
+      um.canopy.material = set[0];
+      um.knob.material = set[1];
     } else if (o.kind === 'coral') {
       root = coralMesh(this.scene, o);
       root.material = mat;

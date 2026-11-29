@@ -72,6 +72,7 @@ const ICONS = {
   'pet-turtle': `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 14a7 5 0 0 1 14 0z" /><path d="M9 11l1.5 3M15 11l-1.5 3M12 9.2V14" opacity=".6" /><circle cx="20.5" cy="13" r="1.6" /><path d="M7 14.5l-2 3M17 14.5l2 3M4 13.5l-2-.5" /></svg>`,
   'pet-dolphin': `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 14c4-5 10-6 15-3l3 .5-2.5 1.5c-1 2.6-4 4.5-8 4.5-3 0-5.5-1-7.5-3.5z" /><path d="M11 9.5l1.5-3.5 1.5 4M6 16.5l-2.5 2.5 3-.6" /><circle cx="16.3" cy="12" r=".6" /></svg>`,
   parasol: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 7 0 0 1 18 0z" /><path d="M12 11v10M12 4v1" /><path d="M9 11c0-3 1.2-5.5 3-6.5 1.8 1 3 3.5 3 6.5" opacity=".55"/></svg>`,
+  umbrella: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 7 0 0 1 18 0z" /><path d="M12 11v8" /><path d="M12 19c0 1.8-3 1.8-3 0" /><path d="M9 11c0-3 1.2-5.5 3-6.5 1.8 1 3 3.5 3 6.5" opacity=".55"/></svg>`,
   surfboard: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5c3 3 3.6 9.5 2.2 15.5L12 21.5 9.8 18C8.4 12 9 5.5 12 2.5z" /><path d="M10 12h4" opacity=".55"/><path d="M4 21.5h16" /></svg>`,
   sandcastle: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18" /><path d="M5 20v-8h3v-2h2v2h4v-2h2v2h3v8" /><path d="M9 20v-4h6v4" /><path d="M12 10V4l3 1.2L12 6.4" /></svg>`,
   beachhut: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10l9-6 9 6" /><path d="M5 9v10h14V9" /><path d="M10 19v-6h4v6" /><path d="M5 21v-2M19 21v-2" opacity=".55"/></svg>`,

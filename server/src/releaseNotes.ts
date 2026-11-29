@@ -23,6 +23,8 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'Dragging the shovel or the dune tool now keeps the depth or height you started at, however long the drag. To dig the whole stroke deeper (or build it higher), stop on a spot and keep holding.',
       'Tap the sand to close the toolbar, the same as the ×, when the hand is out and nothing is in hand.',
       'If a piece of the game fails to load on a shaky connection, the shop, your pets, the pier preview and beach-file import now recover on the next try instead of staying broken until you reload.',
+      'A bucket from the vending machine now stamps sandcastles: tap the sand with it in hand and a round tower appears, and the bucket stays in your hand for the next one.',
+      'A beach umbrella is free in your bag now. It shades the sand under it, with the shadow falling away from the sun.',
       'Real money now buys beech-buck packs only — the old one-off items are no longer for sale in any store. Everything in the shop is still bought with beech bucks, as before.',
       'Digging and building up are level now: hold the shovel or the dune tool in one spot to set the depth or height, then drag — the path you drag comes out level with where you started. Keep holding while you drag and the whole stroke sinks or rises together.',
       'The whole game now works from a keyboard, a TV remote, or a controller: the arrow keys (or D-pad) move between buttons, Enter (or OK) uses the one you’re on, and Escape (or Back) goes back — in the toolbar, the shop, the bag, the inbox, settings, the pet builder and beach management.',

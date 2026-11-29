@@ -238,7 +238,7 @@ export class BeachRenderer {
 
     this.sandMat = this.material('beachSand', {
       attributes: ['position', 'uv'],
-      uniforms: [...light, ...field, 'sandDry', 'sandWet', 'sandDeep', 'brush', 'brushCol'],
+      uniforms: [...light, ...field, 'sandDry', 'sandWet', 'sandDeep', 'brush', 'brushCol', 'shadows'],
       samplers: [...fieldSamplers, 'restTex'],
     });
     this.sandMat.setTexture('restTex', this.restTex);
@@ -860,6 +860,16 @@ export class BeachRenderer {
     if (!this.frameEase) return this.frameMix;
     const u = Math.max(0, Math.min(1, (now - this.frameEase.t0) / this.frameEase.ms));
     return u * u * (3 - 2 * u);
+  }
+
+  /** Shadow decals under parasols and umbrellas: flat vec4s (world x, world z, radius, strength), MAX_SHADOWS of them (src/render/shadowSpots.ts). */
+  private lastShadows: number[] = [];
+  setShadows(spots: number[]): void {
+    let changed = this.lastShadows.length !== spots.length;
+    if (!changed) for (let i = 0; i < spots.length; i++) if (this.lastShadows[i] !== spots[i]) { changed = true; break; }
+    if (!changed) return;
+    this.lastShadows = [...spots];
+    this.sandMat.setArray4('shadows', spots);
   }
 
   /** Brush ring under the finger. x,z world; r metres; alpha 0..1 */
