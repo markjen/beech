@@ -717,8 +717,9 @@ account on beechshore", "Invite bonuses") and
   `BEACH_STORE.capacity`); drawing, editing, saving, checkpoints and pets all
   name an id. The wave worker simulates the beach of yours nearest the
   centre of the view and moves (sand *and* undo history, through the store,
-  nothing refetched) when the view settles on another one. Undo is one order
-  across beaches. A device remembers the beach it was looking at
+  nothing refetched) when the view settles on another one. Once the view has
+  rested on the new beach for about a second, a "Now on …" toast says which
+  beach you're on (2026-11-29, PR #246). Undo is one order across beaches. A device remembers the beach it was looking at
   (`beech.view.v1`, a view bookmark) instead of an active beach
   (`beech.activeBeach.v1` is gone), so different devices can still watch
   different beaches. The shore API sends each beach's `id`. Switching accounts

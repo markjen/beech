@@ -322,6 +322,8 @@ export const BEACH_STORE = {
   retryMs: 30000,
   /** the view must be this close to another beach's centre (m) before the waves move there */
   liveSwitchM: 10,
+  /** the view must rest on another beach of yours this long (ms) before the "Now on …" toast says it's live */
+  liveAnnounceMs: 1000,
   /** when the waves move onto a beach, ease from its snapshot's water to the simulation's over this long (ms) */
   liveEaseMs: 1200,
   /** a viewer's copy of someone else's beach eases to each new save over this long (ms) */

@@ -25,6 +25,7 @@ import { LiveConditions, type LiveState } from './world/live';
 import { fakeReport, setWeatherReport, shortWeather, usesFahrenheit, weatherFor, weatherGlyph, weatherText } from './world/weather';
 import { startWeather } from './net/weather';
 import { mixLive, shoreLightMix } from './world/shoreLight';
+import { LiveAnnouncer } from './world/liveAnnounce';
 import { BEACHES, beachById, defaultBeach, nearestBeach, type Beach } from './world/locations';
 import { isClearingMode, isSandMode, type BrushMode, type CastleShape, type ClearingMode, type SandMode } from './sim/modes';
 import { DIG_FIND_ROLL_COOLDOWN_MS, qualifiesForFind } from './sim/digFinds';
@@ -2395,6 +2396,22 @@ async function boot() {
     if (near.beach.id === LOCAL_BEACH && (account?.user || (!store.has(LOCAL_BEACH) && sync.id !== null))) return;
     bindLive(nv.refOf(near.beach));
   };
+  // Walking across to another beach of yours (MULTI_BEACH.md phase 3): once
+  // the view has rested on the new live beach for about a second, say so.
+  // The first live beach is the starting point, never news; a beach with no
+  // name yet (the local beach, signed out) holds the announcement until its
+  // name loads, so it is never announced as "your beach".
+  const liveAnnouncer = new LiveAnnouncer(BEACH_STORE.liveAnnounceMs, BEACH_STORE.liveSwitchM, (id) => {
+    const mine = account?.mine(id);
+    if (!mine) return false;
+    showToast(uiRoot, `Now on ${ownBeachLabel(mine)}`);
+    return true;
+  });
+  const announceLive = (now: number) => {
+    const nv = neighbors;
+    const near = nv?.ownedNearest(cam.focusX) ?? null;
+    liveAnnouncer.update(now, sync.id, near ? { id: near.beach.id, dist: near.dist } : null, cam.focusX);
+  };
   // this device's own beach goes in first (the sandbox keeps it between visits; signing in moves on from it)
   void sync.bind({ id: LOCAL_BEACH, owned: true });
   /** beaches being removed: the view mustn't put the waves back on them */
@@ -2522,6 +2539,7 @@ async function boot() {
     if (viewState.sky.night > 0.5) unlockSteamAchievement('NIGHT_BEACH');
     if (neighbors && !neighbors.anyOwnVisible) unlockSteamAchievement('WALK_SHORE');
     chooseLive();
+    announceLive(now);
     // every edit, on any beach, is in the undo order (each beach keeps its own history)
     hud.setUndoState(Math.max(undoTargets.length, info.undoCount), Math.max(redoTargets.length, info.redoCount));
     applyUiColors(palette);
@@ -3161,6 +3179,9 @@ async function boot() {
           // now, while the rest of the shore loads (the view takes over from here)
           const first = anchor ? acct.beaches.find((b) => b.code === anchor) : acct.home;
           if (first) await s.bind({ id: first.id, code: first.code, owned: true, location: first.location }, { adoptLocal: true });
+          // signing in puts you on this beach: the starting point, not a
+          // walk across — the "Now on …" toast stays quiet until you move
+          if (first && s.id === first.id) liveAnnouncer.reset(first.id);
           if (acct.user !== u) return;
           if (pendingVisit) await applyPendingVisit();
           else await nv.anchorAt(anchor).catch(() => nv.anchorAt(null));
