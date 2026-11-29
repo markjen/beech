@@ -359,7 +359,7 @@ export class BeachStore {
       try {
         [serverSaved, kept] = await Promise.all([
           this.backend.load(ref, { reload }),
-          ref.owned ? this.outdated.get(ref.id) : Promise.resolve(null),
+          ref.owned ? this.outdated.get(ref.id).catch(() => null) : Promise.resolve(null),
           needSim ? loadEditSimCtor() : Promise.resolve(null),
         ]);
       } catch {
@@ -378,7 +378,7 @@ export class BeachStore {
       const keptSaved: Saved | null =
         kept &&
         !(
-          (serverSaved !== null && kept.baseUpdatedAt !== null && serverSaved.updatedAt > kept.baseUpdatedAt) ||
+          (serverSaved !== null && (kept.baseUpdatedAt === null || serverSaved.updatedAt > kept.baseUpdatedAt)) ||
           (serverSaved !== null && serverSaved.epoch !== undefined && kept.epoch !== undefined && serverSaved.epoch !== kept.epoch)
         )
           ? { location: kept.location, nx: kept.nx, ny: kept.ny, bytes: kept.bytes, updatedAt: serverSaved?.updatedAt ?? kept.baseUpdatedAt ?? 0, epoch: kept.epoch, version: serverSaved?.version }

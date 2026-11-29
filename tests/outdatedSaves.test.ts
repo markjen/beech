@@ -99,23 +99,29 @@ describe('outdated saves (426)', () => {
     await seed(f.server, 'b', 0, 100, 2);
     const kept = memoryOutdatedStore();
     const old = new BeachStore(grid, rest, f.backend, 1, BEACH_STORE.capacity, kept.store);
-    for (const id of ['a', 'b']) {
+    for (const id of ['a', 'b', 'c']) {
       await old.load(mine(id));
       await pile(old, id);
       f.failNext(426);
       await old.flush(id);
     }
-    expect(kept.map.size).toBe(2);
-    // another device saved 'a' since; 'b' was restored (same time, new epoch)
+    expect(kept.map.size).toBe(3);
+    expect(kept.map.get('c')?.baseUpdatedAt).toBeNull();
+    // another device saved 'a' since; 'b' was restored (same time, new epoch);
+    // 'c' was brand new (no server save) and another device saved to it first
     await seed(f.server, 'a', 0.5, 200, 2);
     await seed(f.server, 'b', 0.5, 100, 3);
+    await seed(f.server, 'c', 0.5, 100, 0);
     const next = new BeachStore(grid, rest, f.backend, 1, BEACH_STORE.capacity, kept.store);
     const a = await next.load(mine('a'));
     const b = await next.load(mine('b'));
+    const c = await next.load(mine('c'));
     expect(a!.delta[0]).toBeCloseTo(0.5, 3);
     expect(b!.delta[0]).toBeCloseTo(0.5, 3);
+    expect(c!.delta[0]).toBeCloseTo(0.5, 3);
     expect(next.isDirty('a')).toBe(false);
     expect(next.isDirty('b')).toBe(false);
+    expect(next.isDirty('c')).toBe(false);
     expect(kept.map.size).toBe(0);
   });
 
