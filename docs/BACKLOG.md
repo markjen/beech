@@ -140,6 +140,13 @@ with their TLA+ spec ([STATE_MACHINES.md](STATE_MACHINES.md#model-first-workflow
 CLAUDE.md "Model first"). Gameplay ideas below get the same once they're
 picked up.
 
+- [ ] **Walk across to your own beach** (MULTI_BEACH.md phase 3, remainder):
+  when the view settles on one of your other connected beaches for about a
+  second it becomes the live one, with a "Now on …" toast. The pieces exist
+  (`beachHere()` in `src/main.ts` knows which beach is under the view, and
+  `mine.open(id)` switches beaches), but nothing watches the view and
+  switches. Your own beaches already link at once
+  (`PUT /api/neighbors/:side?beach=<id>`) and show a "yours" mark.
 - [ ] **Inland sections, follow-ups** ([INLAND_SECTIONS.md](INLAND_SECTIONS.md)):
   sand extensions behind a non-sand row are still scenery, and a sand
   row's sand stays with its position rather than its copy (playable sand
