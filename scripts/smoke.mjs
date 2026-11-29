@@ -73,6 +73,13 @@ try {
   // (the tab shows "Aw, snap" and window.__beech is gone) without a
   // pageerror — record the crash so the failure names it.
   page.on('crash', () => errors.push('page crashed'));
+  // Failed subresource responses, so the final page-error check can tell a
+  // known-benign Google Sign-In 403 from a real one (see the GSI note at
+  // the final check below).
+  const failedResponses = [];
+  page.on('response', (r) => {
+    if (r.status() >= 400) failedResponses.push({ url: r.url(), status: r.status() });
+  });
   // waitForFunction defaults to polling on requestAnimationFrame, which
   // stalls when the app's frame loop is slow (scripts/lib/e2e.mjs): poll
   // on an interval instead, unless the caller asked for a mode.
@@ -468,7 +475,37 @@ try {
     fail(`game instance lost before the final read (${state})` + (errors.length ? `; page errors: ${errors.join(' | ')}` : ''));
   }
   else console.log(`sim tick ${info.tickMs.toFixed(1)} ms, undo ${info.undoCount}, redo ${info.redoCount}`);
-  if (errors.length) fail('page errors: ' + errors.join(' | '));
+  // Google Sign-In refuses the staging origin: the smoke plays anonymously
+  // and never signs in, but the app still loads the GSI library
+  // (src/net/account.ts, loadGis), and GSI checks the page origin against
+  // the Google web OAuth client's Authorized JavaScript origins. The
+  // staging origin is a per-deploy run.app URL, so it is not — and cannot
+  // be pre- — registered there: GSI logs "[GSI_LOGGER]: The given origin
+  // is not allowed for the given client ID." and its accounts.google.com
+  // requests come back 403, which Chromium also reports as "Failed to
+  // load resource" console errors. Tolerate ONLY that pair: a GSI_LOGGER
+  // origin message, and a 403 resource failure backed by an actual 403
+  // response from accounts.google.com, counted one-for-one so an extra
+  // unexplained 403 still fails. Any other page error — and any 403 from
+  // our own origin or another host — still fails the smoke. Real Google
+  // sign-in on staging stays broken until the owner adds the staging
+  // origin in the Google Cloud console; that is a portal step, not
+  // something this smoke can do.
+  const gsi403s = failedResponses.filter(
+    (r) => r.status === 403 && r.url.startsWith('https://accounts.google.com/'),
+  ).length;
+  let excused403s = 0;
+  const realErrors = errors.filter((msg) => {
+    if (/\[GSI_LOGGER\]: The given origin is not allowed for the given client ID/.test(msg)) return false;
+    if (/Failed to load resource: the server responded with a status of 403/.test(msg) && excused403s < gsi403s) {
+      excused403s += 1;
+      return false;
+    }
+    return true;
+  });
+  if (errors.length > realErrors.length)
+    console.log(`ignored ${errors.length - realErrors.length} known-benign Google Sign-In origin error(s) on staging`);
+  if (realErrors.length) fail('page errors: ' + realErrors.join(' | '));
 } finally {
   await browser.close();
   server?.kill();
