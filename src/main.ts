@@ -3346,7 +3346,12 @@ async function boot() {
           sectionsEditor ??= new (await import('./ui/sectionsEditor')).SectionsEditor(uiRoot);
           const editor = sectionsEditor;
           sheet.hide();
-          void openMine(b.id);
+          try {
+            await openMine(b.id);
+          } catch {
+            showToast(uiRoot, 'Could not open the sections editor.');
+            return;
+          }
           const rev = b.sectionsRev ?? 0;
           // look inland while the rows change, and back when done
           const fromZ = cam.focusZ;
@@ -3392,7 +3397,7 @@ async function boot() {
               pierPreview = new PierPreview(uiRoot);
             }
             const preview = pierPreview;
-            void openMine(b.id);
+            await openMine(b.id);
             nv.previewPier(b.id);
             preview.show(
               `pier · ${ownBeachLabel(b)}`,
