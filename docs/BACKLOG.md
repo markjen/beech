@@ -93,6 +93,14 @@ The single list of what's left to do, for the owner and for agents.
 
 ## Owner decisions
 
+- [ ] **Custom lots mockups** (2026-11-29): approve the mockup deck in
+  [docs/ui-mockups/custom-lots/index.html](ui-mockups/custom-lots/index.html)
+  (shop, placement, a finished lot, lot management, sand extension)
+  before any development starts — the Custom lots item in "Up next" is
+  blocked on this. Also decide what happens to non-sand inland rows
+  players already own or placed, so the old system can be removed
+  (trade-in value, refund, or auto-return to the bag).
+
 - [ ] **Invite rewards** (2026-11-23): check the ladder (parasol,
   surfboard, extra beach at 3 friends, tiki torch, sandcastle, then
   starfish; 10 at most), "settled in = 3 guide steps", and the welcome
@@ -136,11 +144,30 @@ picked up.
   `mine.open(id)` switches beaches), but nothing watches the view and
   switches. Your own beaches already link at once
   (`PUT /api/neighbors/:side?beach=<id>`) and show a "yours" mark.
-- [ ] **Inland sections, follow-ups** ([INLAND_SECTIONS.md](INLAND_SECTIONS.md)):
-  sand extensions behind a non-sand row are still scenery, and a sand
-  row's sand stays with its position rather than its copy (playable sand
-  is the leading sand rows, INLAND_SECTIONS.md); draw the rows in
-  beechshore.com's 3D views (the flat pictures have them since 2026-11-27).
+- [ ] **Custom lots: placeable shops, boardwalks, playgrounds, sidewalks,
+  roads** — **BLOCKED on Mark approving the mockups. Do not start
+  development until the mockups are approved.** (2026-11-29, Mark: no
+  static inland rows anymore, only beach sand extension.) The inland-row
+  features become items you buy with beech bucks and place on the sand to
+  build custom lots: a shop, boardwalk pieces, a playground, sidewalk
+  pieces, a road — placed from the bag with a ghost preview, rotate and
+  snap, and moved / removed / sold back afterwards. Sand extension stays
+  the only way to grow a beach inland. Mockups first, in
+  [docs/ui-mockups/custom-lots/index.html](ui-mockups/custom-lots/index.html);
+  still to decide: pricing per piece vs per set, and whether lot items
+  live in a new shop "Lots" tab or under "Beaches". See
+  [INLAND_SECTIONS.md](INLAND_SECTIONS.md), now superseded.
+- [ ] **Remove the static inland-row system** — follow-up to the custom-lots
+  direction (2026-11-29): once custom lots ship, take out the old rows:
+  inland-row rendering from beechshore.com's flat pictures (`drawRowsTop`
+  in `server/src/beachImage.ts`, rows in the pictures' `?v=`), the rows
+  editor (Manage → Beaches → inland sections), `SectionLayer` /
+  `sectionShapes.ts` and the bundled `server/src/generated/sections.ts`,
+  the server sections routes and `beach_sections`, and the catalog types
+  other than sand. Keep the beach sand extension (leading sand rows make
+  the beach's own grid deeper). **Do not start until Mark decides what
+  happens to non-sand rows players already own or placed** (trade-in
+  value, refund, or auto-return to the bag).
 - [ ] **Live beaches, next**: SSE instead of polling if the 5 s polls show up in
   Cloud Run costs; one
   saving device per owner (a lease) if two devices fighting shows up

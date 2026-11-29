@@ -1,5 +1,14 @@
 # Inland beach sections
 
+> **SUPERSEDED 2026-11-29 (Mark): no static inland rows anymore.**
+> Only the beach sand extension stays. Shops, boardwalks, playgrounds,
+> sidewalks and roads become placeable lot items you buy and put down on
+> the sand — see the **Custom lots** item in [BACKLOG.md](BACKLOG.md) and
+> the mockups in [ui-mockups/custom-lots/index.html](ui-mockups/custom-lots/index.html).
+> PR #231 (draw the rows in beechshore.com's 3D views) was closed, not
+> merged, and its branch deleted. This doc is kept as the record of what
+> shipped 2026-11-26–28.
+
 Status: **built** for the account-enabled game (2026-11-26) as scenery,
 with the differences below. Sand extensions straight behind a beach are
 playable sand since 2026-11-27 ("Playable sand: what was built", below).

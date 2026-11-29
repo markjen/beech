@@ -355,6 +355,20 @@ accepted the repo's default branch, so the deploy job ran only there.
   `GET /api/inventory` for owned, unexpired non-free items. Nothing writes to
   it yet.
 
+## No more static inland rows: custom lots instead (2026-11-29)
+
+Mark: no static inland rows at all anymore — only the beach sand
+extension. The inland-row features (shops, boardwalks, playgrounds,
+sidewalks, roads) become items you buy with beech bucks and place on the
+sand to build custom lots. Mockups first
+(`docs/ui-mockups/custom-lots/index.html`); development is blocked until
+Mark approves them. PR #231 (draw the rows in beechshore.com's 3D views)
+was closed, not merged, and its branch deleted. [INLAND_SECTIONS.md](INLAND_SECTIONS.md)
+is marked superseded; the flat pictures still draw the rows for now, and
+removing the old row system (pictures, rows editor, `SectionLayer`,
+server sections) is a follow-up in BACKLOG.md, waiting on Mark's call
+about rows players already own.
+
 ## Hold-and-drag levelling for dig and build (2026-11-28)
 
 Holding the dig or build tool in one spot works as before and sets the

@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Custom lots — Beech mockups (draft)</title>
+<style>
+  :root {
+    --sand: #efdcae; --sand-deep: #e3c98f; --sand-light: #f7ecd2;
+    --sea: #7fc4c9; --sea-deep: #4f9aa3; --ink: #4a3f2c; --ink-soft: #7a6c52;
+    --card: #fffaf0; --line: #d9c48f; --accent: #d97b4f; --accent-soft: #f6ddcf;
+    --green: #8fae6b; --grey: #b9b3a4;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--sand-light); color: var(--ink); line-height: 1.45; }
+  header { background: linear-gradient(180deg, #f3e3b8, var(--sand)); padding: 28px 20px 18px; text-align: center; border-bottom: 2px solid var(--line); }
+  header h1 { font-size: 26px; letter-spacing: .5px; }
+  header p { color: var(--ink-soft); max-width: 560px; margin: 8px auto 0; }
+  .draft { display: inline-block; background: var(--accent); color: #fff; font-size: 12px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; padding: 3px 10px; border-radius: 999px; margin-bottom: 10px; }
+  nav { position: sticky; top: 0; z-index: 5; background: var(--card); border-bottom: 1px solid var(--line); padding: 10px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  nav a { color: var(--ink); text-decoration: none; font-size: 13px; font-weight: 600; background: var(--sand-light); border: 1px solid var(--line); padding: 6px 12px; border-radius: 999px; }
+  nav a:hover { background: var(--accent-soft); }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 60px; }
+  section.screen { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 22px; margin-bottom: 28px; box-shadow: 0 2px 10px rgba(74,63,44,.08); }
+  section.screen h2 { font-size: 20px; margin-bottom: 4px; }
+  section.screen h2 .n { color: var(--accent); margin-right: 6px; }
+  section.screen > p.sub { color: var(--ink-soft); margin-bottom: 16px; max-width: 640px; }
+  .phone { max-width: 420px; margin: 0 auto; border: 1px solid var(--line); border-radius: 22px; overflow: hidden; background: var(--sand-light); box-shadow: 0 4px 18px rgba(74,63,44,.12); }
+  .phone .bar { background: var(--sea); color: #fff; font-weight: 700; padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; font-size: 15px; }
+  .phone .bar .coins { background: rgba(255,255,255,.25); border-radius: 999px; padding: 2px 10px; font-size: 13px; }
+  .tabs { display: flex; background: var(--sand); border-bottom: 1px solid var(--line); }
+  .tabs span { flex: 1; text-align: center; padding: 9px 4px; font-size: 13px; font-weight: 600; color: var(--ink-soft); }
+  .tabs span.on { background: var(--card); color: var(--ink); border-bottom: 3px solid var(--accent); }
+  .items { padding: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .item { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 10px; text-align: center; }
+  .item svg { width: 100%; height: 74px; }
+  .item .name { font-weight: 700; font-size: 14px; margin-top: 4px; }
+  .item .desc { font-size: 12px; color: var(--ink-soft); min-height: 30px; }
+  .item .price { margin-top: 6px; font-weight: 700; color: var(--accent); font-size: 14px; }
+  .item .price small { color: var(--ink-soft); font-weight: 400; }
+  .item .buy { margin-top: 6px; background: var(--accent); color: #fff; border: none; border-radius: 999px; padding: 6px 14px; font-weight: 700; font-size: 13px; }
+  .item.owned .buy { background: var(--green); }
+  .note { font-size: 13px; color: var(--ink-soft); background: var(--sand-light); border: 1px dashed var(--line); border-radius: 10px; padding: 10px 12px; margin-top: 14px; }
+  .note b { color: var(--ink); }
+  /* beach scene */
+  .scene { position: relative; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); background: linear-gradient(180deg, #a8d8de 0 18%, var(--sand) 18% 100%); }
+  .scene svg { display: block; width: 100%; height: auto; }
+  .hud { display: flex; gap: 8px; justify-content: center; padding: 12px; flex-wrap: wrap; }
+  .hud button { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 8px 16px; font-weight: 700; font-size: 14px; color: var(--ink); }
+  .hud button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .hud button.ghost { background: transparent; }
+  .toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--ink-soft); }
+  .toggle .pill { width: 34px; height: 20px; border-radius: 999px; background: var(--green); position: relative; }
+  .toggle .pill::after { content: ""; position: absolute; right: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; }
+  .sheet { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-top: 12px; }
+  .sheet h3 { font-size: 15px; margin-bottom: 8px; }
+  .sheet .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .sheet .row button { flex: 1; min-width: 100px; border: 1px solid var(--line); background: var(--sand-light); border-radius: 10px; padding: 9px 6px; font-weight: 700; font-size: 13px; color: var(--ink); }
+  .sheet .row button.sell { color: #a44; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .legend span { font-size: 12px; background: var(--sand-light); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; }
+  .crossed { text-decoration: line-through; color: #a44; }
+  footer { max-width: 860px; margin: 0 auto 40px; padding: 0 16px; }
+  footer .qs { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 22px; }
+  footer h2 { font-size: 18px; margin-bottom: 10px; }
+  footer li { margin: 6px 0 6px 20px; }
+  footer li b { color: var(--ink); }
+</style>
+</head>
+<body>
+<header>
+  <span class="draft">Draft mockups — not built</span>
+  <h1>Custom lots</h1>
+  <p>No more fixed inland rows. Buy shops, boardwalks, playgrounds, sidewalks
+  and roads with beech bucks and place them on the sand to build your own lot.
+  The beach itself still grows inland only by sand extension.</p>
+</header>
+<nav>
+  <a href="#shop">1 · Shop</a>
+  <a href="#place">2 · Place it</a>
+  <a href="#lot">3 · A finished lot</a>
+  <a href="#manage">4 · Manage</a>
+  <a href="#sand">5 · Sand extension</a>
+  <a href="#questions">Open questions</a>
+</nav>
+<main>
+
+<!-- 1 · SHOP -->
+<section class="screen" id="shop">
+  <h2><span class="n">1</span>Shop — the Lots tab</h2>
+  <p class="sub">Lot pieces are ordinary shop items, priced in beech bucks.
+  Strips (boardwalk, sidewalk, road) sell by the piece so a lot can be any
+  length; the shop and playground are single pieces. Draft prices below.</p>
+  <div class="phone">
+    <div class="bar"><span>Shop</span><span class="coins">◉ 240 bb</span></div>
+    <div class="tabs"><span>Featured</span><span>Items</span><span class="on">Lots</span><span>Beaches</span></div>
+    <div class="items">
+      <div class="item">
+        <svg viewBox="0 0 120 74"><rect x="22" y="30" width="76" height="34" rx="3" fill="#f2e3c2" stroke="#c9a86a"/><rect x="22" y="30" width="76" height="12" fill="#d97b4f"/><rect x="18" y="24" width="84" height="10" rx="3" fill="#e88a5f"/><rect x="18" y="24" width="84" height="10" rx="3" fill="none" stroke="#c96a3f"/><line x1="32" y1="24" x2="32" y2="34" stroke="#fff" stroke-width="3"/><line x1="60" y1="24" x2="60" y2="34" stroke="#fff" stroke-width="3"/><line x1="88" y1="24" x2="88" y2="34" stroke="#fff" stroke-width="3"/><rect x="52" y="44" width="16" height="20" fill="#7a6c52"/><rect x="30" y="46" width="12" height="12" fill="#a8d8de"/><rect x="78" y="46" width="12" height="12" fill="#a8d8de"/></svg>
+        <div class="name">Corner shop</div>
+        <div class="desc">A little shop with an awning. Sells nothing — it just looks lived-in.</div>
+        <div class="price">◉ 60 <small>bb</small></div>
+        <button class="buy">Buy</button>
+      </div>
+      <div class="item">
+        <svg viewBox="0 0 120 74"><g stroke="#b98d54" stroke-width="2"><rect x="14" y="22" width="92" height="30" fill="#d9b47c"/><line x1="14" y1="30" x2="106" y2="30"/><line x1="14" y1="38" x2="106" y2="38"/><line x1="14" y1="46" x2="106" y2="46"/><line x1="34" y1="22" x2="34" y2="52"/><line x1="60" y1="22" x2="60" y2="52"/><line x1="86" y1="22" x2="86" y2="52"/></g></svg>
+        <div class="name">Boardwalk</div>
+        <div class="desc">Wooden planks, 4 m a piece. Lay as many as you like, in a line.</div>
+        <div class="price">◉ 15 <small>bb / piece</small></div>
+        <button class="buy">Buy</button>
+      </div>
+      <div class="item owned">
+        <svg viewBox="0 0 120 74"><path d="M20 58 L48 22 L76 58" fill="none" stroke="#d97b4f" stroke-width="4" stroke-linecap="round"/><line x1="48" y1="22" x2="48" y2="58" stroke="#d97b4f" stroke-width="3"/><rect x="70" y="30" width="34" height="8" rx="4" fill="#8fae6b"/><circle cx="88" cy="46" r="7" fill="#4f9aa3"/><line x1="88" y1="30" x2="88" y2="40" stroke="#7a6c52" stroke-width="3"/></svg>
+        <div class="name">Playground</div>
+        <div class="desc">Slide and swings on a soft play surface. One piece, 8 × 8 m.</div>
+        <div class="price">◉ 80 <small>bb</small></div>
+        <button class="buy">Owned ×1</button>
+      </div>
+      <div class="item">
+        <svg viewBox="0 0 120 74"><rect x="14" y="26" width="92" height="22" fill="#e8e0cc" stroke="#c9c0a8"/><line x1="14" y1="37" x2="106" y2="37" stroke="#c9c0a8" stroke-width="2"/><line x1="42" y1="26" x2="42" y2="48" stroke="#c9c0a8" stroke-width="2"/><line x1="74" y1="26" x2="74" y2="48" stroke="#c9c0a8" stroke-width="2"/></svg>
+        <div class="name">Sidewalk</div>
+        <div class="desc">Pale paving, 4 m a piece. Fronts a shop or edges a road.</div>
+        <div class="price">◉ 10 <small>bb / piece</small></div>
+        <button class="buy">Buy</button>
+      </div>
+      <div class="item">
+        <svg viewBox="0 0 120 74"><rect x="14" y="24" width="92" height="26" rx="3" fill="#8d8d8d"/><line x1="14" y1="37" x2="106" y2="37" stroke="#f7ecd2" stroke-width="3" stroke-dasharray="10 8"/></svg>
+        <div class="name">Coastal road</div>
+        <div class="desc">Two lanes with a dashed middle, 4 m a piece. No cars — just the road.</div>
+        <div class="price">◉ 20 <small>bb / piece</small></div>
+        <button class="buy">Buy</button>
+      </div>
+      <div class="item">
+        <svg viewBox="0 0 120 74"><rect x="14" y="20" width="92" height="34" rx="6" fill="#efdcae" stroke="#d9c48f" stroke-dasharray="5 4"/><text x="60" y="42" text-anchor="middle" font-size="13" fill="#7a6c52">Your lot here</text></svg>
+        <div class="name">Sand extension</div>
+        <div class="desc">The only way to grow inland. Still in the Beaches tab, 50 bb a row.</div>
+        <div class="price">◉ 50 <small>bb / row</small></div>
+        <button class="buy">Beaches tab →</button>
+      </div>
+    </div>
+  </div>
+  <p class="note"><b>Note:</b> prices are drafts. The old inland rows were 50 bb
+  each — strips are cheaper per piece because a lot takes several. The sand
+  extension keeps its 50 bb a row.</p>
+</section>
+
+<!-- 2 · PLACEMENT -->
+<section class="screen" id="place">
+  <h2><span class="n">2</span>Place it on the sand</h2>
+  <p class="sub">Tap a lot item in the bag and it appears as a ghost over the
+  sand. Drag to move, rotate in 90° steps, pieces snap to a 1 m grid. The
+  ghost is green where it fits and red where it doesn't — over water, off
+  the sand, or overlapping another lot piece.</p>
+  <div class="phone">
+    <div class="bar"><span>Placing · Corner shop</span><span class="coins">◉ 180 bb</span></div>
+    <div class="scene">
+      <svg viewBox="0 0 400 260">
+        <rect x="0" y="0" width="400" height="48" fill="#a8d8de"/>
+        <path d="M0 48 Q100 40 200 48 T400 48 L400 260 L0 260 Z" fill="#efdcae"/>
+        <path d="M0 52 Q100 44 200 52 T400 52" fill="none" stroke="#fff" stroke-width="3" opacity=".6"/>
+        <g stroke="#d9c48f" stroke-width="1" opacity=".7">
+          <line x1="50" y1="60" x2="50" y2="260"/><line x1="100" y1="60" x2="100" y2="260"/>
+          <line x1="150" y1="60" x2="150" y2="260"/><line x1="200" y1="60" x2="200" y2="260"/>
+          <line x1="250" y1="60" x2="250" y2="260"/><line x1="300" y1="60" x2="300" y2="260"/>
+          <line x1="350" y1="60" x2="350" y2="260"/>
+          <line x1="0" y1="100" x2="400" y2="100"/><line x1="0" y1="150" x2="400" y2="150"/>
+          <line x1="0" y1="200" x2="400" y2="200"/><line x1="0" y1="250" x2="400" y2="250"/>
+        </g>
+        <!-- ghost shop -->
+        <g opacity=".85">
+          <rect x="150" y="120" width="100" height="70" rx="4" fill="#8fae6b" fill-opacity=".35" stroke="#5d7d43" stroke-width="2" stroke-dasharray="6 4"/>
+          <rect x="160" y="132" width="80" height="36" rx="3" fill="#f2e3c2" stroke="#5d7d43" stroke-width="2"/>
+          <rect x="160" y="132" width="80" height="12" fill="#d97b4f"/>
+          <rect x="156" y="126" width="88" height="10" rx="3" fill="#e88a5f"/>
+          <rect x="192" y="148" width="16" height="20" fill="#7a6c52"/>
+        </g>
+        <text x="200" y="112" text-anchor="middle" font-size="12" fill="#5d7d43" font-weight="700">fits here ✓</text>
+        <!-- red ghost: over the water -->
+        <g opacity=".7">
+          <rect x="40" y="18" width="70" height="34" rx="4" fill="#c25b4a" fill-opacity=".3" stroke="#a33" stroke-width="2" stroke-dasharray="6 4"/>
+          <text x="75" y="66" text-anchor="middle" font-size="11" fill="#a33" font-weight="700">too wet ✕</text>
+        </g>
+        <!-- existing boardwalk strip -->
+        <g><rect x="60" y="210" width="120" height="26" fill="#d9b47c" stroke="#b98d54" stroke-width="2"/><line x1="90" y1="210" x2="90" y2="236" stroke="#b98d54" stroke-width="2"/><line x1="120" y1="210" x2="120" y2="236" stroke="#b98d54" stroke-width="2"/><line x1="150" y1="210" x2="150" y2="236" stroke="#b98d54" stroke-width="2"/></g>
+      </svg>
+    </div>
+    <div class="hud">
+      <button>↻ Rotate</button>
+      <span class="toggle"><span class="pill"></span> Snap 1 m</span>
+    </div>
+    <div class="hud">
+      <button class="ghost">Cancel</button>
+      <button class="primary">Place shop</button>
+    </div>
+  </div>
+  <p class="note"><b>Rules shown:</b> lot pieces sit on sand only — never on
+  water, and never overlapping another lot piece. A piece can sit anywhere
+  on the beach's own sand, including on a sand extension.</p>
+</section>
+
+<!-- 3 · FINISHED LOT -->
+<section class="screen" id="lot">
+  <h2><span class="n">3</span>A finished custom lot</h2>
+  <p class="sub">One beach, extended one row inland, with a shop, a boardwalk
+  in front of it, a road along the back and a playground to the side. The
+  player chose every piece and where it goes — nothing here is a fixed row.</p>
+  <div class="scene">
+    <svg viewBox="0 0 800 420">
+      <rect x="0" y="0" width="800" height="70" fill="#a8d8de"/>
+      <path d="M0 70 Q200 58 400 70 T800 70 L800 420 L0 420 Z" fill="#efdcae"/>
+      <path d="M0 76 Q200 64 400 76 T800 76" fill="none" stroke="#fff" stroke-width="4" opacity=".55"/>
+      <!-- sand extension band -->
+      <rect x="0" y="330" width="800" height="90" fill="#e3c98f" opacity=".55"/>
+      <text x="20" y="352" font-size="14" fill="#7a6c52">sand extension — 1 row</text>
+      <!-- road along the back -->
+      <g><rect x="40" y="300" width="720" height="34" rx="4" fill="#8d8d8d"/><line x1="40" y1="317" x2="760" y2="317" stroke="#f7ecd2" stroke-width="4" stroke-dasharray="16 12"/></g>
+      <!-- sidewalk in front of shop -->
+      <rect x="120" y="272" width="300" height="24" fill="#e8e0cc" stroke="#c9c0a8" stroke-width="2"/>
+      <!-- shop -->
+      <g>
+        <rect x="150" y="170" width="240" height="102" rx="4" fill="#f2e3c2" stroke="#c9a86a" stroke-width="2"/>
+        <rect x="150" y="170" width="240" height="34" fill="#d97b4f"/>
+        <rect x="142" y="158" width="256" height="18" rx="4" fill="#e88a5f" stroke="#c96a3f" stroke-width="2"/>
+        <line x1="190" y1="158" x2="190" y2="176" stroke="#fff" stroke-width="5"/><line x1="270" y1="158" x2="270" y2="176" stroke="#fff" stroke-width="5"/><line x1="350" y1="158" x2="350" y2="176" stroke="#fff" stroke-width="5"/>
+        <rect x="258" y="216" width="24" height="56" fill="#7a6c52"/>
+        <rect x="170" y="222" width="40" height="40" fill="#a8d8de" stroke="#c9a86a" stroke-width="2"/>
+        <rect x="330" y="222" width="40" height="40" fill="#a8d8de" stroke="#c9a86a" stroke-width="2"/>
+        <text x="270" y="196" text-anchor="middle" font-size="15" fill="#fff" font-weight="700">SHOP</text>
+      </g>
+      <!-- boardwalk in front of shop -->
+      <g><rect x="150" y="296" width="240" height="26" fill="#d9b47c" stroke="#b98d54" stroke-width="2"/><line x1="150" y1="304" x2="390" y2="304" stroke="#b98d54" stroke-width="2"/><line x1="150" y1="312" x2="390" y2="312" stroke="#b98d54" stroke-width="2"/><line x1="210" y1="296" x2="210" y2="322" stroke="#b98d54" stroke-width="2"/><line x1="270" y1="296" x2="270" y2="322" stroke="#b98d54" stroke-width="2"/><line x1="330" y1="296" x2="330" y2="322" stroke="#b98d54" stroke-width="2"/></g>
+      <!-- playground -->
+      <g>
+        <ellipse cx="600" cy="230" rx="110" ry="70" fill="#cfe3b8" stroke="#8fae6b" stroke-width="2"/>
+        <path d="M540 250 L590 170 L640 250" fill="none" stroke="#d97b4f" stroke-width="6" stroke-linecap="round"/>
+        <line x1="590" y1="170" x2="590" y2="250" stroke="#d97b4f" stroke-width="4"/>
+        <rect x="640" y="205" width="70" height="12" rx="6" fill="#8fae6b"/>
+        <circle cx="676" cy="232" r="11" fill="#4f9aa3"/>
+        <line x1="676" y1="217" x2="676" y2="205" stroke="#7a6c52" stroke-width="4"/>
+        <text x="600" y="290" text-anchor="middle" font-size="13" fill="#5d7d43" font-weight="700">playground</text>
+      </g>
+      <!-- a couple of shells / parasol for scale -->
+      <g><circle cx="90" cy="140" r="14" fill="#e88a5f"/><line x1="90" y1="140" x2="90" y2="110" stroke="#7a6c52" stroke-width="3"/><circle cx="90" cy="106" r="10" fill="#f2e3c2" stroke="#c9a86a"/></g>
+      <text x="90" y="180" text-anchor="middle" font-size="12" fill="#7a6c52">the beach, as before</text>
+    </svg>
+  </div>
+  <div class="legend">
+    <span>🛍 Corner shop · 60 bb</span><span>🪵 Boardwalk ×6 · 15 bb each</span>
+    <span>🛣 Road ×18 · 20 bb each</span><span>🛝 Playground · 80 bb</span>
+    <span>⬜ Sidewalk ×8 · 10 bb each</span><span>🏖 Sand extension ×1 · 50 bb</span>
+  </div>
+  <p class="note"><b>What changed vs the old rows:</b> the old boardwalk, road
+  and playground were whole 32 m rows that every beach got in the same place.
+  Here the player laid a short boardwalk only in front of their shop, a road
+  only along the back, and a playground where they wanted it.</p>
+</section>
+
+<!-- 4 · MANAGE -->
+<section class="screen" id="manage">
+  <h2><span class="n">4</span>Manage a placed piece</h2>
+  <p class="sub">Tap any lot piece on the sand to select it. Move it, rotate
+  it, send it back to the bag, or sell it back for beech bucks. Nothing is
+  permanent — a lot can be rearranged as often as the beach is.</p>
+  <div class="phone">
+    <div class="bar"><span>Your beach</span><span class="coins">◉ 180 bb</span></div>
+    <div class="scene">
+      <svg viewBox="0 0 400 240">
+        <rect x="0" y="0" width="400" height="40" fill="#a8d8de"/>
+        <path d="M0 40 Q100 34 200 40 T400 40 L400 240 L0 240 Z" fill="#efdcae"/>
+        <g><rect x="40" y="180" width="120" height="24" fill="#d9b47c" stroke="#b98d54" stroke-width="2"/></g>
+        <!-- selected shop -->
+        <g>
+          <rect x="170" y="90" width="130" height="80" rx="4" fill="#f2e3c2" stroke="#5d7d43" stroke-width="3" stroke-dasharray="8 5"/>
+          <rect x="170" y="90" width="130" height="22" fill="#d97b4f"/>
+          <rect x="166" y="84" width="138" height="12" rx="3" fill="#e88a5f"/>
+          <rect x="226" y="128" width="18" height="42" fill="#7a6c52"/>
+          <circle cx="235" cy="76" r="12" fill="#fff" stroke="#5d7d43" stroke-width="2"/>
+          <text x="235" y="81" text-anchor="middle" font-size="13" fill="#5d7d43">↻</text>
+        </g>
+        <text x="235" y="190" text-anchor="middle" font-size="12" fill="#5d7d43" font-weight="700">Corner shop — selected</text>
+      </svg>
+    </div>
+    <div class="sheet">
+      <h3>Corner shop</h3>
+      <div class="row">
+        <button>✥ Move</button>
+        <button>↻ Rotate</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button>🎒 To bag</button>
+        <button class="sell">Sell back · ◉ 40 bb</button>
+      </div>
+    </div>
+  </div>
+  <p class="note"><b>Draft:</b> sell-back at two-thirds of the buy price
+  (shop 60 → 40). "To bag" keeps the piece for another beach; selling
+  spends nothing and returns bucks at once.</p>
+</section>
+
+<!-- 5 · SAND EXTENSION -->
+<section class="screen" id="sand">
+  <h2><span class="n">5</span>How it relates to sand extension</h2>
+  <p class="sub">Sand extension is unchanged — it is still the only way to
+  grow a beach inland, and it is still playable sand you can dig, sculpt
+  and put bag items on. Lot pieces sit <i>on</i> that sand. What goes away
+  is everything else that used to come as a fixed row.</p>
+  <div class="scene">
+    <svg viewBox="0 0 800 300">
+      <rect x="0" y="0" width="800" height="46" fill="#a8d8de"/>
+      <rect x="0" y="46" width="800" height="254" fill="#efdcae"/>
+      <rect x="0" y="180" width="800" height="120" fill="#e3c98f" opacity=".6"/>
+      <line x1="0" y1="180" x2="800" y2="180" stroke="#c9a86a" stroke-width="2" stroke-dasharray="8 6"/>
+      <text x="20" y="70" font-size="15" fill="#4a3f2c" font-weight="700">the beach — water, sand, digging, as before</text>
+      <text x="20" y="205" font-size="15" fill="#7a6c52" font-weight="700">sand extension — dig it, sculpt it, build on it</text>
+      <!-- lot pieces sitting on the extension -->
+      <g><rect x="120" y="220" width="150" height="40" rx="4" fill="#f2e3c2" stroke="#c9a86a" stroke-width="2"/><rect x="120" y="220" width="150" height="14" fill="#d97b4f"/><text x="195" y="250" text-anchor="middle" font-size="12" fill="#4a3f2c">shop, placed</text></g>
+      <g><rect x="330" y="228" width="130" height="22" fill="#d9b47c" stroke="#b98d54" stroke-width="2"/><text x="395" y="266" text-anchor="middle" font-size="12" fill="#4a3f2c">boardwalk, placed</text></g>
+      <g><rect x="540" y="224" width="150" height="26" fill="#8d8d8d"/><line x1="540" y1="237" x2="690" y2="237" stroke="#f7ecd2" stroke-width="3" stroke-dasharray="10 8"/><text x="615" y="270" text-anchor="middle" font-size="12" fill="#4a3f2c">road, placed</text></g>
+      <!-- crossed-out old row -->
+      <g opacity=".85">
+        <rect x="120" y="96" width="560" height="44" rx="4" fill="#fff" fill-opacity=".45" stroke="#a33" stroke-width="2" stroke-dasharray="6 4"/>
+        <text x="400" y="124" text-anchor="middle" font-size="14" fill="#a33" font-weight="700">✕ fixed rows — no more boardwalk / road / shop rows</text>
+      </g>
+    </svg>
+  </div>
+  <p class="note"><b>Kept:</b> sand extension (leading sand rows deepen the
+  beach grid; still 50 bb a row, still in the Beaches tab).
+  <b>Going:</b> the other seven row types as rows — boardwalk, path,
+  playground, road, storefronts, dune garden, picnic grove. Their looks
+  return as lot items instead. The flat pictures on beechshore.com stop
+  drawing rows once the old system is removed.</p>
+</section>
+</main>
+
+<footer id="questions">
+  <div class="qs">
+    <h2>Open questions for Mark</h2>
+    <ol>
+      <li><b>Prices:</b> shop 60, boardwalk 15/piece, playground 80, sidewalk 10/piece, road 20/piece — or keep the old flat 50 bb for every lot piece?</li>
+      <li><b>Where in the shop:</b> a new "Lots" tab, or under the existing "Beaches" tab with the sand extension?</li>
+      <li><b>Piece sizes:</b> strips at 4 m a piece, shop 8 × 8 m, playground 8 × 8 m — or bigger pieces?</li>
+      <li><b>Sell-back:</b> two-thirds of the buy price, or something else? And should "To bag" be free while selling returns bucks?</li>
+      <li><b>Already-owned rows:</b> players who bought non-sand rows before the change — trade-in value, refund, or auto-return to the bag? (Blocks removing the old system.)</li>
+      <li><b>Roads and sidewalks joining neighbours:</b> the old rows joined across linked beaches. Should lot pieces snap/join at a shared edge, or is each lot on its own?</li>
+    </ol>
+    <p class="note" style="margin-top:14px"><b>Status:</b> mockups only — nothing
+    here is built. Development starts only after Mark approves this deck.
+    The plan is in <code>docs/BACKLOG.md</code> ("Custom lots", blocked on
+    this approval) and the old system is recorded as superseded in
+    <code>docs/INLAND_SECTIONS.md</code>.</p>
+  </div>
+</footer>
+</body>
+</html>
