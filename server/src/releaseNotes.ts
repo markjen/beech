@@ -24,6 +24,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'The whole game now works from a keyboard, a TV remote, or a controller: the arrow keys (or D-pad) move between buttons, Enter (or OK) uses the one you’re on, and Escape (or Back) goes back — in the toolbar, the shop, the bag, the inbox, settings, the pet builder and beach management.',
       'beech is on X and Instagram now, as @playbeechgames: the links are at the bottom of beech.games, the guide and beechshore.com.',
       'The connected sign-ins list in the account panel works again — it was showing “could not load connected sign-ins” instead of your Google, Apple and Steam sign-ins, so linking another sign-in from the game didn’t work either.',
+      'If part of the game is slow to load on a shaky connection, it now tries again instead of giving up and showing the “couldn’t start the beach” page.',
     ],
   },
   {
