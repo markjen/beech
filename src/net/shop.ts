@@ -171,17 +171,26 @@ let plugin: Promise<{ purchases: Purchases }> | null = null;
  * shop…". Unbox it after the await: `(await native()).purchases`.
  */
 function native(): Promise<{ purchases: Purchases }> {
-  plugin ??= import('@capgo/native-purchases').then((m) => {
-    // Finish purchases only after the server has confirmed them (see buy()):
-    // the plugin's default consumes a consumable the moment Play reports it
-    // bought, before the grant is checked — so a failed hand-over meant
-    // paid and nothing granted, with nothing left to recover. The
-    // capacitor.config value is the real switch (it applies from plugin
-    // load); this call is a backup. Best effort: a plugin without
-    // configure() must not break the shop.
-    void m.NativePurchases.configure({ autoFinishTransactions: false }).catch(() => {});
-    return { purchases: m.NativePurchases };
-  });
+  plugin ??= import('@capgo/native-purchases')
+    .then((m) => {
+      // Finish purchases only after the server has confirmed them (see buy()):
+      // the plugin's default consumes a consumable the moment Play reports it
+      // bought, before the grant is checked — so a failed hand-over meant
+      // paid and nothing granted, with nothing left to recover. The
+      // capacitor.config value is the real switch (it applies from plugin
+      // load); this call is a backup. Best effort: a plugin without
+      // configure() must not break the shop.
+      void m.NativePurchases.configure({ autoFinishTransactions: false }).catch(() => {});
+      return { purchases: m.NativePurchases };
+    })
+    .catch((e: unknown) => {
+      // A dropped chunk fetch must not poison the shop for the session:
+      // drop the cached promise so the next call retries the load (the
+      // purchase flow itself is unchanged — catalog() and products() fall
+      // back on a failure, buy() throws it for the shop dialog to show).
+      plugin = null;
+      throw e;
+    });
   return plugin;
 }
 
