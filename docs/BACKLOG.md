@@ -298,7 +298,7 @@ picked up.
   v1 — PR #214 merged 2026-11-28.
 - [x] **Live beaches, next: the save lease** (2026-11-29; PR #234): one
   saving device per beach — a per-beach lease (`sim_lease`, migration
-  51), 60 s TTL renewed by the `/here` heartbeat and by saves, explicit
+  52), 60 s TTL renewed by the `/here` heartbeat and by saves, explicit
   takeover, 409 `lease` for a non-holder's save; the edit token no longer
   gates saves (restores still go through it, old apps still save through
   it). Model first: `specs/tla/BeachEditing.tla` gains the lease and

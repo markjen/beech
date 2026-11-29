@@ -1383,7 +1383,7 @@ here: it needs the service's URL on the web OAuth client.
   before, a moved thing on a snapshot only moved when the whole beach was
   rebuilt). Not done: SSE (polling only).
 - **The save lease (2026-11-29):** one saving device per beach
-  (`sim_lease`, migration 51; docs/LIVE_SIM.md §2,
+  (`sim_lease`, migration 52; docs/LIVE_SIM.md §2,
   `specs/tla/BeachEditing.tla`). A device takes the lease when it binds a
   beach (`POST /beaches/mine/:id/lease`, holder as `X-Lease-Holder`), the
   `/here` beat renews it every 20 s, and a save without it is refused
