@@ -115,6 +115,8 @@ much a beach holds"):
     - Sim tick in Node: low **5.85 → 5.37 ms**, medium **9.96 → 9.40 ms**, high **15.47 → 14.06 ms**.
   - **Main-thread allocations** (`src/input/cameraController.ts`): `groundFootprint()`, `forward()`, and `projectDirection()` reuse scratch vectors and matrices instead of allocating every frame.
 
+- **2026-11-29 waterline figure** (`src/world/waterlineFigure.ts`, `src/render/waterlineFigure.ts`): the little figure strolling the waterline costs 2 draw calls in every scene (figure + its fading footprints) and ~1.4 KB gzip on the main bundle (the render module is a lazy chunk, 1.4 KB gzip on its own). The empty scene went 10 → 12 draws, so `scenes.0.drawCallsPerFrame` went 12 → 14 to hold that cost with headroom. Measured with the figure: main 323 KB gzip (budget 330), total 428 KB gzip (budget 430 — tight, watch it).
+
 ## Ideas, if a budget gets tight
 
 - Far neighbor beaches could skip their smallest things (shells, sea glass,

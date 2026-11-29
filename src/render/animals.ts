@@ -68,19 +68,20 @@ function addFace(b: Builder, anchors: [EyeAnchor, EyeAnchor], face: string, acce
   }
 }
 
-interface Builder {
+/** A low-poly mesh builder: positions, vertex colours (rgba), UV animation weights, indices. */
+export interface Builder {
   P: number[];
   C: number[];
   UV: number[];
   I: number[];
 }
 
-function makeBuilder(): Builder {
+export function makeBuilder(): Builder {
   return { P: [], C: [], UV: [], I: [] };
 }
 
 /** Append an oriented box with a solid vertex colour and UV animation weights. */
-function addBox(
+export function addBox(
   b: Builder,
   cx: number,
   cy: number,
@@ -281,7 +282,8 @@ function buildTreatMesh(scene: Scene): Mesh {
   return mesh;
 }
 
-function finishAnimal(scene: Scene, b: Builder, name: string): Mesh {
+/** Finish a builder into a single flat-shaded, non-pickable mesh (hidden until enabled). */
+export function finishAnimal(scene: Scene, b: Builder, name: string): Mesh {
   const vd = new VertexData();
   vd.positions = b.P;
   vd.indices = b.I;

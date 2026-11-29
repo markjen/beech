@@ -336,3 +336,36 @@ Each milestone keeps the app playable, tested, and within `perf/budget.json`.
   can spend their own food anytime.
 - **Pet hunger tone (Phase 3):** Cozy — gets sleepy / burrowed until fed, never
   dies or leaves.
+
+---
+
+## Waterline figure (2026-11-29, PR #TBD)
+
+From the footprints line (Rose, Discord #feedback 2026-11-23): a small
+ambient figure strolling the waterline in chair view, leaving fading
+footprints behind it. It did not ship with the free footprints item because
+there was no character mesh, walk animation, or fading-decal system — this
+is that new render subsystem, not an item.
+
+- **Ambient only.** The figure is always out on your own beach once it
+  boots. It has no gameplay effect, no server state, no persistence, and no
+  TLA+ model. It does not fight the footprints item: its prints are its own
+  fading trail, separate from the player's placed trails.
+- **Steering** (`src/world/waterlineFigure.ts`, pure TypeScript, config in
+  `WATERLINE_FIGURE`): strolls along the shore at 0.55 m/s, re-finding the
+  waterline every 0.6 s so it follows the tide and the swash, steps back
+  inland when a wave reaches its feet (like the chair's nudge), sidesteps
+  inland around rocks at the waterline, pauses 3–9 s to look at the sea,
+  and turns round at the ends of the beach. One print per stride (0.42 m),
+  alternating left/right; at most 48 prints, each fading over 75 s.
+- **Rendering** (`src/render/waterlineFigure.ts`): one merged low-poly mesh
+  in the animals' style (straw hat, terracotta shirt, blue shorts), driven
+  by the animal shader's leg-gait and arm-bob weights — 1 draw call. The
+  prints are a second mesh: a pool of flat ovals whose birth times ride in
+  uv.x, fading in the footprint shader (`src/render/shaders.ts`) with no
+  per-frame CPU work — 1 draw call. 2 draw calls while visible, 0 when the
+  beach is not shown; the render module is lazily imported, so the main
+  bundle grows only by the controller and the wiring.
+- **Tests:** `tests/waterlineFigure.test.ts` — movement, waterline tracking,
+  turns, pauses, footprint spacing/alternation/fade, rock avoidance, and
+  NullEngine render checks for the mesh, the trail, and the view.

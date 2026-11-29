@@ -417,6 +417,39 @@ export const ANIMALS = {
   petReach: 1.2,
 };
 
+/** The little figure strolling the waterline (docs/ANIMALS.md, "Waterline figure"). */
+export const WATERLINE_FIGURE = {
+  /** height (m) — a touch larger than life, like the crab, so it reads from the diorama */
+  height: 0.95,
+  /** unhurried strolling speed (m/s) */
+  walkSpeed: 0.55,
+  /** distance (m) between one footprint and the next */
+  strideLength: 0.42,
+  /** how far (m) each print sits to the side of the figure's path */
+  stepAside: 0.09,
+  /** a print is a little under a fifth of a footprints-trail print (src/render/objects.ts) */
+  printLength: 0.17,
+  printWidth: 0.075,
+  /** prints kept on the sand at once (a ring: the oldest is reused) */
+  maxPrints: 48,
+  /** seconds a print takes to fade away entirely */
+  fadeSeconds: 75,
+  /** water depth (m) at the figure's feet: damp sand just above the swash */
+  waterlineDepth: 0.02,
+  /** how often (s) it re-finds the waterline, so it follows the tide and the swash */
+  resampleSeconds: 0.6,
+  /** margin (m) kept inside the slab edges and from the ends of its stroll */
+  edgeMargin: 2.5,
+  /** one stroll lasts this long (s) before it pauses to look at the sea */
+  strollMin: 25,
+  strollMax: 70,
+  /** a pause to look at the sea lasts this long (s) */
+  pauseMin: 3,
+  pauseMax: 9,
+  /** chance a pause ends with it turning round instead of carrying on */
+  turnChance: 0.25,
+};
+
 /** Real weather at each place (src/world/weather.ts, server/src/weather.ts). */
 export const WEATHER = {
   /** how often the app asks the server for the weather (ms) */

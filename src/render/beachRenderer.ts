@@ -215,6 +215,8 @@ export class BeachRenderer {
     Effect.ShadersStore['beachFlatFragmentShader'] = S.flatFragment;
     Effect.ShadersStore['beachAnimalVertexShader'] = S.animalVertex;
     Effect.ShadersStore['beachAnimalFragmentShader'] = S.animalFragment;
+    Effect.ShadersStore['footprintVertexShader'] = S.footprintVertex;
+    Effect.ShadersStore['footprintFragmentShader'] = S.footprintFragment;
 
     const light = ['sunDir', 'sunCol', 'ambCol', 'shadowCol', 'cameraDir'];
     const swellUniforms = ['swellA', 'swellW', 'swellP', 'swellK', 'swellEnv', 'simTime', 'tide', 'zEdge'];
@@ -419,6 +421,31 @@ export class BeachRenderer {
     m.setFloat('clawWave', 0);
     m.setFloat('shine', shine);
     m.backFaceCulling = false;
+    if (this.hasLitState) {
+      m.setVector3('sunDir', this._sun);
+      m.setColor3('sunCol', this._sunCol);
+      m.setColor3('ambCol', this._ambCol);
+      m.setColor3('shadowCol', this._shadowCol);
+      m.setVector3('cameraDir', this._camDir);
+    }
+    return m;
+  }
+
+  /**
+   * The waterline figure's fading footprints (src/render/waterlineFigure.ts):
+   * transparent, per-print fade from `uTime` vs the birth time in uv.x.
+   * Depth writes off, so overlapping prints blend instead of z-fighting.
+   */
+  createFootprintMaterial(fadeSec = 75): ShaderMaterial {
+    const m = this.material('footprint', {
+      attributes: ['position', 'color', 'uv'],
+      uniforms: ['sunDir', 'sunCol', 'ambCol', 'shadowCol', 'cameraDir', 'uTime', 'fadeSec'],
+      samplers: [],
+    });
+    m.setFloat('uTime', 0);
+    m.setFloat('fadeSec', fadeSec);
+    this.makeTransparent(m);
+    m.disableDepthWrite = true;
     if (this.hasLitState) {
       m.setVector3('sunDir', this._sun);
       m.setColor3('sunCol', this._sunCol);

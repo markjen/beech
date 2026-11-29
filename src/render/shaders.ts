@@ -871,3 +871,45 @@ void main() {
 }
 `;
 
+// ------------------------------------------------------------------ waterline figure footprints
+
+/**
+ * Fading footprints (src/render/waterlineFigure.ts): one flat oval per print,
+ * birth time packed in `uv.x`. The vertex shader fades each print over
+ * `fadeSec` from the controller clock `uTime`, so fading costs no per-frame
+ * CPU work — only laying a print rewrites vertices.
+ */
+export const footprintVertex = /* glsl */ `
+precision highp float;
+attribute vec3 position;
+attribute vec4 color;
+attribute vec2 uv;
+uniform mat4 world;
+uniform mat4 viewProjection;
+uniform float uTime;
+uniform float fadeSec;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  float age = uTime - uv.x;
+  vAlpha = clamp(1.0 - age / fadeSec, 0.0, 1.0);
+  vColor = color.rgb;
+  gl_Position = viewProjection * world * vec4(position, 1.0);
+}
+`;
+
+export const footprintFragment = /* glsl */ `
+precision highp float;
+varying vec3 vColor;
+varying float vAlpha;
+${LIGHT_UNIFORMS}
+void main() {
+  // prints lie flat on the sand: the normal is up, so the lit colour tracks the time of day
+  vec3 N = vec3(0.0, 1.0, 0.0);
+  float ndl = dot(N, -sunDir);
+  float lit = 0.5 + 0.5 * smoothstep(-0.2, 0.5, ndl);
+  vec3 col = vColor * mix(shadowCol, sunCol, lit);
+  gl_FragColor = vec4(col, vAlpha);
+}
+`;
+
