@@ -16,6 +16,13 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    date: '2026-11-29',
+    title: 'beech on X and Instagram',
+    changes: [
+      'beech is on X and Instagram now, as @playbeechgames: the links are at the bottom of beech.games, the guide and beechshore.com.',
+    ],
+  },
+  {
     date: '2026-11-28',
     title: 'Walk around the beach in chair view, choose your own screen name, and fewer rare purchase and checkpoint mix-ups',
     changes: [
