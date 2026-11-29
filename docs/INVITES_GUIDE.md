@@ -234,8 +234,6 @@ The admin console (GIFT_CARDS_PROMOS.md, "Admin console") has a
 
 ## Follow-ups
 
-- Universal Links / App Links, so an invite opens in the phone apps (the
-  same gap as visit links).
 - An `og:image` for previews (the same gap as visit links).
 - Push for "your friend settled in" instead of waiting for the next load.
 

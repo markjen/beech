@@ -25,6 +25,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'Real money now buys beech-buck packs only — the old one-off items are no longer for sale in any store. Everything in the shop is still bought with beech bucks, as before.',
       'Digging and building up are level now: hold the shovel or the dune tool in one spot to set the depth or height, then drag — the path you drag comes out level with where you started. Keep holding while you drag and the whole stroke sinks or rises together.',
       'The whole game now works from a keyboard, a TV remote, or a controller: the arrow keys (or D-pad) move between buttons, Enter (or OK) uses the one you’re on, and Escape (or Back) goes back — in the toolbar, the shop, the bag, the inbox, settings, the pet builder and beach management.',
+      'Invite and visit links now open in the beech phone app when it’s installed, instead of in the browser — including the short beechshore.com links.',
       'beech is on X and Instagram now, as @playbeechgames: the links are at the bottom of beech.games, the guide and beechshore.com.',
       'The connected sign-ins list in the account panel works again — it was showing “could not load connected sign-ins” instead of your Google, Apple and Steam sign-ins, so linking another sign-in from the game didn’t work either.',
       'If part of the game is slow to load on a shaky connection, it now tries again instead of giving up and showing the “couldn’t start the beach” page.',

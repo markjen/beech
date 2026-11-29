@@ -407,6 +407,52 @@ Google and Apple sign-in use the native sheets (`src/net/nativeAuth.ts`). The
 setup steps (OAuth clients, Info.plist URL scheme, Apple capability, server
 client IDs) are in [BACKEND.md](BACKEND.md), "Phone apps".
 
+## App links (Universal Links / App Links)
+
+An invite (`?invite=CODE`) or visit (`?visit=CODE`) link, or a short
+beechshore.com/CODE link, opens in the phone app when it is installed
+instead of in the browser. Three pieces, all in this repo:
+
+- **The association files** are served by the production server
+  (`server/src/appLinks.ts`, wired in `server/src/rootApp.ts`):
+  `/.well-known/apple-app-site-association` and
+  `/.well-known/assetlinks.json`, `application/json`, no redirect. The
+  game hosts (`play.beech.games`, `beech.markjen.com`) claim `?visit=` /
+  `?invite=` links; `beechshore.com` claims its `/CODE` beach pages (its
+  own six-letter pages — `/rising`, `/random`, `/submit` — are excluded on
+  iOS; Android's patterns can't exclude, so they match there too and the
+  app just opens at home, `src/net/share.ts`). `beech.games` and
+  `store.beech.games` claim nothing.
+- **iOS:** `applinks:` for those three hosts in
+  `ios/App/App/App.entitlements`. The Team ID (`EP7RMU38ZM`) is in the
+  served file, not the project — it comes from App Store Connect →
+  Membership (also the `APPLE_TEAM_ID` secret). The App ID needs the
+  Associated Domains capability, which automatic signing turns on from
+  the entitlement.
+- **Android:** an `android:autoVerify="true"` intent filter on
+  `MainActivity` (`android/app/src/main/AndroidManifest.xml`) and the
+  Play app signing certificates' SHA-256 fingerprints in the served
+  `assetlinks.json` (`server/src/appLinks.ts` says where they came from).
+  If Play ever rotates the app signing key, update that list — and
+  re-register the new SHA-1s as Android OAuth clients (BACKEND.md,
+  "Phone apps").
+- **The handover:** the Capacitor App plugin (`@capacitor/app`,
+  `src/net/appLinks.ts`) gives the web code the URL — the launch URL on a
+  cold start, `appUrlOpen` for a link tapped while the app runs — and
+  `src/net/share.ts` reads the same invite / visit codes from it, so the
+  invite is kept in `localStorage` and claimed after sign-in exactly like
+  a web link's. `tests/share.test.ts` covers the parsing;
+  `server/test/appLinks.test.ts` covers the files and per-host serving.
+
+To test on a real device: install the app, tap a shared link from another
+app (Messages, Mail), and it should open the app on that beach. If it
+opens in the browser instead, fetch the file at its real URL first
+(`https://play.beech.games/.well-known/apple-app-site-association`), then
+use Apple's App Search API Validation Tool / Android Studio's App Links
+Assistant, which report verification failures. Note a fresh install
+needs one launch before the system fetches the files, and iOS caches
+them — a wrong file can take a reinstall to shake loose.
+
 ## In-app purchases (the shop)
 
 The shop sells through Apple and Google only (`@capgo/native-purchases`:
