@@ -173,13 +173,14 @@ picked up.
   saving device per owner (a lease) if two devices fighting shows up
   **(model first: extend `specs/tla/BeachEditing.tla`)**. See
   [LIVE_SIM.md](LIVE_SIM.md).
-- [ ] **Sandcastle mini-game: customize detailed sandcastles**
-  **(model first, if castles are saved, unlocked or spent)**: Rose
-  asked for more sandcastle shapes (Discord #feedback, 2026-11-23);
-  Mark (2026-11-24) chose a mini-game instead — let users build and
-  customize a detailed sandcastle (towers, walls, moat, decorations)
-  rather than adding more preset shapes. The shop sandcastle (20 beech
-  bucks, legendary) stays as is.
+- [ ] **Sandcastle designs on the server (model first)**: save a designed
+  castle to the server so it follows the player across devices (the v1
+  builder keeps it on the device only). New state the server keeps → a new
+  `specs/tla/Sandcastles.tla` first (STATE_MACHINES.md, model-first).
+- [ ] **Sandcastle builder: place towers from the keyboard**: the builder's
+  plot is pointer-first — arrow keys nudge a selected tower and Delete
+  removes it, but adding the first tower needs a tap. Presets give keyboard
+  users a full castle to place for now.
 - [ ] **Little figure walking the waterline**: from the footprints
   line (Rose, Discord #feedback 2026-11-23). A small ambient figure
   strolling the waterline in chair view, leaving fading footprints
@@ -272,6 +273,13 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Sandcastle mini-game: customize detailed sandcastles** (2026-11-29;
+  PR #235): Dirt → Build a sandcastle opens a builder (towers, walls, moat,
+  flag; Keep/Fort presets) and Place stamps the designed castle into the
+  sand in one undo step. The design is kept on this device; the shop
+  sandcastle (20 beech bucks, legendary) stays as is. No TLA+ model: no new
+  server state — the stamp is the existing sand save. Follow-ups stay open:
+  designs on the server (model first), towers from the keyboard.
 - [x] **Invites: open in the apps** (2026-11-29; agent): Universal Links /
   App Links so `?invite=` and `?visit=` links open the phone apps — the
   server serves `apple-app-site-association` and `assetlinks.json` on the

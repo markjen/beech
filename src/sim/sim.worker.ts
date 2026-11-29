@@ -176,6 +176,9 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
     case 'castle':
       sim?.moldCastle(m.x, m.y, m.shape);
       break;
+    case 'castle-design':
+      sim?.moldCastleDesign(m.x, m.y, m.design);
+      break;
     case 'undo':
       sim?.undoStroke();
       break;

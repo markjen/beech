@@ -138,6 +138,44 @@ export const SANDCASTLE = {
   flatTop: 0.6,
 };
 
+/**
+ * The sandcastle builder (Dirt → Build a sandcastle): a designed castle
+ * stamped into the sand in one tap. The design lives on a 0..1 plot; the
+ * stamp lays the plot out `plotMeters` wide on the beach. Sizes 1..3 reuse
+ * the mold's profile (size 2 is the round mold exactly).
+ */
+export const CASTLE_DESIGN = {
+  /** the plot's width on the beach, in metres */
+  plotMeters: 6,
+  /** tower radius (m) by size 1..3 */
+  towerRadius: [0.6, 0.9, 1.2],
+  /** tower height (m) by size 1..3 */
+  towerHeight: [0.36, 0.48, 0.6],
+  /** flat-top fraction of a tower's profile, as in SANDCASTLE */
+  flatTop: 0.6,
+  /** the most towers one design holds */
+  maxTowers: 6,
+  /** the most walls one design holds */
+  maxWalls: 8,
+  /** the closest two tower centres may sit, in plot units */
+  minTowerGap: 0.06,
+  /** wall ridge height (m) and half-width (m) */
+  wallHeight: 0.24,
+  wallHalfWidth: 0.2,
+  /** crenellation: the ridge's height breathes by this fraction along a wall */
+  crenelDepth: 0.25,
+  /** crenellation period along a wall (m) */
+  crenelPeriod: 0.55,
+  /** moat: how deep (m), how wide (m), and the gap (m) past the outermost tower */
+  moatDepth: 0.24,
+  moatWidth: 0.35,
+  moatGap: 0.45,
+  /** the flagged tower stands this much taller (m), with a narrow spire on top */
+  flagExtra: 0.3,
+  spireRadius: 0.16,
+  spireHeight: 0.42,
+};
+
 export const BRUSH = {
   /** brush radius on screen, CSS pixels (constant regardless of zoom) */
   screenRadiusPx: 24,

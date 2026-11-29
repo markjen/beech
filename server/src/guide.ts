@@ -297,10 +297,11 @@ export function guideHtml(now: number, foundBy: ReadonlyMap<string, string> = ne
   <li><b>Vacuum cleaner</b> picks things up with a tap or along a drag, beach snacks included.</li>
   <li><b>Bulldozer</b> flattens and scoops up things in its path.</li>
   <li>The two <b>sandcastle molds</b>, round and square (below).</li>
+  <li><b>Build a sandcastle</b> opens a little builder: place towers, join them with walls, dig a moat and fly a flag, then tap the sand to stamp the whole castle down. Your design is kept on this device, so you can stamp it again.</li>
 </ul>
 <p>Every stroke can be undone. Waves wear down what you build, and the sea fills holes near the water.</p>
 
-<p>Pick the round or square sandcastle mold under Dirt, and tap the sand to make a tower. Put towers together, shape connecting walls with Build, dig a moat, and decorate from the bag. Sandcastles erode with the beach and can be undone.</p>
+<p>Pick the round or square sandcastle mold under Dirt, and tap the sand to make a tower. Put towers together, shape connecting walls with Build, dig a moat, and decorate from the bag. Or open Build a sandcastle under Dirt to design a whole castle first — towers, walls, a moat and a flag — and stamp it down in one tap. Sandcastles erode with the beach and can be undone.</p>
 
 <h2 id="bag">Your bag</h2>
 <p>The <b>Bag</b> (in the toolbar) opens in the middle of the screen and holds things to set on the sand. Signed in, the claw machine and the item capsule machine are tiles at the top of it. Rocks, driftwood, shells, sea glass, flags, trash, seaweed, cowries and footprints are free and never run out. Pick one, choose its size with the slider, then tap the sand to set it down. With footprints, drag across the sand instead and it leaves a trail of prints along the path you draw. To move something you've set down, press and hold it until it lifts, drag it where it should go and let go (one undo puts it back). Use the vacuum or bulldozer to pick things back up; they go back in your bag.</p>

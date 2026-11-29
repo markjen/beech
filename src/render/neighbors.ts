@@ -10,6 +10,7 @@ import { NeighborApi } from '../net/account';
 import { LOCAL_BEACH, type BeachRef, type BeachState, type BeachStore } from '../net/beachStore';
 import type { Palette } from '../palette';
 import type { BrushMode, CastleShape } from '../sim/beachSim';
+import type { CastleDesign } from '../world/castleDesign';
 import type { PlacedObject } from '../sim/objects';
 import type { Swell } from '../sim/waves';
 import { BeachRenderer, OCEAN_REACH, ORIGIN_Z } from './beachRenderer';
@@ -1017,6 +1018,15 @@ export class NeighborView {
     const sim = this.sim(beachId);
     if (!sim) return;
     sim.moldCastle(sx, sy, shape);
+    sim.stepEdit(1 / SIM_HZ);
+    this.store.edited(beachId);
+  }
+
+  /** Stamp a designed sandcastle on one of your beaches. */
+  moldCastleDesign(beachId: string, sx: number, sy: number, design: CastleDesign): void {
+    const sim = this.sim(beachId);
+    if (!sim) return;
+    sim.moldCastleDesign(sx, sy, design);
     sim.stepEdit(1 / SIM_HZ);
     this.store.edited(beachId);
   }
