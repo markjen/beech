@@ -118,17 +118,6 @@ The single list of what's left to do, for the owner and for agents.
 
 ## In progress
 
-- [ ] **Pet Builder: make it yours, never make it ugly** (2026-11-28, agent):
-  a small builder for every pet — Body × Face × Detail × Palette, 108
-  combinations per species, all valid by construction, Monument Valley style
-  (direction A Chubby Coral leads, C Peachy Friend approved, B Lavender Blob
-  out). Octopus rebuilt as the reference (tall dome, curled tentacles, camo
-  capped at 0.35). New nullable `appearance` TEXT column (migration 50), not
-  the `variant` field. [PET_BUILDER.md](PET_BUILDER.md). Built, all six
-  species in v1 — PR #214 (branch `feat/pet-builder`), independent review
-  verdict LAND WITH NITS (no blocking findings), awaiting Mark's review.
-  Do NOT merge without it.
-
 ## Up next (engineering)
 
 - [x] **Apple sign-in on the web** (2026-11-26): added Apple JS SDK popup sign-in (`webAppleSignIn` in `src/net/account.ts`) to the web sign-in screen and Settings → connected sign-ins when `VITE_APPLE_CLIENT_ID` is set (`Dockerfile`, `deploy-gcp.yml`). Owner setup: create a Sign in with Apple Services ID for `play.beech.games` and set `vars.APPLE_CLIENT_ID` + include it in `vars.APPLE_CLIENT_IDS`.
@@ -250,6 +239,14 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Pet Builder: make it yours, never make it ugly** (2026-11-28; agent):
+  a small builder for every pet — Body × Face × Detail × Palette, 108
+  combinations per species, all valid by construction, Monument Valley style
+  (direction A Chubby Coral leads, C Peachy Friend approved, B Lavender Blob
+  out). Octopus rebuilt as the reference (tall dome, curled tentacles, camo
+  capped at 0.35). New nullable `appearance` TEXT column (migration 50), not
+  the `variant` field. [PET_BUILDER.md](PET_BUILDER.md). All six species in
+  v1 — PR #214 merged 2026-11-28.
 - [x] **Merch lineup, round 2** (2026-11-28; Mark): straight-on beach
   designs, the line mark, at-cost pricing per size from Printful's catalog,
   27 products. MERCH_STORE.md.
