@@ -339,6 +339,18 @@ accepted the repo's default branch, so the deploy job ran only there.
   `GET /api/inventory` for owned, unexpired non-free items. Nothing writes to
   it yet.
 
+## Hold-and-drag levelling for dig and build (2026-11-28)
+
+Holding the dig or build tool in one spot works as before and sets the
+stroke's target elevation; dragging then paints the path level with that
+target instead of digging or piling further, and holding longer while
+dragging moves the whole stroke up or down together at the normal rate.
+A quick tap still digs a dab. Implemented in `BeachSim.applyBrush`
+(`src/sim/beachSim.ts`), so it covers mouse, touch and gamepad, the live
+beach and neighbouring beaches, with no change to the brush protocol
+(same start/move/end/cancel) or undo. Flatten, smooth, bulldozer and
+vacuum are unchanged. Tests in `tests/dragLevel.test.ts`.
+
 ## More state machines and proofs (2026-11-28)
 
 Four more machines are modelled in TLA+ and tested against the real

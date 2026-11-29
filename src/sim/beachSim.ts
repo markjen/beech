@@ -149,6 +149,22 @@ export class BeachSim {
      * itself, so it is taken out of the undo delta in endStroke.
      */
     lift: { k: number; d: number }[];
+    /**
+     * hold-and-drag levelling (dig and build only): where the stroke started.
+     * While the brush stays near the hold point it digs/builds in place as
+     * before; once it travels BRUSH.levelDrag radii away, the stroke paints
+     * the dragged path level with the elevation reached at the hold point.
+     */
+    anchorX: number;
+    anchorY: number;
+    /** true once the stroke has left the hold point and is levelling */
+    leveling: boolean;
+    /** the elevation (m) the dragged section is levelled to; it keeps moving
+     * in the tool's direction while the stroke is held, and every cell
+     * levelled so far follows it together */
+    target: number;
+    /** cells levelled during this stroke (drag phase): they follow `target` */
+    leveled: Set<number>;
   } | null = null;
   /** 0..1 how hard the brush is working this tick (for audio/haptics) */
   digIntensity = 0;
@@ -1136,7 +1152,18 @@ export class BeachSim {
       j1: Math.ceil(cj),
       swept: [],
       lift: [],
+      anchorX: x,
+      anchorY: y,
+      leveling: false,
+      target: NaN,
+      leveled: new Set(),
     };
+  }
+
+  /** the elevation (m) a levelling dig/build stroke is painting toward, or null while the stroke is still working in place */
+  get levelTarget(): number | null {
+    const st = this.stroke;
+    return st && st.leveling ? st.target : null;
   }
 
   /** Mold a tower out of sand. It erodes and saves just like the rest of the beach. */
@@ -1289,11 +1316,33 @@ export class BeachSim {
     const spacing = Math.max(st.r * 0.35, this.dx * 0.5);
     const stamps = Math.max(1, Math.ceil(dist / spacing));
     const amount = (rate * dt) / stamps;
+    // Hold-and-drag levelling (dig and build only): near the hold point the
+    // brush works in place as before, and the elevation it reaches there
+    // becomes the stroke's target. Once the brush travels far enough, the
+    // stroke paints the dragged path level with that target instead of
+    // digging/building further — and while the stroke is held, the target
+    // keeps moving in the tool's direction at the normal rate, with the
+    // whole levelled section following it together.
+    if ((st.mode === 'dig' || st.mode === 'pile') && !st.leveling) {
+      const moved = Math.hypot(st.x - st.anchorX, st.y - st.anchorY);
+      if (moved > st.r * BRUSH.levelDrag) {
+        st.leveling = true;
+        // the target is the elevation reached at the hold point itself, not
+        // where the brush has moved to (that sand hasn't been worked yet)
+        st.target = this.sandAt(st.anchorX, st.anchorY);
+      }
+    }
+    if (st.leveling) {
+      const delta = (st.mode === 'dig' ? -rate * dt : rate * dt);
+      st.target += delta;
+      this.shiftLeveled(st, delta);
+    }
     for (let s = 1; s <= stamps; s++) {
       const t = s / stamps;
       const x = st.lastX + dxm * t;
       const y = st.lastY + dym * t;
-      this.stamp(st.mode, x, y, st.r, amount, dist > 1e-6 ? st.dirX : 0, dist > 1e-6 ? st.dirY : 0);
+      if (st.leveling) this.levelStamp(x, y, st.r, st.target, amount);
+      else this.stamp(st.mode, x, y, st.r, amount, dist > 1e-6 ? st.dirX : 0, dist > 1e-6 ? st.dirY : 0);
       if (st.mode === 'dozer') this.sweepAt(st, x, y, st.r * BRUSH.flattenWidth);
       else if (st.mode === 'vacuum') this.sweepAt(st, x, y, st.r);
       const [ci, cj] = this.toCell(x, y);
@@ -1306,6 +1355,62 @@ export class BeachSim {
     st.lastX = st.x;
     st.lastY = st.y;
     this.digIntensity = Math.min(1, 0.25 + rate / BRUSH.rateHeld * 0.5 + Math.min(1, speed / 3) * 0.5);
+  }
+
+  /** Sand height (m) at the cell under world point (x, y). */
+  private sandAt(x: number, y: number): number {
+    const [ci, cj] = this.toCell(x, y);
+    const i = Math.min(this.nx - 1, Math.max(0, Math.floor(ci)));
+    const j = Math.min(this.ny - 1, Math.max(0, Math.floor(cj)));
+    return this.sand[j * this.nx + i];
+  }
+
+  /**
+   * Move every cell levelled so far in this stroke by `delta` (m), so the
+   * whole dragged section follows the moving target together. A dig never
+   * goes below the rock floor; a build has no ceiling.
+   */
+  private shiftLeveled(st: NonNullable<typeof this.stroke>, delta: number): void {
+    if (delta === 0 || st.leveled.size === 0) return;
+    const { sand, bottom } = this;
+    const dig = st.mode === 'dig';
+    for (const k of st.leveled) {
+      const v = sand[k] + delta;
+      sand[k] = dig && v < bottom[k] ? bottom[k] : v;
+    }
+  }
+
+  /**
+   * One levelling dab: move the sand under the brush toward `target` (m),
+   * with the brush's usual soft edge, and remember the cells touched so
+   * they follow the target while the stroke is held. Unlike a dig it makes
+   * no rim: the dragged section comes out level. `amount` is the same
+   * per-dab depth the incremental stamp uses, so one pass reaches the
+   * target at any drag speed, like the flatten tool.
+   */
+  private levelStamp(x: number, y: number, r: number, target: number, amount: number): void {
+    const st = this.stroke;
+    if (!st) return;
+    const { nx, ny, dx, sand, bottom } = this;
+    const [ci, cj] = this.toCell(x, y);
+    const rc = r / dx;
+    const i0 = Math.max(0, Math.floor(ci - rc));
+    const i1 = Math.min(nx - 1, Math.ceil(ci + rc));
+    const j0 = Math.max(0, Math.floor(cj - rc));
+    const j1 = Math.min(ny - 1, Math.ceil(cj + rc));
+    if (i0 > i1 || j0 > j1) return;
+    const dig = st.mode === 'dig';
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
+        const q = Math.sqrt((i - ci) * (i - ci) + (j - cj) * (j - cj)) / rc;
+        if (q >= 1) continue;
+        const k = j * nx + i;
+        const w = (1 - q * q) * (1 - q * q);
+        const t = dig ? Math.max(target, bottom[k]) : target;
+        sand[k] += (t - sand[k]) * Math.min(1, w * amount * BRUSH.flattenRate);
+        st.leveled.add(k);
+      }
+    }
   }
 
   /**

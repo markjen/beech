@@ -39,6 +39,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
       'A boardwalk row’s sand now matches the beach’s sand, and the stray grass tufts around the deck are gone.',
       'Your octopus is readable from above now — its eyes sit on top of the mantle and its arms fan out at the waterline, instead of hiding underwater.',
       'The merch store has a whole new lineup — 27 things, from top-view tees to puzzles, with anything showing off beech sold at cost.',
+      'Digging and building up are level now: hold the shovel or the dune tool in one spot to set the depth or height, then drag — the path you drag comes out level with where you started. Keep holding while you drag and the whole stroke sinks or rises together.',
     ],
   },
   {
