@@ -6,9 +6,9 @@ import path from 'node:path';
 
 import { createApp } from '../src/app.js';
 import { type Db } from '../src/db.js';
-import { CATALOG_ITEMS, catalogGroup } from '../src/itemCatalog.js';
+import { CATALOG_ITEMS, WASH_IN, catalogGroup } from '../src/itemCatalog.js';
 import { createRootApp } from '../src/rootApp.js';
-import { ITEMS } from '../../src/world/items';
+import { ITEMS, WASH_ASHORE } from '../../src/world/items';
 import { openTestDb } from './testDb.js';
 
 let db: Db;
@@ -79,6 +79,10 @@ describe('the mirror matches the catalog', () => {
       const mirror = CATALOG_ITEMS.find((m) => m.id === it.id)!;
       expect(['claw', 'vending']).toContain(catalogGroup(mirror));
     }
+  });
+
+  it('the wash-ashore list matches the client’s, so the "found" collection and the shore catalog list the same sea finds', () => {
+    expect([...WASH_IN].sort()).toEqual([...WASH_ASHORE].sort());
   });
 });
 

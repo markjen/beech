@@ -53,4 +53,5 @@ Two halves, two sources of truth:
 - `src/net/account.ts` — `DigFindApi.list()`: `{ finds, counts, diggable }`.
 - `server/src/app.ts` — `GET /api/dig-finds`.
 - `tests/foundCollection.test.ts`, `tests/items.test.ts` (wash-ashore
-  list in step with the server), `server/test/digFinds.test.ts`.
+  items are free and unlimited), `server/test/itemCatalog.test.ts` (the
+  wash-ashore list in step with the server), `server/test/digFinds.test.ts`.

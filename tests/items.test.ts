@@ -6,7 +6,6 @@ import { PRODUCTS } from '../server/src/products';
 import { PRIZE_NAMES, behaviourOfKind, displayName, itemGlows, itemKind, itemRarity } from '../server/src/prizeNames';
 import { RELEASE_NOTES } from '../server/src/releaseNotes';
 import { EXTRAS, ITEMS, WASH_ASHORE, extraById, itemById, rollPlacement } from '../src/world/items';
-import { WASH_IN } from '../server/src/itemCatalog';
 import { BEHAVIOUR, OBJECT_KINDS } from '../src/sim/objects';
 import { ITEM_LOOKS } from '../src/palette';
 
@@ -37,16 +36,16 @@ describe('vending sets', () => {
 });
 
 describe('wash-ashore finds', () => {
-  it('the sea brings in free, unlimited items — and the server agrees', () => {
+  it('the sea brings in free, unlimited items', () => {
     for (const id of WASH_ASHORE) {
       const it = itemById(id);
       expect(it, id).toBeTruthy();
       expect(it!.source).toBe('free');
       expect(it!.unlimited).toBe(true);
     }
-    // the server's mirror (server/src/itemCatalog.ts), kept in step so the
-    // "found" collection and the shore catalog list the same sea finds
-    expect([...WASH_ASHORE].sort()).toEqual([...WASH_IN].sort());
+    // the server's mirror (WASH_IN in server/src/itemCatalog.ts) is kept
+    // in step in server/test/itemCatalog.test.ts — the root suite has no
+    // server dependencies, so it can't import it here
   });
 });
 
