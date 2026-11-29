@@ -308,7 +308,10 @@ describe('editing: TLC counterexamples, replayed against the server', () => {
       release();
       await Promise.all([writing, takeover]);
     }
-    expect(await answer(await save(p, 'd1', p.beaches[0], 0))).toEqual({ status: 409, why: 'fenced' });
+    expect(await answer(await saveOld(p, 'd1', p.beaches[0], 0))).toEqual({ status: 409, why: 'fenced' });
+    // a current app's save no longer goes through the token: it takes the
+    // beach's free lease and lands (docs/LIVE_SIM.md)
+    expect(await answer(await save(p, 'd1', p.beaches[0], 0))).toEqual({ status: 200 });
   });
 
   // BeachEditing.cfg, OnlyEditorWrites: Claim(d1), SaveStart, SaveTok, SaveBag, Claim(d2), SaveUpd.
