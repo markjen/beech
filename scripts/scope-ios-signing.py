@@ -14,10 +14,17 @@ package targets keep their default automatic signing.
 Usage:
     python3 scripts/scope-ios-signing.py --profile-name "Beech App Store"
 
-The profile name is quoted in the project file, so names with spaces
-are fine. Idempotent: running it twice leaves the file unchanged.
-Exits non-zero with a clear message if the App target, its Release
-configuration, or its buildSettings block cannot be found.
+For a Mac Catalyst archive the same identity is used, but the profile
+is a Mac App Store profile, so it is injected as the SDK-conditional
+variant instead — the iOS build keeps using the plain specifier:
+
+    python3 scripts/scope-ios-signing.py --mac-profile-name "Beech Mac App Store"
+
+At least one of --profile-name / --mac-profile-name is required; both
+may be given together. The profile name is quoted in the project file,
+so names with spaces are fine. Idempotent: running it twice leaves the
+file unchanged. Exits non-zero with a clear message if the App target,
+its Release configuration, or its buildSettings block cannot be found.
 """
 
 import argparse
@@ -38,9 +45,19 @@ def main():
         help="path to project.pbxproj",
     )
     parser.add_argument(
-        "--profile-name", required=True, help="provisioning profile name"
+        "--profile-name",
+        default=None,
+        help="provisioning profile name (iOS App Store profile)",
+    )
+    parser.add_argument(
+        "--mac-profile-name",
+        default=None,
+        help="Mac App Store provisioning profile name (Catalyst archive); "
+        "injected as PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]",
     )
     args = parser.parse_args()
+    if not args.profile_name and not args.mac_profile_name:
+        fail("at least one of --profile-name / --mac-profile-name is required")
 
     try:
         with open(args.pbxproj) as f:
@@ -124,23 +141,46 @@ def main():
         return new
 
     new_settings = set_setting(settings, "CODE_SIGN_STYLE", "Manual")
-    new_settings = set_setting(
-        new_settings, "PROVISIONING_PROFILE_SPECIFIER", f'"{args.profile_name}"'
-    )
+    if args.profile_name:
+        new_settings = set_setting(
+            new_settings, "PROVISIONING_PROFILE_SPECIFIER", f'"{args.profile_name}"'
+        )
+    if args.mac_profile_name:
+        new_settings = set_setting(
+            new_settings,
+            "PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]",
+            f'"{args.mac_profile_name}"',
+        )
     new_settings = set_setting(
         new_settings, "CODE_SIGN_IDENTITY", '"Apple Distribution"'
     )
 
     new_text = text[:start] + new_settings + text[i - 1 :]
 
-    # Verify: exactly one specifier in the whole file, in the App
-    # target's Release configuration, and the style is Manual there.
-    # The identity is verified inside the Release block too: the
+    # Verify: the specifier(s) actually requested are in the App target's
+    # Release configuration, exactly once each, and the style is Manual
+    # there. The identity is verified inside the Release block too: the
     # checked-in project already has CODE_SIGN_IDENTITY = "iPhone
     # Developer" in the project-level configurations, so a file-wide
     # count would be meaningless for it.
-    if new_text.count("PROVISIONING_PROFILE_SPECIFIER") != 1:
-        fail("expected exactly one PROVISIONING_PROFILE_SPECIFIER after edit")
+    plain_count = len(
+        re.findall(r"PROVISIONING_PROFILE_SPECIFIER = ", new_text)
+    )
+    mac_count = len(
+        re.findall(
+            r"PROVISIONING_PROFILE_SPECIFIER\[sdk=macosx\*\] = ", new_text
+        )
+    )
+    if plain_count != (1 if args.profile_name else 0):
+        fail(
+            f"expected {(1 if args.profile_name else 0)} plain "
+            f"PROVISIONING_PROFILE_SPECIFIER, found {plain_count}"
+        )
+    if mac_count != (1 if args.mac_profile_name else 0):
+        fail(
+            f"expected {(1 if args.mac_profile_name else 0)} "
+            f"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*], found {mac_count}"
+        )
     check = re.search(
         rf"{re.escape(release_id)} /\* Release \*/ = \{{.*?buildSettings = \{{"
         r"(.*?)\n\t\t\t\};",
@@ -149,8 +189,18 @@ def main():
     )
     if not check or "CODE_SIGN_STYLE = Manual;" not in check.group(1):
         fail("CODE_SIGN_STYLE = Manual not found in App Release settings")
-    if f'PROVISIONING_PROFILE_SPECIFIER = "{args.profile_name}";' not in check.group(1):
+    if args.profile_name and (
+        f'PROVISIONING_PROFILE_SPECIFIER = "{args.profile_name}";'
+        not in check.group(1)
+    ):
         fail("PROVISIONING_PROFILE_SPECIFIER not found in App Release settings")
+    if args.mac_profile_name and (
+        f'PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*] = "{args.mac_profile_name}";'
+        not in check.group(1)
+    ):
+        fail(
+            "PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*] not found in App Release settings"
+        )
     if 'CODE_SIGN_IDENTITY = "Apple Distribution";' not in check.group(1):
         fail('CODE_SIGN_IDENTITY = "Apple Distribution" not found in App Release settings')
     if check.group(1).count("CODE_SIGN_IDENTITY") != 1:
@@ -162,10 +212,16 @@ def main():
 
     with open(args.pbxproj, "w") as f:
         f.write(new_text)
+    scoped = "CODE_SIGN_STYLE = Manual, CODE_SIGN_IDENTITY = \"Apple Distribution\""
+    if args.profile_name:
+        scoped += f', PROVISIONING_PROFILE_SPECIFIER = "{args.profile_name}"'
+    if args.mac_profile_name:
+        scoped += (
+            f', PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*] = '
+            f'"{args.mac_profile_name}"'
+        )
     print(
-        f"scope-ios-signing: set CODE_SIGN_STYLE = Manual, "
-        f'PROVISIONING_PROFILE_SPECIFIER = "{args.profile_name}", and '
-        f'CODE_SIGN_IDENTITY = "Apple Distribution" '
+        f"scope-ios-signing: set {scoped} "
         f"in App target Release configuration ({release_id})"
     )
 
