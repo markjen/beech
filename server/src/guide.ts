@@ -17,6 +17,7 @@
 // prizeNames.ts, kept in step by tests/items.test.ts.
 
 import { BEACH_CAP } from './app.js';
+import { INSTAGRAM_PROFILE_URL, X_PROFILE_URL } from './community.js';
 import { PLACES } from './beachImage.js';
 import { CHECKPOINTS_PER_BEACH, FREE_ITEMS } from './checkpoints.js';
 import { DIG_FIND_CHANCE, DIG_FIND_DAILY_CAP, DIG_FIND_ROLL_COOLDOWN_MS } from './digFinds.js';
@@ -201,7 +202,7 @@ footer { color: var(--muted); font-size: 13px; padding: 40px 16px 32px; }
 <main>
 ${body}
 </main>
-<footer>beech · a quiet place by the sea</footer>
+<footer>beech · a quiet place by the sea · <a href="${esc(X_PROFILE_URL)}" target="_blank" rel="noopener">X</a> · <a href="${esc(INSTAGRAM_PROFILE_URL)}" target="_blank" rel="noopener">Instagram</a></footer>
 </body>
 </html>`;
 }

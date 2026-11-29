@@ -175,7 +175,11 @@ describe('the landing page and host routing', () => {
   it('/guide still works on a landing host', async () => {
     const r = await on('/guide', 'beech.games');
     expect(r.status).toBe(200);
-    expect(await r.text()).toContain('id="claw"');
+    const html = await r.text();
+    expect(html).toContain('id="claw"');
+    // the guide footer links the @playbeechgames profiles (server/src/community.ts)
+    expect(html).toContain('href="https://x.com/playbeechgames" target="_blank" rel="noopener">X</a>');
+    expect(html).toContain('href="https://www.instagram.com/playbeechgames/" target="_blank" rel="noopener">Instagram</a>');
   });
 
   it('/story (how beech was built) answers on a landing host, linked from the landing footer', async () => {
@@ -250,6 +254,9 @@ describe('the landing page and host routing', () => {
     // (server/src/community.ts — the server's permanent invite)
     expect(html).toContain('Join our Discord');
     expect(html).toContain('href="https://discord.gg/y7EGw2yg2d"');
+    // the footer also links the @playbeechgames profiles on X and Instagram
+    expect(html).toContain('href="https://x.com/playbeechgames" target="_blank" rel="noopener">X</a>');
+    expect(html).toContain('href="https://www.instagram.com/playbeechgames/" target="_blank" rel="noopener">Instagram</a>');
     expect(html).not.toContain('beech-spa-marker');
     expect((await root.request('/landing/')).headers.get('location')).toBe('/landing');
   });
