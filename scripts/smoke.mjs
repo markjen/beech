@@ -475,22 +475,24 @@ try {
     fail(`game instance lost before the final read (${state})` + (errors.length ? `; page errors: ${errors.join(' | ')}` : ''));
   }
   else console.log(`sim tick ${info.tickMs.toFixed(1)} ms, undo ${info.undoCount}, redo ${info.redoCount}`);
-  // Google Sign-In refuses the staging origin: the smoke plays anonymously
-  // and never signs in, but the app still loads the GSI library
-  // (src/net/account.ts, loadGis), and GSI checks the page origin against
-  // the Google web OAuth client's Authorized JavaScript origins. The
-  // staging origin is a per-deploy run.app URL, so it is not — and cannot
-  // be pre- — registered there: GSI logs "[GSI_LOGGER]: The given origin
-  // is not allowed for the given client ID." and its accounts.google.com
-  // requests come back 403, which Chromium also reports as "Failed to
-  // load resource" console errors. Tolerate ONLY that pair: a GSI_LOGGER
-  // origin message, and a 403 resource failure backed by an actual 403
-  // response from accounts.google.com, counted one-for-one so an extra
-  // unexplained 403 still fails. Any other page error — and any 403 from
-  // our own origin or another host — still fails the smoke. Real Google
-  // sign-in on staging stays broken until the owner adds the staging
-  // origin in the Google Cloud console; that is a portal step, not
-  // something this smoke can do.
+  // Google Sign-In loads its library on the page (src/net/account.ts,
+  // loadGis) and checks the page origin against the Google web OAuth
+  // client's Authorized JavaScript origins. The smoke runs against
+  // staging.beech.games, which IS a registered origin, so the GSI
+  // origin error should not appear. It can still appear if the smoke
+  // ever runs against an unregistered origin — a per-deploy run.app
+  // URL cannot be pre-registered — in which case GSI logs
+  // "[GSI_LOGGER]: The given origin is not allowed for the given
+  // client ID." and its accounts.google.com requests come back 403,
+  // which Chromium also reports as "Failed to load resource" console
+  // errors. Tolerate ONLY that pair: a GSI_LOGGER origin message,
+  // and a 403 resource failure backed by an actual 403 response from
+  // accounts.google.com, counted one-for-one so an extra unexplained
+  // 403 still fails. Any other page error — and any 403 from our own
+  // origin or another host — still fails the smoke. The
+  // staging.beech.games origin is registered, so real Google sign-in
+  // on staging should work (verify by hand); the run.app URL is
+  // still not an origin.
   const gsi403s = failedResponses.filter(
     (r) => r.status === 403 && r.url.startsWith('https://accounts.google.com/'),
   ).length;
