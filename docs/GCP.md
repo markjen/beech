@@ -107,10 +107,13 @@ are no secrets to add.
 | `GOOGLE_CLIENT_IDS` | web, plus iOS and Android client IDs, comma-separated |
 | `APPLE_CLIENT_IDS` | later, for Sign in with Apple |
 
-Then push to `main`. `.github/workflows/deploy-gcp.yml` runs the tests,
-builds the image, pushes it to Artifact Registry, deploys `beech`, and
-smoke-tests the live URL. The server applies database migrations at startup,
-under a Postgres advisory lock.
+Then push to `main`. `.github/workflows/deploy-staging.yml` deploys
+staging and runs e2e against it first; only when that workflow's run
+on `main` succeeds does `.github/workflows/deploy-gcp.yml` deploy the
+same commit to production (see docs/STAGING.md, "Promotion: staging
+first, then prod"). The production workflow does not run on push. The
+server applies database migrations at startup, under a Postgres
+advisory lock.
 
 **Custom domains:** the game is **https://play.beech.games** and the home
 page is **https://beech.games** (both mapped to the `beech` service; the

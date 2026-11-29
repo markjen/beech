@@ -54,8 +54,31 @@ Read these first:
   with no shared state), are in its "Model-first workflow" section and the
   `model-first` skill. A feature design doc gets a "State machine" section
   naming its spec.
+- **Production issues: model first, then a regression test.** Whenever
+  an issue is found in production — a bug, an incident, a client-error
+  spike, or a staging e2e failure that reflects prod behavior — the
+  fix must: (a) first update or extend the TLA+ model in `specs/tla/`
+  where the issue touches shared state or a state machine, and run
+  `specs/tla/check.sh` until the design holds, following the
+  model-first workflow above (the model decides which steps must be
+  one transaction, under which lock); (b) add regression test(s) that
+  fail before the fix and pass after — transition tests in
+  `server/test/stateMachines/` for state-machine issues, plus the
+  appropriate unit or e2e test; (c) update the action-to-route mapping
+  in [docs/STATE_MACHINES.md](docs/STATE_MACHINES.md) if an action or
+  route changed, and [docs/STATUS.md](docs/STATUS.md) per the existing
+  rule (update it whenever you finish or change something). If no
+  state machine is involved (rendering, copy, tuning), the regression
+  test is still required; the TLA+ step is skipped only then, and the
+  PR must say why no model change was needed. **No prod fix lands
+  without its regression test.**
 - **Review and land a PR:** Use the shared [review-pr skill](.agents/skills/review-pr/SKILL.md). Invoke it as `$review-pr 123` in Codex or `/review-pr 123` in Claude Code. Follow it through the verified merge unless the request narrows the scope.
-- **Git & PR workflow:** Always push finished work to GitHub. For bigger or higher-risk changes, push a feature branch and open a pull request. For smaller, high-confidence changes, push directly to `main`.
+- **Git & PR workflow:** All changes land via pull request — no direct
+  commits to `main`, no exceptions for small or high-confidence
+  changes. Push a feature branch and open a PR; it needs review by an
+  outside agent (a different harness/model, run by Mark elsewhere)
+  before landing — never review your own PR, and land it once it is
+  reviewed and clean (CI green, mergeable, feedback addressed).
 - `npm test` and `npm run build` must pass before every commit. CI runs both.
 - The simulation (`src/sim/`) is plain TypeScript with no DOM or Babylon
   imports, so it runs in a Web Worker and in Vitest. Keep it that way.

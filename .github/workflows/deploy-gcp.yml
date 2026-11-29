@@ -8,11 +8,18 @@ name: Deploy production (Google Cloud Run)
 #                ADMIN_EMAILS account (docs/GIFT_CARDS_PROMOS.md).
 # GitHub Pages keeps serving the public sandbox build (no sign-in).
 #
-# TRIGGER BRANCH — main is the build source:
-# The session branch `ccr-85f84f81-0scrin` was merged into `main` on
-# Nov 22, 2026, and development now lands on `main`. Trigger on `main`.
-# (The github-pages sandbox in deploy.yml still builds from the default
-# branch; that is a separate, sandbox-only workflow.)
+# TRIGGER — staging first, then prod (docs/STAGING.md, "Promotion"):
+# This workflow does NOT run on push. A push to main runs
+# .github/workflows/deploy-staging.yml, which deploys staging and runs
+# e2e against the live staging URL; only when that workflow's run on
+# main succeeds does this workflow run (workflow_run), deploying the
+# SAME commit (github.event.workflow_run.head_sha, pinned below and
+# verified against the checkout) to production. If staging e2e fails,
+# this workflow's gate job fails and production does not deploy.
+# workflow_dispatch is the manual escape hatch: it deploys the
+# dispatched branch's HEAD — use it only to redeploy a SHA that
+# staging e2e already verified, or for a production emergency (see
+# docs/STAGING.md). The production environment protection still applies.
 #
 # One-time setup and the variables below: docs/GCP.md (or infra/README.md)
 #   vars.GCP_ENABLED = 1            turns this workflow on
@@ -59,7 +66,9 @@ name: Deploy production (Google Cloud Run)
 # No keys are stored in GitHub: authentication is Workload Identity Federation,
 # and the database password lives in Secret Manager (beech-db-password).
 on:
-  push:
+  workflow_run:
+    workflows: ["Deploy staging (Google Cloud Run)"]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
@@ -72,16 +81,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The gate: production deploys only what staging e2e verified.
+  # A staging run on main that failed (deploy or e2e) makes this job
+  # fail, so the failure is visible as a failed check on the prod
+  # workflow run and the deploy job below never starts. The branches
+  # filter above already keeps staging dispatches for PR branches
+  # from triggering this workflow at all.
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a green staging run on main
+        if: ${{ github.event_name == 'workflow_run' }}
+        run: |
+          echo "staging workflow: ${{ github.event.workflow_run.name }}"
+          echo "staging conclusion: ${{ github.event.workflow_run.conclusion }}"
+          echo "staging branch: ${{ github.event.workflow_run.head_branch }}"
+          echo "staging sha: ${{ github.event.workflow_run.head_sha }}"
+          test "${{ github.event.workflow_run.conclusion }}" = "success"
+          test "${{ github.event.workflow_run.head_branch }}" = "main"
+      - name: Manual prod deploy (escape hatch)
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          echo "Manual prod deploy of ${{ github.sha }} on ${{ github.ref_name }}."
+          echo "Escape hatch only: redeploy a SHA staging e2e already verified, or a production emergency (docs/STAGING.md)."
+
   deploy:
+    needs: gate
     if: ${{ vars.GCP_ENABLED == '1' }}
     runs-on: ubuntu-latest
     environment: production
     env:
       REGION: ${{ vars.GCP_REGION }}
-      IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/beech/beech:${{ github.sha }}
-      ADMIN_IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/beech/beech-admin:${{ github.sha }}
+      # The exact commit staging e2e verified (workflow_run), or the
+      # dispatched branch HEAD (manual escape hatch). Everything below
+      # — checkout, image tags, deploy — uses this SHA, never another.
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+      - name: Verify the checkout is the verified SHA
+        run: |
+          test "$(git rev-parse HEAD)" = "$DEPLOY_SHA"
+          echo "deploying verified SHA $DEPLOY_SHA"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -97,11 +139,15 @@ jobs:
       - uses: google-github-actions/setup-gcloud@v2
       - name: Build and push the images
         run: |
+          IMAGE="$REGION-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/beech/beech:$DEPLOY_SHA"
+          ADMIN_IMAGE="$REGION-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/beech/beech-admin:$DEPLOY_SHA"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "ADMIN_IMAGE=$ADMIN_IMAGE" >> "$GITHUB_ENV"
           gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
           docker build -t "$IMAGE" \
             --build-arg "VITE_GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }}" \
             --build-arg "VITE_APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }}" \
-            --build-arg "BUILD_ID=${GITHUB_SHA:0:12}" .
+            --build-arg "BUILD_ID=${DEPLOY_SHA:0:12}" .
           docker build --target admin -t "$ADMIN_IMAGE" .
           docker push "$IMAGE"
           docker push "$ADMIN_IMAGE"
@@ -165,7 +211,7 @@ jobs:
             --allow-unauthenticated \
             --service-account "${{ vars.GCP_RUNTIME_SA }}" \
             --add-cloudsql-instances "${{ vars.GCP_SQL_INSTANCE }}" \
-            --set-env-vars "^;^DB_SOCKET=/cloudsql/${{ vars.GCP_SQL_INSTANCE }};DB_NAME=beech;DB_USER=beech;GOOGLE_CLIENT_IDS=${{ vars.GOOGLE_CLIENT_IDS }};GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }};APPLE_CLIENT_IDS=${{ vars.APPLE_CLIENT_IDS }};APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }};ALLOWED_ORIGINS=https://play.beech.games,capacitor://localhost,https://localhost,app://beech;BEECH_BUILD=${GITHUB_SHA:0:12}$PUSH_ENV" \
+            --set-env-vars "^;^DB_SOCKET=/cloudsql/${{ vars.GCP_SQL_INSTANCE }};DB_NAME=beech;DB_USER=beech;GOOGLE_CLIENT_IDS=${{ vars.GOOGLE_CLIENT_IDS }};GOOGLE_CLIENT_ID=${{ vars.GOOGLE_CLIENT_ID }};APPLE_CLIENT_IDS=${{ vars.APPLE_CLIENT_IDS }};APPLE_CLIENT_ID=${{ vars.APPLE_CLIENT_ID }};ALLOWED_ORIGINS=https://play.beech.games,capacitor://localhost,https://localhost,app://beech;BEECH_BUILD=${DEPLOY_SHA:0:12}$PUSH_ENV" \
             --set-secrets "DB_PASSWORD=beech-db-password:latest,GIFT_CODE_PEPPER=beech-gift-code-pepper:latest,XSOLLA_API_KEY=beech-xsolla-api-key:latest,XSOLLA_WEBHOOK_SECRET=beech-xsolla-webhook-secret:latest,STRIPE_GAME_SECRET_KEY=beech-stripe-game-secret-key:latest,STRIPE_WEBHOOK_SECRET=beech-stripe-webhook-secret:latest$PUSH_SECRETS" \
             --cpu 1 --memory 512Mi --concurrency 80 \
             --min-instances 0 --max-instances 10
