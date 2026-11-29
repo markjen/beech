@@ -29,6 +29,7 @@ dist-artifact/
 *.dfy.base
 
 # TLC scratch (specs/tla/check.sh)
+.local/
 specs/tla/states/
 specs/tla/_*.cfg
 specs/tla/*_TTrace_*.tla

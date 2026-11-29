@@ -637,7 +637,7 @@ export class BeachStore {
       if (gen !== this.generation) return;
       const status = statusOf(e);
       const message = (e as Error | null)?.message;
-      if (status === 409 && message === 'fenced') {
+      if (status === 409 && (message === 'fenced' || message === 'lease')) {
         this.enterFenced(id);
         return;
       }

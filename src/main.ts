@@ -926,7 +926,8 @@ async function boot() {
     lastDigFindAttempt = now;
     let res;
     try {
-      res = await digFindApi.find(pathM, durationMs);
+      // the beach it was dug on: the roll goes through that beach's lease
+      res = await digFindApi.find(pathM, durationMs, sync.id);
     } catch {
       return; // offline, or the server said not yet: nothing is lost, the roll is server-side
     }

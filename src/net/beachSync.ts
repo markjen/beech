@@ -9,6 +9,9 @@ export { countItems, type SyncState };
 const HERE_EVERY_MS = 20000;
 /** while someone else is looking at this beach, save this often so they see it live */
 const WATCHED_SAVE_MS = 5000;
+/** a viewer of its own beach polls for the holder's saves this often (live), else every 30 s */
+const VIEWER_POLL_MS = 5000;
+const VIEWER_IDLE_MS = 30000;
 
 /** The wave worker, seen from the binding: read its beach out, put another in. */
 export interface SimHost {
@@ -26,9 +29,10 @@ export interface SimHost {
  * store already holds it, so nothing is fetched again.
  *
  * While a beach is bound this app is the one simulating it, so this also
- * runs the live-beach duties (docs/LIVE_SIM.md): the `here` heartbeat, the
- * fast saves while someone watches, reloading when the server moved the
- * beach on, and the edit-session heartbeat (docs/EDIT_SESSIONS.md).
+ * runs the live-beach duties (docs/LIVE_SIM.md): the `here` heartbeat (which
+ * renews the beach's save lease), the fast saves while someone watches,
+ * reloading when the server moved the beach on, and viewing the beach live
+ * when another device holds its lease.
  */
 export class BeachSync {
   /** the beach in the worker now (null: none of yours yet) */
@@ -44,6 +48,9 @@ export class BeachSync {
   private hiddenAt = 0;
   /** the newest bind asked for (an older one that's still loading gives way) */
   private wanted: string | null = null;
+  /** the viewer poll's timer, and not before when it may ask again */
+  private viewerTimer = 0;
+  private viewerNext = 0;
 
   constructor(
     private readonly account: Account | null,
@@ -62,18 +69,10 @@ export class BeachSync {
     account.onChange(() => {
       this.watched = false;
     });
-    // the edit heartbeat: every 30 s, ask whether this instance is still
-    // the editor, so a takeover elsewhere shows up promptly even while idle
-    window.setInterval(() => {
-      if (!account.user || !account.editToken || store.fenced) return;
-      void account
-        .editSessionActive()
-        .then((active) => {
-          if (!active) store.enterFenced();
-        })
-        .catch(() => {});
-    }, 30000);
     window.setInterval(() => void this.beat(), HERE_EVERY_MS);
+    // a viewer of its own beach (another device holds its lease) polls for
+    // the holder's saves, and takes the lease back when the holder goes quiet
+    this.scheduleViewer();
     // live viewers (L5): while watched, the waves' work reaches them every few seconds
     window.setInterval(() => {
       const hidden = typeof document !== 'undefined' && document.hidden;
@@ -189,8 +188,13 @@ export class BeachSync {
       const sand = this.store.checkout(ref.id, { read: () => this.host.read(false) });
       if (!sand) return;
       this.host.write(sand);
+      // leaving the old beach: its lease is free for another device at once
+      if (old && old !== LOCAL_BEACH && old !== ref.id) void this.account?.giveUpLease(old);
       this.id = ref.id;
       for (const fn of this.boundListeners) fn(ref.id);
+      // one saving device per beach: take this beach's lease, or learn
+      // another device holds it and view instead
+      if (ref.owned && ref.id !== LOCAL_BEACH) await this.takeLeaseForBound();
       if (ref.owned && ref.id !== LOCAL_BEACH && !st.fresh) {
         this.store.settle();
         for (const fn of this.loadedListeners) fn(ref.id);
@@ -221,21 +225,78 @@ export class BeachSync {
     });
   }
 
+  /** Take the bound beach's save lease (or learn another device holds it). */
+  private async takeLeaseForBound(): Promise<void> {
+    const id = this.id;
+    const a = this.account;
+    if (!a?.user || !id || id === LOCAL_BEACH) return;
+    try {
+      if (await a.takeLease(id)) this.store.unfence();
+      else this.store.enterFenced();
+    } catch {
+      /* offline, or a server too old for leases: the next save (or beat) decides */
+    }
+  }
+
   /** Tell the server this app has the bound beach open; reload it if it moved on meanwhile. */
   private async beat(): Promise<void> {
     const id = this.id;
     const a = this.account;
     if (!a?.user || !id || id === LOCAL_BEACH || this.store.fenced || (typeof document !== 'undefined' && document.hidden)) return;
-    let r: { epoch: number; watched?: boolean } | null;
+    let r: { epoch: number; watched?: boolean; leased?: boolean } | null;
     try {
       r = await a.here(id);
     } catch {
       return; // offline: the next beat tries again
     }
     if (id !== this.id) return;
+    if (r && r.leased === false) {
+      // another device took the lease: view-only until it is taken back
+      this.store.enterFenced();
+      return;
+    }
     this.watched = !!r?.watched;
     const st = this.store.peek(id);
     if (r && st && r.epoch > (st.epoch ?? 0)) await this.reloadBound();
+  }
+
+  private scheduleViewer(): void {
+    window.clearTimeout(this.viewerTimer);
+    this.viewerTimer = window.setTimeout(() => void this.pollViewer().finally(() => this.scheduleViewer()), VIEWER_POLL_MS);
+  }
+
+  /**
+   * Poll the bound beach as a viewer (it is fenced: another device holds
+   * its lease): fetch the holder's saves when they land, and take the lease
+   * back when the holder goes quiet — the lease lapses on its own. Public
+   * so tests can drive it: the timers never fire on their own there.
+   */
+  async pollViewer(): Promise<void> {
+    const id = this.id;
+    const a = this.account;
+    if (!a?.user || !id || id === LOCAL_BEACH || !this.store.fenced) return;
+    const st = this.store.peek(id);
+    if (!st || !st.code || (typeof document !== 'undefined' && document.hidden)) return;
+    const now = Date.now();
+    if (this.viewerNext > now) return;
+    const live = await a.beachLive(st.code).catch(() => null);
+    this.viewerNext = now + (live?.live ? VIEWER_POLL_MS : VIEWER_IDLE_MS) - 100;
+    if (!live || id !== this.id) return;
+    if (st.version !== undefined && live.version !== st.version) {
+      await this.reloadBound();
+      return;
+    }
+    if (!live.live) {
+      // the holder went quiet: take the lease if it lapsed, and edit again
+      try {
+        if (await a.takeLease(id)) {
+          this.store.unfence();
+          await this.reloadBound();
+        }
+      } catch {
+        /* offline: stay a viewer, try again on the next poll */
+      }
+    }
   }
 
   /** Load the bound beach again from the server (it moved on there). */
@@ -250,11 +311,18 @@ export class BeachSync {
   }
 
   /**
-   * Take editing back here: claim a fresh token (fencing the other
-   * instances), then reload the bound beach — they may have changed it.
+   * Take editing back here: force the bound beach's save lease (the other
+   * device drops to viewing on its next heartbeat), claim a fresh edit
+   * token for restores, then reload the bound beach — they may have
+   * changed it. A lease endpoint that cannot be reached (an old server)
+   * falls back to the token claim alone, as before.
    */
   async takeOver(): Promise<void> {
     if (!this.account?.user) return;
+    if (this.id && this.id !== LOCAL_BEACH) {
+      const took = await this.account.takeLease(this.id, true).catch(() => null);
+      if (took === false) throw new Error('could not take the lease');
+    }
     await this.account.claimEditSession();
     this.store.unfence();
     await this.reloadBound();

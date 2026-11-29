@@ -161,11 +161,6 @@ picked up.
   the beach's own grid deeper). **Do not start until Mark decides what
   happens to non-sand rows players already own or placed** (trade-in
   value, refund, or auto-return to the bag).
-- [ ] **Live beaches, next**: SSE instead of polling if the 5 s polls show up in
-  Cloud Run costs; one
-  saving device per owner (a lease) if two devices fighting shows up
-  **(model first: extend `specs/tla/BeachEditing.tla`)**. See
-  [LIVE_SIM.md](LIVE_SIM.md).
 - [ ] **Sandcastle designs on the server (model first)**: save a designed
   castle to the server so it follows the player across devices (the v1
   builder keeps it on the device only). New state the server keeps → a new
@@ -304,6 +299,15 @@ picked up.
   capped at 0.35). New nullable `appearance` TEXT column (migration 50), not
   the `variant` field. [PET_BUILDER.md](PET_BUILDER.md). All six species in
   v1 — PR #214 merged 2026-11-28.
+- [x] **Live beaches, next: the save lease** (2026-11-29; PR #234): one
+  saving device per beach — a per-beach lease (`sim_lease`, migration
+  52), 60 s TTL renewed by the `/here` heartbeat and by saves, explicit
+  takeover, 409 `lease` for a non-holder's save; the edit token no longer
+  gates saves (restores still go through it, old apps still save through
+  it). Model first: `specs/tla/BeachEditing.tla` gains the lease and
+  `OnlyLeaseHolderWrites` (TLC: no error, 22,012,713 distinct states).
+  SSE was not built: the 5 s viewer polls are 217 requests in the last
+  24 h on play.beech.games — no cost evidence. See [LIVE_SIM.md](LIVE_SIM.md).
 - [x] **Merch lineup, round 2** (2026-11-28; Mark): straight-on beach
   designs, the line mark, at-cost pricing per size from Printful's catalog,
   27 products. MERCH_STORE.md.

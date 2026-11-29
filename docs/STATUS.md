@@ -1382,6 +1382,17 @@ here: it needs the service's URL on the web OAuth client.
   preview puts them (`ObjectView.glide`, called per frame from `Neighbors`;
   before, a moved thing on a snapshot only moved when the whole beach was
   rebuilt). Not done: SSE (polling only).
+- **The save lease (2026-11-29):** one saving device per beach
+  (`sim_lease`, migration 52; docs/LIVE_SIM.md §2,
+  `specs/tla/BeachEditing.tla`). A device takes the lease when it binds a
+  beach (`POST /beaches/mine/:id/lease`, holder as `X-Lease-Holder`), the
+  `/here` beat renews it every 20 s, and a save without it is refused
+  with 409 `lease` — the device drops to viewing and its viewer poll
+  takes the lease back when the holder goes quiet. Two devices can each
+  save a different beach; takeover is explicit ("Take over editing",
+  `force`). A save with no holder still goes through the edit token, as
+  before. SSE was not built with it: nothing shows the 5 s polls are a
+  cost problem.
 - e2e on 2026-11-24 after rebasing onto main 6f6fa8c: `accounts`,
   `neighbors` and `live` pass. `shore`, `beaches` and `leaderboard` time
   out at the same steps on plain main too (signing a second person in on
@@ -1428,7 +1439,8 @@ here: it needs the service's URL on the web OAuth client.
   (its sand, name, place, code, neighbors, pet, checkpoints, restores,
   `/here`, `/away/seen`, the dev `age-beach`) resolves the beach through
   `mine()` (owner only, 404 otherwise), and the sand-changing ones also need
-  the owner's edit token. Everyone else can only read, and the server's
+  the owner's edit token (saves now need the beach's save lease instead —
+  2026-11-29, see above). Everyone else can only read, and the server's
   catch-up is the only other thing that moves a beach's sand: no app code
   imports the catch-up model (`tests/bundleServer.test.ts` checks), and the
   owner's app reloads after a gap rather than catching up itself. Viewers'

@@ -128,6 +128,14 @@ export class Account {
    * so each tab, device or app holds its own.
    */
   editToken: string | null = null;
+  /**
+   * This instance's save-lease holder (docs/LIVE_SIM.md): a random per-tab
+   * id, sent as X-Lease-Holder on saves, the /here heartbeat and the lease
+   * endpoints. In memory only — never localStorage, which two tabs share —
+   * so each tab, device or app holds its own, and a reloaded tab takes the
+   * lease again (or is told another device holds it).
+   */
+  leaseHolder: string = crypto.randomUUID();
   private listeners: Listener[] = [];
 
   onChange(fn: Listener): void {
@@ -158,6 +166,45 @@ export class Account {
   /** The header beach edits carry, when this instance holds a token. */
   editHeaders(): Record<string, string> {
     return this.editToken ? { 'X-Edit-Token': this.editToken } : {};
+  }
+
+  /** The header beach saves and lease calls carry, when this instance has a holder. */
+  leaseHeaders(): Record<string, string> {
+    return { 'X-Lease-Holder': this.leaseHolder };
+  }
+
+  /**
+   * Make sure this instance holds a current edit token before an action
+   * the token still gates (a restore, the beach roster): claim a fresh one
+   * when there is none, or when another instance took over since. Saves no
+   * longer need this — they are gated by the lease, not the token.
+   */
+  async ensureEditToken(): Promise<void> {
+    if (this.editToken && (await this.editSessionActive())) return;
+    await this.claimEditSession();
+  }
+
+  /**
+   * Take this beach's save lease (POST .../lease): true when it is held
+   * now, false when another device holds it live (409). `force` steals a
+   * live lease — the takeover button. A network failure is neither: it
+   * throws, and the caller carries on without a lease (the next save
+   * takes it if it is free).
+   */
+  async takeLease(id: string | null, force = false): Promise<boolean> {
+    const res = await this.call(`${this.beachPath(id)}/lease`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...this.leaseHeaders() },
+      body: JSON.stringify({ force }),
+    });
+    if (res.status === 409) return false;
+    if (!res.ok) throw await errorOf(res, 'could not take the lease');
+    return true;
+  }
+
+  /** Give this beach's save lease up (leaving the beach): best effort. */
+  async giveUpLease(id: string | null): Promise<void> {
+    await this.call(`${this.beachPath(id)}/lease`, { method: 'DELETE', headers: { ...this.leaseHeaders() } }).catch(() => {});
   }
 
   /** Authenticated request to the API (used by NeighborApi). */
@@ -423,6 +470,9 @@ export class Account {
   }
 
   async createBeach(name: string, location: string): Promise<MyBeach> {
+    // the beach roster still goes through the edit token: claim a current
+    // one first, as restores do
+    await this.ensureEditToken();
     const res = await this.call('/api/beaches/mine', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...this.editHeaders() },
@@ -435,6 +485,7 @@ export class Account {
   }
 
   async updateBeach(id: string, patch: { name?: string; location?: string; home?: boolean }): Promise<void> {
+    await this.ensureEditToken();
     const res = await this.call(`/api/beaches/mine/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...this.editHeaders() },
@@ -445,6 +496,7 @@ export class Account {
   }
 
   async removeBeach(id: string): Promise<void> {
+    await this.ensureEditToken();
     const res = await this.call(`/api/beaches/mine/${id}`, { method: 'DELETE', headers: { ...this.editHeaders() } });
     if (!res.ok) throw await errorOf(res, 'could not remove that beach');
     await this.loadBeaches();
@@ -494,12 +546,27 @@ export class Account {
 
   /**
    * This app has the beach open and is simulating it (docs/LIVE_SIM.md): the
-   * server holds off its catch-up. Returns the beach's epoch now.
+   * server holds off its catch-up. Returns the beach's epoch now, whether
+   * anyone else is watching, and — for this instance's lease holder —
+   * whether it still holds the beach's save lease.
    */
-  async here(id: string | null): Promise<{ epoch: number; watched?: boolean } | null> {
-    const res = await this.call(`${this.beachPath(id)}/here`, { method: 'POST' });
+  async here(id: string | null): Promise<{ epoch: number; watched?: boolean; leased?: boolean } | null> {
+    const res = await this.call(`${this.beachPath(id)}/here`, { method: 'POST', headers: { ...this.leaseHeaders() } });
     if (!res.ok) return null;
-    return (await res.json()) as { epoch: number; watched?: boolean };
+    return (await res.json()) as { epoch: number; watched?: boolean; leased?: boolean };
+  }
+
+  /**
+   * A viewer's poll (docs/LIVE_SIM.md): the beach's version now (fetch its
+   * sand again when it changes) and whether its owner is on it right now.
+   * BeachSync uses it for a beach of yours you are viewing because another
+   * device holds its lease; NeighborApi delegates here.
+   */
+  async beachLive(code: string): Promise<{ version: number; live: boolean } | null> {
+    const prefix = this.user ? '/api/beaches' : '/api/public/beaches';
+    const res = await this.fetch(`${prefix}/${encodeURIComponent(code)}/live`);
+    if (!res.ok) return null;
+    return (await res.json()) as { version: number; live: boolean };
   }
 
   /** What the sea did to this beach since its owner last looked (docs/LIVE_SIM.md), or null. */
@@ -559,8 +626,11 @@ export class Account {
           .map(([k, v]) => `${k}=${v}`)
           .join(','),
         ...(epoch === undefined ? {} : { 'X-Beach-Epoch': String(epoch) }),
-        // the edit token: only the current editor's saves go through
+        // the edit token: an old app's saves still go through it (the lease
+        // below decides for this app); the lease holder: only the device
+        // holding this beach's save lease may save it
         ...this.editHeaders(),
+        ...this.leaseHeaders(),
         // how many things this app keeps (the server refuses saves from apps that keep fewer than a beach holds)
         'X-Beach-Max': String(MAX_OBJECTS),
         // this app keeps sand rows inland (a grid deeper than it is wide)
@@ -583,6 +653,8 @@ export class Account {
       if (res.status === 409) {
         const data = (await res.json().catch(() => ({}))) as { error?: string };
         if (data.error === 'fenced') throw new ApiError(409, 'fenced');
+        // another device holds this beach's save lease now
+        if (data.error === 'lease') throw new ApiError(409, 'lease');
         // more of something than the bag holds (BeachStore retries once after saving your other beaches)
         if (data.error === 'short') throw new ApiError(409, 'short');
       }
@@ -698,6 +770,9 @@ export class CheckpointApi {
    * Returns the id of the "before restoring" checkpoint (for undo).
    */
   async restore(beachId: string, checkpoint: string, mode: 'strict' | 'drop-missing' = 'strict'): Promise<{ undo: string | null; dropped: number; epoch: number }> {
+    // restores still go through the edit token: claim a current one first,
+    // so a restore from a device another instance fenced still works
+    await this.account.ensureEditToken();
     const res = await this.account.fetch(`/api/beaches/mine/${beachId}/restore`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...this.account.editHeaders() },
@@ -949,10 +1024,7 @@ export class NeighborApi {
    * sand again when it changes) and whether its owner is on it right now.
    */
   async beachLive(code: string): Promise<{ version: number; live: boolean } | null> {
-    const prefix = this.account.user ? '/api/beaches' : '/api/public/beaches';
-    const res = await this.account.fetch(`${prefix}/${encodeURIComponent(code)}/live`);
-    if (!res.ok) return null;
-    return (await res.json()) as { version: number; live: boolean };
+    return this.account.beachLive(code);
   }
 
   async newCode(beachId?: string): Promise<string> {
@@ -1358,11 +1430,11 @@ export class DigFindApi {
   }
 
   /** One roll for a finished dig stroke: `found` false is a normal miss. */
-  async find(pathM: number, durationMs: number): Promise<DigFindResult> {
+  async find(pathM: number, durationMs: number, beachId?: string | null): Promise<DigFindResult> {
     const res = await this.account.fetch('/api/dig-finds', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...this.account.editHeaders() },
-      body: JSON.stringify({ pathM, durationMs }),
+      headers: { 'Content-Type': 'application/json', ...this.account.editHeaders(), ...this.account.leaseHeaders() },
+      body: JSON.stringify({ pathM, durationMs, ...(beachId ? { beachId } : {}) }),
     });
     if (!res.ok) throw await errorOf(res, 'nothing buried here');
     return (await res.json()) as DigFindResult;

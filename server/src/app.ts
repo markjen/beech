@@ -9,6 +9,9 @@
 //   GET    /api/version                                    -> { build } (this deployment's build id; 'dev' when unset)
 //   GET    /api/beach                                      -> sand bytes + X-Beach-* headers | 404
 //   PUT    /api/beach            sand bytes, X-Beach-Location/Nx/Ny -> { version, updatedAt } (+ largeEdit / largeEditCheckpoint when the save reshaped the beach)
+//   POST   /api/beach/lease      X-Lease-Holder, { force? }  -> { ok, expiresAt } | 409 { error: 'lease' } (take the save lease)
+//   DELETE /api/beach/lease      { holder }                -> 204 (give the save lease up)
+//   POST   /api/beaches/mine/:id/lease, DELETE .../lease   the same, for a non-home beach
 //   DELETE /api/account                                    -> 204 (user, sessions, beach, neighbor links)
 //   POST   /api/account/link-code                          -> { code, expiresAt } (10-min one-time code)
 //   POST   /api/account/link/preview   { code }            -> { preview } (what merging this account would do)
@@ -24,7 +27,7 @@
 //   POST   /api/neighbors/code                             -> { code } (new code; old one stops working)
 //   POST   /api/gifts            { code, item }            -> { item, to: { name, code } }
 //   GET    /api/inventory                                  -> { items: [{ item, quantity, source, ... }] }
-//   POST   /api/dig-finds        { pathM, durationMs }     -> { found, item?, rarity?, findsToday, findsLeft, nextFindsAt }
+//   POST   /api/dig-finds        { pathM, durationMs, beachId? } -> { found, item?, rarity?, findsToday, findsLeft, nextFindsAt }
 //   POST   /api/store/web-checkout { productId }           -> { order, url }  (web only; Xsolla Pay Station)
 //   GET    /api/store/web-orders/:id                       -> { order }
 //   POST   /api/store/xsolla/webhook                       Xsolla's signed webhooks (no session)
@@ -158,7 +161,7 @@ import {
   ladderReward,
 } from './referrals.js';
 import { createRateLimiter, logEvent, parseClientEvent, routeLabel } from './observability.js';
-import { createLiveBeaches, liveConfig, type LiveConfig } from './liveBeach.js';
+import { createLiveBeaches, giveUpLease, liveConfig, takeLease, type LiveConfig } from './liveBeach.js';
 import { createPaymentToken, payStationUrl, verifyWebhookSignature, xsollaError, type CreateToken, type XsollaConfig, type XsollaWebhook } from './xsolla.js';
 import { createCheckoutSession, verifyStripeSignature, type CreateCheckoutSession, type StripeConfig, type StripeEvent } from './stripe.js';
 import { finalizeSteamTxn, initSteamTxn, type SteamStoreConfig } from './steamStore.js';
@@ -266,7 +269,7 @@ class CopyShort extends Error {
 }
 const BEACH_HEADERS = ['X-Beach-Location', 'X-Beach-Nx', 'X-Beach-Ny', 'X-Beach-Version', 'X-Beach-Updated', 'X-Beach-Epoch', 'X-Beach-Simulated-Until'];
 /** request-only headers the app sends cross-origin (the phone apps) */
-const REQUEST_HEADERS = ['X-Beach-Items', 'X-Beach-Max', 'X-Beach-Deep', 'X-Checkpoint-Name', 'X-App-Build', 'X-App-Hosted', 'X-Edit-Token'];
+const REQUEST_HEADERS = ['X-Beach-Items', 'X-Beach-Max', 'X-Beach-Deep', 'X-Checkpoint-Name', 'X-App-Build', 'X-App-Hosted', 'X-Lease-Holder', 'X-Edit-Token'];
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I
 
 const fail = (status: 400 | 401 | 403 | 404 | 409 | 413 | 426 | 429 | 500, message: string): never => {
@@ -1202,9 +1205,27 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       throw e;
     }
     const now = Date.now();
-    // only the current editor may save: an older tab or device, or an app too
-    // old to send the token, must not overwrite what the editor has since done
-    await requireEditToken(c);
+    // One saving device per beach (docs/LIVE_SIM.md): a save from an app
+    // that sends a lease holder is gated by that beach's lease — a live
+    // lease held by another device refuses it (409 `lease`), and the
+    // holder's own save renews the lease (inside the write's transaction,
+    // below). An app too old to send a holder falls back to the edit
+    // token, exactly as before: no token at all is 426, a stale one is
+    // 409 `fenced`. The lease check here is the fast refusal, before any
+    // snapshot is taken; the transaction below checks again.
+    const holder = (c.req.header('X-Lease-Holder') ?? '').slice(0, 128) || null;
+    if (holder) {
+      const leased = await db.query<{ holder: string; expires_at: string }>(
+        'SELECT holder, expires_at FROM sim_lease WHERE beach_id = $1',
+        [beachId],
+      );
+      const row = leased[0];
+      if (row && row.holder !== holder && Number(row.expires_at) > liveClock()) fail(409, 'lease');
+    } else {
+      // only the current editor may save: an older tab or device, or an app
+      // too old to send the token, must not overwrite what the editor has done
+      await requireEditToken(c);
+    }
     // a save made before a restore (another device still showing the old
     // sand) mustn't overwrite it. The epoch header is still checked when
     // sent (every current app sends it); the edit token above is what closes
@@ -1250,10 +1271,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (!big.large) await maybeAutoSave(beachId, c.get('user').id, now);
     const saveStart = performance.now();
     // the checks above answer most refusals before any snapshot is taken;
-    // the token and the bag are checked again here, with the write
-    const written = await asEditor(c, async (tx) => {
+    // the lease (or token) and the bag are checked again here, with the write
+    const writeSave = async (tx: Db): Promise<{ short: Short[]; rows: { version: number; epoch: number }[]; leased?: boolean }> => {
       const shortNow = await overBag(c.get('user').id, beachId, placed, tx);
-      if (shortNow.length) return { short: shortNow, rows: [] };
+      if (shortNow.length) return { short: shortNow, rows: [] as { version: number; epoch: number }[] };
       const rows = await tx.query<{ version: number; epoch: number }>(
         `UPDATE beach SET location = $2, nx = $3, ny = $4, version = version + 1, updated_at = $5, sand = $6, items = $7, simulated_until = $9
           WHERE id = $1 AND ($8::int IS NULL OR epoch <= $8::int) RETURNING version, epoch`,
@@ -1261,7 +1282,19 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         'beach.save',
       );
       return { short: [] as Short[], rows };
-    });
+    };
+    // A lease holder's save claims the lease first, in the same transaction
+    // as the write, so a forced takeover cannot land between the claim and
+    // the write (specs/tla/BeachEditing.tla, SaveAtomic). The claim also
+    // renews the lease, so saving is itself a renewal.
+    const written = holder
+      ? await withPlayerWriteLock(c.get('user').id, async (tx) => {
+          const claimed = await takeLease(tx, beachId, holder, false, liveClock());
+          if (!claimed.ok) return { short: [] as Short[], rows: [] as { version: number; epoch: number }[], leased: false };
+          return { ...(await writeSave(tx)), leased: true };
+        })
+      : await asEditor(c, writeSave);
+    if (holder && written.leased === false) fail(409, 'lease');
     if (written.short.length) {
       logEvent('save_over_bag', { items: written.short.length }, 'WARNING');
       return c.json({ error: 'short', short: written.short }, 409);
@@ -1288,13 +1321,43 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // The owner's app has this beach open and is simulating it (docs/LIVE_SIM.md):
   // a heartbeat every 20 s keeps the server's catch-up off it. The reply's
   // epoch tells the app if the beach changed under it (a catch-up or restore
-  // that ran while it was in the background): it reloads.
+  // that ran while it was in the background): it reloads. With a lease
+  // holder (X-Lease-Holder), the beat also renews that holder's lease, or
+  // takes it when it is free, and says whether this holder holds it now.
   const here = async (c: Context<Env>, beachId: string) => {
-    const r = await live.here(beachId);
+    const holder = (c.req.header('X-Lease-Holder') ?? '').slice(0, 128) || undefined;
+    const r = await live.here(beachId, holder);
     if (!r) fail(404, 'no such beach');
     return c.json(r);
   };
   app.post('/beach/here', requireUser, async (c) => here(c, await homeOf(c.get('user').id)));
+
+  // One saving device per beach (docs/LIVE_SIM.md): take the save lease
+  // (force steals a live one — the takeover button), or give it up on
+  // leaving the beach. The take runs under the player's lock, so it cannot
+  // land between a save's lease check and its write (as Claim does for the
+  // edit token). The holder travels as X-Lease-Holder, as on saves.
+  const lease = async (c: Context<Env>, beachId: string) => {
+    const holder = (c.req.header('X-Lease-Holder') ?? '').slice(0, 128);
+    if (!holder) fail(400, 'expected X-Lease-Holder');
+    const force = await c.req
+      .json()
+      .then((b) => (b as { force?: unknown }).force === true)
+      .catch(() => false);
+    const taken = await withPlayerWriteLock(c.get('user').id, (tx) => takeLease(tx, beachId, holder, force, liveClock()));
+    if (!taken.ok) return c.json({ error: 'lease' }, 409);
+    return c.json({ ok: true, expiresAt: taken.expiresAt });
+  };
+  const unlease = async (c: Context<Env>, beachId: string) => {
+    const holder = (c.req.header('X-Lease-Holder') ?? '').slice(0, 128);
+    if (!holder) fail(400, 'expected X-Lease-Holder');
+    await giveUpLease(db, beachId, holder);
+    return c.body(null, 204);
+  };
+  app.post('/beach/lease', requireUser, async (c) => lease(c, await homeOf(c.get('user').id)));
+  app.delete('/beach/lease', requireUser, async (c) => unlease(c, await homeOf(c.get('user').id)));
+  app.post('/beaches/mine/:id/lease', requireUser, async (c) => lease(c, await mine(c, c.req.param('id'))));
+  app.delete('/beaches/mine/:id/lease', requireUser, async (c) => unlease(c, await mine(c, c.req.param('id'))));
 
   // "While you were away" (docs/LIVE_SIM.md): what the sea did to one of your
   // beaches since you last opened it, as one summary. `seen` marks it read.
@@ -2062,12 +2125,25 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.post('/dig-finds', requireUser, async (c) => {
     const me = c.get('user').id;
     const now = clock();
-    const { pathM, durationMs } = await body<{ pathM?: number; durationMs?: number }>(c);
+    const { pathM, durationMs, beachId } = await body<{ pathM?: number; durationMs?: number; beachId?: unknown }>(c);
     if (!Number.isFinite(pathM) || !Number.isFinite(durationMs) || pathM! < 0 || durationMs! < 0)
       fail(400, 'expected { pathM, durationMs }');
     if (!qualifiesForFind(pathM!, durationMs!)) fail(409, 'dig a little more first');
-    // digging changes the beach: only the current editor rolls for a find
-    await requireEditToken(c);
+    // digging changes the beach: only the device editing it rolls for a find.
+    // The lease holder for the beach it was dug on, or — for an app too old
+    // to send a holder — the current edit token, as before.
+    const holder = (c.req.header('X-Lease-Holder') ?? '').slice(0, 128) || null;
+    const beach = typeof beachId === 'string' && beachId ? beachId : null;
+    if (holder && beach) {
+      const leased = await db.query<{ holder: string; expires_at: string }>(
+        'SELECT holder, expires_at FROM sim_lease WHERE beach_id = $1',
+        [beach],
+      );
+      const row = leased[0];
+      if (!row || row.holder !== holder || Number(row.expires_at) <= liveClock()) await requireEditToken(c);
+    } else {
+      await requireEditToken(c);
+    }
     const set = currentSet(now) ?? fail(409, 'nothing buried here yet');
     const today = pullDay(now);
     // the cap and the cooldown, before the roll (the claim below re-checks,
