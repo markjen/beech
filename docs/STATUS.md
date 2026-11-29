@@ -2096,10 +2096,29 @@ Players can choose a screen name instead of using their real name from Google/Ap
   worker like the molds and on linked beaches through
   `NeighborView.moldCastleDesign`.
 - A stamped castle is sand, not an object: it erodes, saves and undoes with
-  the beach, and the shop's legendary sandcastle item is untouched. No TLA+
-  model: no new server state — the design lives on the device and the stamp
-  is the existing sand save (BeachEditing). Server-saved designs (so they
-  follow the player across devices) stay a backlog follow-up, model first.
+  the beach, and the shop's legendary sandcastle item is untouched. The
+  design lives on the device and the stamp is the existing sand save
+  (BeachEditing), so stamping needed no model; the designs themselves moved
+  to the server after this (named designs, `specs/tla/Sandcastles.tla`, 20 a
+  player, last write wins) — see below.
 - Not done: adding the first tower from the keyboard (the plot is
   pointer-first; presets give keyboard users a full castle to place).
+
+## Sandcastle designs on the server (2026-11-29)
+
+- A designed castle can be kept on the server under a name, so it follows
+  the player across devices: the builder (signed in) has a Saved row — name
+  the working design and Save design; tap a saved name to load it onto the
+  plot, × to delete it. Saving a name already kept overwrites it. The device
+  copy (`localStorage`) still works offline; the server list just isn't there
+  until you're back.
+- New server state, so model first: `specs/tla/Sandcastles.tla` (the count
+  check and the upsert in one transaction under the player lock, the upsert
+  one statement so a stored design is always one saved whole), migration 53
+  (`castle_designs`, one row per name per player), `POST/GET/DELETE
+  /api/castle-designs` (`server/src/castleDesigns.ts` validates the design
+  itself, never trusting the client), `server/test/stateMachines/sandcastles.test.ts`
+  (transitions, the limit race replayed, random walks against
+  `sandcastlesModel.ts`). No sharing between players, no marketplace, no
+  versioning beyond last-write-wins.
 

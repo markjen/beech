@@ -25,6 +25,7 @@ rest of `npm test` in `server/`. No E2E, no rendering.
 | Buried finds | `DigFinds.tla` | `digFinds.test.ts` | more than 3 finds a day, two rolls inside 30 s, a roll from before midnight counted on the new day |
 | Shop orders and refunds | `ShopOrders.tla` | `shop.test.ts` | a payment granted twice, a refund that doesn't stick, a paid order left ungranted (app stores, Xsolla, Steam) |
 | Checkpoints | `Checkpoints.tla` | `checkpoints.test.ts` | more named checkpoints than the limit, the 16 MB store overfilled by two at once |
+| Sandcastle designs | `Sandcastles.tla` | `sandcastles.test.ts` | two devices saving at the limit, a design saved half-written |
 
 ## How it fits together
 
@@ -41,7 +42,8 @@ rest of `npm test` in `server/`. No E2E, no rendering.
    seconds to minutes.
 3. **Reference models.** `snacksModel.ts`, `editingModel.ts`,
    `neighborsModel.ts`, `copyModel.ts`, `bucksModel.ts`, `clawModel.ts`,
-   `digFindsModel.ts`, `shopModel.ts`, `checkpointsModel.ts` and the rest are the specs in TypeScript, `Fixed = TRUE`, one
+   `digFindsModel.ts`, `shopModel.ts`, `checkpointsModel.ts`,
+   `sandcastlesModel.ts` and the rest are the specs in TypeScript, `Fixed = TRUE`, one
    action at a time. Each method is one TLA+ action and returns the HTTP
    answer the server should give.
 4. **Tests**, in three layers per machine:
@@ -455,6 +457,27 @@ automatic slot, and the store's bytes (one unit a checkpoint). Two devices.
 Invariants: `NamedWithinLimit`, `FitsWhenAdded` (a restore's own slot may
 take the store over; the next checked write is refused). The two-statement
 build broke both; `checkpoints.test.ts` replays them.
+
+## Sandcastle designs (`Sandcastles.tla`)
+
+State: the player's named designs (`castle_designs`: one row per name, the
+design as validated JSON), and each save's step. One player, two devices.
+
+| Action | Route | Code |
+| --- | --- | --- |
+| `SaveCheck`, `SaveWrite` | `POST /api/castle-designs {name, design}` | the count check and the upsert in one transaction under `withPlayerWriteLock`; the upsert is one statement (`INSERT ... ON CONFLICT (owner_id, name) DO UPDATE`), so a stored design is always one that was saved whole |
+| `Delete` | `DELETE /api/castle-designs/:id` | one `DELETE` keyed by the owner's row |
+| `Load`, `List` | `GET /api/castle-designs/:id`, `GET /api/castle-designs` | reads, keyed by the owner |
+
+Invariants: `NamedWithinLimit` (never more named designs than the limit,
+20 a player) and `WholeDesign` (a stored design is always one that was
+saved whole; two saves of one name leave the last one written, never a
+mix). The two-statement form breaks the first: two devices saving
+different new names with one slot free both pass the count check.
+`sandcastles.test.ts` replays that (paused before the transaction, one
+save in the gap) and runs transitions and seeded random walks against
+`sandcastlesModel.ts`. Ownership is a transition test, not a TLC
+invariant: another player's design answers 404 on load and delete.
 
 ## Bugs found (2026-11-28), all fixed
 

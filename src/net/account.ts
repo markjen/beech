@@ -1,4 +1,5 @@
 import type { PetSpecies } from '../world/pets';
+import type { CastleDesign } from '../world/castleDesign';
 import { isPackagedApp, usesHostedClient } from '../platform/runtime';
 import { clientCountry } from './country';
 import { nativeSignOut, SignInCancelled } from './nativeAuth';
@@ -786,6 +787,61 @@ export class CheckpointApi {
     }
     if (!res.ok) throw await errorOf(res, 'could not restore');
     return (await res.json()) as { undo: string | null; dropped: number; epoch: number };
+  }
+}
+
+// ---------------------------------------------------------------- castle designs
+/** A sandcastle design kept on the server (specs/tla/Sandcastles.tla). */
+export interface CastleDesignDto {
+  id: string;
+  name: string;
+  design: CastleDesign;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CastleDesignList {
+  /** named designs one player may keep */
+  limit: number;
+  designs: CastleDesignDto[];
+}
+
+export class CastleDesignApi {
+  constructor(private readonly account: Account) {}
+
+  /** false while signed out: the builder then keeps the design on this device only */
+  get signedIn(): boolean {
+    return !!this.account.user;
+  }
+
+  private async json<T>(path: string, init: RequestInit = {}, fallback = 'something went wrong'): Promise<T> {
+    const res = await this.account.fetch(path, init);
+    if (!res.ok) throw await errorOf(res, fallback);
+    return (await res.json()) as T;
+  }
+
+  list(): Promise<CastleDesignList> {
+    return this.json('/api/castle-designs', {}, 'could not load your saved designs');
+  }
+
+  /** save the design under a name (a name already kept is overwritten, last write wins) */
+  async save(name: string, design: CastleDesign): Promise<CastleDesignDto> {
+    const r = await this.json<{ design: CastleDesignDto }>(
+      '/api/castle-designs',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, design }) },
+      'could not save the design',
+    );
+    return r.design;
+  }
+
+  async load(id: string): Promise<CastleDesignDto> {
+    const r = await this.json<{ design: CastleDesignDto }>(`/api/castle-designs/${id}`, {}, 'could not load that design');
+    return r.design;
+  }
+
+  async remove(id: string): Promise<void> {
+    const res = await this.account.fetch(`/api/castle-designs/${id}`, { method: 'DELETE' });
+    if (!res.ok) throw await errorOf(res, 'could not delete it');
   }
 }
 

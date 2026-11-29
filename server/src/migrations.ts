@@ -1212,6 +1212,22 @@ const MIGRATIONS: string[] = [
     expires_at BIGINT NOT NULL
   );
   `,
+  // 53: Named sandcastle designs on the server (specs/tla/Sandcastles.tla).
+  // One row per name per player: saving a name already kept overwrites it
+  // (last write wins), so the name is the key, not the id. The design is
+  // versioned JSON, validated by the server (server/src/castleDesigns.ts).
+  `
+  CREATE TABLE castle_designs (
+    id UUID PRIMARY KEY,
+    owner_id UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    design TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE (owner_id, name)
+  );
+  CREATE INDEX castle_designs_owner ON castle_designs (owner_id, updated_at DESC);
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

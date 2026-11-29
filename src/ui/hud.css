@@ -1319,6 +1319,22 @@
   display: none;
 }
 
+.castle-builder-saved.hidden,
+.castle-builder-saved-list.hidden {
+  display: none;
+}
+
+.castle-builder-name {
+  width: 150px;
+  padding: 6px 10px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: inherit;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+}
+
 .castle-builder-opt {
   display: inline-flex;
   flex: none;
