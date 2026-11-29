@@ -145,18 +145,19 @@ than the `.p12`, the archive fails with a signing-identity mismatch —
 regenerate the profile against the right certificate.
 
 **Scoping the signing settings to the App target.** Do not pass
-`CODE_SIGN_STYLE=Manual` or `PROVISIONING_PROFILE_SPECIFIER` on the
-`xcodebuild archive` command line: those settings propagate to every
-target in the scheme, including the Swift Package dependencies
-(AppAuth, GoogleSignIn, ...), which fail the archive with "does not
-support provisioning profiles". The workflow instead runs
+`CODE_SIGN_STYLE=Manual`, `PROVISIONING_PROFILE_SPECIFIER`, or
+`CODE_SIGN_IDENTITY` on the `xcodebuild archive` command line: those
+settings propagate to every target in the scheme, including the Swift
+Package dependencies (AppAuth, GoogleSignIn, ...), which fail the
+archive with "does not support provisioning profiles"
+(style/specifier) or "conflicting provisioning settings" (identity —
+run 46210783323). The workflow instead runs
 `scripts/scope-ios-signing.py` (after installing the profile, before
-the archive) to inject both settings into the App target's Release
-configuration in `project.pbxproj` at CI time only, using the
+the archive) to inject all three settings into the App target's
+Release configuration in `project.pbxproj` at CI time only, using the
 installed profile's name — the checked-in project stays generic and
-the package targets keep automatic signing. `CODE_SIGN_IDENTITY` and
-`DEVELOPMENT_TEAM` stay on the command line: the package targets are
-static libraries and are never signed, so those are harmless there.
+the package targets keep automatic signing. Only `DEVELOPMENT_TEAM`
+stays on the command line: it produced no errors in either run.
 
 **Expiry and rotation.** Distribution certificates last about a year
 (Apple shows the expiry in the portal and in Keychain); provisioning
