@@ -3,6 +3,34 @@
 //   SMOKE_URL=http://localhost:5173/ node scripts/smoke.mjs   -> test a running dev server
 // Checks: app boots, frames flow, a mouse dig changes the sand, undo restores it,
 // redo re-applies it, and a quick second finger cancels a touch dig.
+//
+// How it runs (the staging failures of Nov 29, 2026, PR #251):
+// - ?norender&fast&quality=low, like the other *-e2e scripts
+//   (scripts/lib/e2e.mjs): the smoke only reads game state through
+//   window.__beech, never a pixel, so the SwiftShader WebGL draws are
+//   pure overhead — and on a CPU-only runner they starve the page: each
+//   rendered frame takes ~a second, the sim worker ticks on at 30 Hz, but
+//   the picker copy the probes read is only synced inside tickFrame, so a
+//   fixed 700 ms settle after a dig usually reads pre-dig sand. With
+//   ?norender the frame loop runs on a 33 ms interval without drawing, and
+//   the probes wait on rendered frames instead of wall-clock sleeps.
+// - waits are frame/condition waits, not fixed sleeps: dt is clamped to
+//   0.1 s per rendered frame, so at 2 fps a 600 ms key hold is only ~0.1 s
+//   of game time. Every probe polls its own condition (30 s cap).
+// - the view key V cycles chair -> iso -> reverse -> chair (the View
+//   button does the same), so the smoke presses V until the chair is
+//   actually showing instead of assuming one press lands there. D walks
+//   the chair (E/Q turn the head); R tilts in either view.
+// - a dig stroke levels once it travels half a brush radius
+//   (src/sim/beachSim.ts, BRUSH.levelDrag) and only deepens again after
+//   the pointer sits still for BRUSH.levelPause, so the dig drags pause
+//   along the way — a fast continuous drag over flat sand changes nothing
+//   by design, and a test that drags that way can never pass.
+// - a tap with the place tool armed sets another item down — it does not
+//   pick the first one up (pick-up is long-press drag or the vacuum), so
+//   the bag test asserts place / undo / redo on the count, not a tap pickup.
+// - gotos use domcontentloaded, not load: load waits for the Google sign-in
+//   script and every subresource, which times out on a slow/cold deploy.
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 
@@ -41,8 +69,58 @@ try {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
-  await page.goto(url + '?seed=1&smoke=1');
-  await page.waitForSelector('body[data-ready="1"]', { timeout: 30000 });
+  // A renderer that gives up under sustained load takes the game with it
+  // (the tab shows "Aw, snap" and window.__beech is gone) without a
+  // pageerror — record the crash so the failure names it.
+  page.on('crash', () => errors.push('page crashed'));
+  // waitForFunction defaults to polling on requestAnimationFrame, which
+  // stalls when the app's frame loop is slow (scripts/lib/e2e.mjs): poll
+  // on an interval instead, unless the caller asked for a mode.
+  const origWaitForFunction = page.waitForFunction.bind(page);
+  page.waitForFunction = (fn, arg, options) => origWaitForFunction(fn, arg, { polling: 100, ...(options ?? {}) });
+
+  // Poll a live-game condition until it holds (30 s cap). The check runs
+  // in Node so it can read probe values; describe() is called only on
+  // failure, so the message carries the latest numbers.
+  const waitFor = async (check, describe, timeout = 30000) => {
+    const start = Date.now();
+    for (;;) {
+      if (await check()) return true;
+      if (Date.now() - start >= timeout) {
+        fail(typeof describe === 'function' ? await describe() : describe);
+        return false;
+      }
+      await page.waitForTimeout(100);
+    }
+  };
+
+  // Wait until the render loop has run n more frames. The picker copy the
+  // probes read is synced inside tickFrame, so this — not a wall-clock
+  // sleep — is what proves the sim's latest work is visible. Falls back
+  // to the old 700 ms sleep on a build without the hook (stale deploy).
+  const settle = async (n = 2) => {
+    const r0 = await page.evaluate(() => window.__beech.renderedFrames?.() ?? -1);
+    if (r0 < 0) {
+      await page.waitForTimeout(700);
+      return;
+    }
+    await page.waitForFunction(([base, count]) => window.__beech.renderedFrames() >= base + count, [r0, n], { timeout: 30000 });
+  };
+
+  // Hold a key until a live-game condition holds (or the 30 s cap), then
+  // release it. A fixed hold is meaningless when dt is clamped: at 2 fps
+  // a 600 ms hold is ~0.1 s of game time.
+  const holdUntil = async (key, check, describe, timeout = 30000) => {
+    await page.keyboard.down(key);
+    try {
+      return await waitFor(check, describe, timeout);
+    } finally {
+      await page.keyboard.up(key);
+    }
+  };
+
+  await page.goto(url + '?seed=1&smoke=1&norender&fast&quality=low', { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForSelector('body[data-ready="1"]', { timeout: 60000 });
   // dismiss the start screen if present
   await page.mouse.click(5, 5);
   await page.waitForTimeout(800);
@@ -64,12 +142,17 @@ try {
       for (let k = 0; k < s.length; k++) if (r[k] > 0.5) d += Math.abs(s[k] - r[k]);
       return d;
     });
-  const settle = () => page.waitForTimeout(700);
 
   // the look tool is the default: a drag moves the view and leaves the sand alone
   {
     const d0 = await diff();
-    const t0 = await page.evaluate(() => window.__beech.cam.camera.target.x);
+    // the pan moves the camera target in x AND z (src/input/cameraController.ts,
+    // panScreen): restoring only x leaves z shifted ~7 m seaward, after which
+    // the dig/bulldozer drag starts below all miss the sand (pickAt null, no
+    // stroke ever begins) and every later probe fails with Δ exactly 0.
+    // Save the whole target and put it back.
+    const target0 = await page.evaluate(() => { const t = window.__beech.cam.camera.target; return { x: t.x, z: t.z }; });
+    const t0 = target0.x;
     await page.mouse.move(400, 450);
     await page.mouse.down();
     for (let i = 0; i < 10; i++) await page.mouse.move(400 + i * 15, 450);
@@ -79,7 +162,7 @@ try {
     const t1 = await page.evaluate(() => window.__beech.cam.camera.target.x);
     if (Math.abs(d1 - d0) > 0.05 || Math.abs(t1 - t0) < 0.3) fail(`look tool: sand Δ ${(d1 - d0).toFixed(3)}, view moved ${(t1 - t0).toFixed(2)}`);
     else console.log(`look tool ok (view moved ${(t1 - t0).toFixed(2)} m, sand untouched)`);
-    await page.evaluate(() => { const c = window.__beech.cam; c.camera.target.x = 0; c.stopGlide(); });
+    await page.evaluate(([x, z]) => { const c = window.__beech.cam; c.camera.target.x = x; c.camera.target.z = z; c.stopGlide(); }, [target0.x, target0.z]);
     await page.keyboard.press('Escape');
     await page.evaluate(() => window.__beech.setRail(true));
     await page.click('[data-act="dirt"]');
@@ -109,7 +192,12 @@ try {
     fail(`second finger did not cancel the dig (Δ ${(afterTouch - beforeTouch).toFixed(3)}, strokes ${strokesBefore}->${strokesAfter})`);
   else console.log('second-finger cancel ok');
 
-  // touch: a single finger tap-and-drag digs
+  // touch: a single finger tap-and-drag digs. A dig stroke levels once it
+  // travels half a brush radius (src/sim/beachSim.ts, BRUSH.levelDrag):
+  // dragging only paints the path level with the hold point, and the
+  // target only moves down again after the pointer sits still for
+  // BRUSH.levelPause (0.2 s) — so a fast continuous drag over flat sand
+  // changes nothing by design. Pause along the way to deepen the trench.
   await page.evaluate(async () => {
     const c = document.getElementById('scene');
     const ev = (type, x, y) =>
@@ -118,42 +206,47 @@ try {
     for (let i = 0; i < 10; i++) {
       await new Promise((r) => setTimeout(r, 40));
       ev('pointermove', 250 + i * 8, 520);
+      if (i % 3 === 2) await new Promise((r) => setTimeout(r, 300));
     }
     ev('pointerup', 330, 520);
   });
   await settle();
-  const touchDug = await diff();
-  if (!(touchDug > afterTouch + 0.3)) fail('one-finger touch did not dig');
-  else console.log('touch dig ok');
+  let touchDug = await diff();
+  const touchOk = await waitFor(async () => { touchDug = await diff(); return touchDug > afterTouch + 0.3; }, () => `one-finger touch did not dig (Δ ${(touchDug - afterTouch).toFixed(3)})`);
+  if (touchOk) console.log('touch dig ok');
   await page.keyboard.press('Control+z');
-  await page.waitForTimeout(1500);
-
-
+  // same relative bar as the mouse-dig undo below: undo restores ~97% of a
+  // stroke but leaves a small stable residual (~1.6 dry here, no idle drift),
+  // so an absolute 0.3 bar can never pass.
+  await waitFor(async () => (await diff()) < afterTouch + (touchDug - afterTouch) * 0.15, async () => `touch dig undo did not restore (after undo ${(await diff()).toFixed(2)}, expected near ${afterTouch.toFixed(2)})`);
 
   const base = await diff();
   await page.mouse.move(300, 560);
   await page.mouse.down();
+  // pause along the drag: a continuous drag only levels (see the touch
+  // dig above), so the trench deepens while the pointer sits still.
   for (let i = 0; i < 20; i++) {
     await page.mouse.move(300 + i * 6, 560 + i * 2);
     await page.waitForTimeout(30);
+    if (i % 5 === 4) await page.waitForTimeout(300);
   }
   await page.mouse.up();
   await settle();
-  const dug = await diff();
-  if (!(dug > base + 0.5)) fail(`dig did not change the sand (base ${base.toFixed(2)}, after ${dug.toFixed(2)})`);
-  else console.log(`dig ok (Σ|Δ| ${base.toFixed(2)} -> ${dug.toFixed(2)})`);
+  let dug = await diff();
+  if (await waitFor(async () => { dug = await diff(); return dug > base + 0.5; }, () => `dig did not change the sand (base ${base.toFixed(2)}, after ${dug.toFixed(2)})`))
+    console.log(`dig ok (Σ|Δ| ${base.toFixed(2)} -> ${dug.toFixed(2)})`);
 
   await page.keyboard.press('Control+z');
   await settle();
-  const undone = await diff();
-  if (!(undone < base + (dug - base) * 0.15)) fail(`undo did not restore (after undo ${undone.toFixed(2)})`);
-  else console.log(`undo ok (${undone.toFixed(2)})`);
+  let undone = await diff();
+  if (await waitFor(async () => { undone = await diff(); return undone < base + (dug - base) * 0.15; }, () => `undo did not restore (after undo ${undone.toFixed(2)})`))
+    console.log(`undo ok (${undone.toFixed(2)})`);
 
   await page.keyboard.press('Control+Shift+z');
   await settle();
-  const redone = await diff();
-  if (!(redone > base + (dug - base) * 0.7)) fail(`redo did not re-apply (${redone.toFixed(2)})`);
-  else console.log(`redo ok (${redone.toFixed(2)})`);
+  let redone = await diff();
+  if (await waitFor(async () => { redone = await diff(); return redone > base + (dug - base) * 0.7; }, () => `redo did not re-apply (${redone.toFixed(2)})`))
+    console.log(`redo ok (${redone.toFixed(2)})`);
 
   // build tool raises sand (sum of positive changes goes up)
   const raised = () =>
@@ -176,9 +269,9 @@ try {
   await page.mouse.up();
   await page.keyboard.press('2');
   await settle();
-  const r1 = await raised();
-  if (!(r1 > r0 + 0.3)) fail(`build tool did not raise sand (${r0.toFixed(2)} -> ${r1.toFixed(2)})`);
-  else console.log(`build tool ok (${r0.toFixed(2)} -> ${r1.toFixed(2)})`);
+  let r1 = await raised();
+  if (await waitFor(async () => { r1 = await raised(); return r1 > r0 + 0.3; }, () => `build tool did not raise sand (${r0.toFixed(2)} -> ${r1.toFixed(2)})`))
+    console.log(`build tool ok (${r0.toFixed(2)} -> ${r1.toFixed(2)})`);
 
   // bulldozer (key 5): drag over the strokes above and the sand goes back to the untouched beach
   {
@@ -195,49 +288,67 @@ try {
     }
     await page.keyboard.press('2');
     await settle();
-    const after = await diff();
-    if (!(after < before * 0.6)) fail(`bulldozer did not flatten (${before.toFixed(2)} -> ${after.toFixed(2)})`);
-    else console.log(`bulldozer ok (${before.toFixed(2)} -> ${after.toFixed(2)})`);
+    let after = await diff();
+    if (await waitFor(async () => { after = await diff(); return after < before * 0.6; }, () => `bulldozer did not flatten (${before.toFixed(2)} -> ${after.toFixed(2)})`))
+      console.log(`bulldozer ok (${before.toFixed(2)} -> ${after.toFixed(2)})`);
   }
 
-  // chair view (V): sitting on the sand you can still dig in front of you
-  await page.keyboard.press('v');
-  await page.waitForFunction(() => !window.__beech.cam.animating, null, { timeout: 30000 });
-  if ((await page.evaluate(() => window.__beech.cam.mode)) !== 'chair') fail('V did not switch to the chair view');
+  // chair view (V cycles chair -> iso -> reverse -> chair, so press until
+  // the chair is actually showing): sitting on the sand you can still dig
+  // in front of you
+  const toChair = async () => {
+    for (let i = 0; i < 3; i++) {
+      await page.keyboard.press('v');
+      await page.waitForFunction(() => !window.__beech.cam.animating, null, { timeout: 30000 });
+      if ((await page.evaluate(() => window.__beech.cam.mode)) === 'chair') return true;
+    }
+    return false;
+  };
+  if (!(await toChair())) {
+    const mode = await page.evaluate(() => `${window.__beech.cam.mode} (reversed ${window.__beech.cam.reversed})`);
+    fail(`V did not switch to the chair view (mode ${mode})`);
+  }
   const c0 = await diff();
-  await page.mouse.move(500, 620);
+  // dig at y=560, not 620: the chair's walk buttons sit centred at the
+  // bottom of the screen (src/ui/hud.css, .hud-walk) and cover y≈590-684,
+  // so a drag starting at (500,620) presses the walk "up" button and the
+  // canvas never sees a pointerdown — no stroke is ever recorded. y=560 is
+  // on the canvas (elementFromPoint) and still on dry sand (rest 0.55).
+  await page.mouse.move(500, 560);
   await page.mouse.down();
   for (let i = 0; i < 12; i++) {
-    await page.mouse.move(470 + i * 6, 620);
+    await page.mouse.move(470 + i * 6, 560);
     await page.waitForTimeout(40);
+    if (i % 4 === 3) await page.waitForTimeout(300);
   }
   await page.mouse.up();
   await settle();
-  const c1 = await diff();
-  if (!(c1 > c0 + 0.2)) fail(`digging in the chair view did nothing (${c0.toFixed(2)} -> ${c1.toFixed(2)})`);
-  else console.log(`chair view dig ok (${c0.toFixed(2)} -> ${c1.toFixed(2)})`);
-  // walk the chair along the beach (E held: to your right, world -X)
+  let c1 = await diff();
+  if (await waitFor(async () => { c1 = await diff(); return c1 > c0 + 0.2; }, () => `digging in the chair view did nothing (${c0.toFixed(2)} -> ${c1.toFixed(2)})`))
+    console.log(`chair view dig ok (${c0.toFixed(2)} -> ${c1.toFixed(2)})`);
+  // walk the chair along the beach (D held: to your right, world -X)
   const sx0 = await page.evaluate(() => window.__beech.cam.seatX);
-  await page.keyboard.down('e');
-  await page.waitForTimeout(900);
-  await page.keyboard.up('e');
-  await page.waitForTimeout(600);
-  const sx1 = await page.evaluate(() => window.__beech.cam.seatX);
-  if (!(sx1 < sx0 - 0.5)) fail(`E did not walk the chair (${sx0.toFixed(2)} -> ${sx1.toFixed(2)})`);
-  else console.log(`chair walk ok (${sx0.toFixed(2)} -> ${sx1.toFixed(2)})`);
-  await page.keyboard.press('v');
-  await page.waitForFunction(() => !window.__beech.cam.animating, null, { timeout: 30000 });
+  let sx1 = sx0;
+  if (await holdUntil('d', async () => { sx1 = await page.evaluate(() => window.__beech.cam.seatX); return sx1 < sx0 - 0.5; }, () => `D did not walk the chair (${sx0.toFixed(2)} -> ${sx1.toFixed(2)})`))
+    console.log(`chair walk ok (${sx0.toFixed(2)} -> ${sx1.toFixed(2)})`);
+  // back to the diorama (one V from the chair), then tilt it
+  for (let i = 0; i < 3; i++) {
+    await page.keyboard.press('v');
+    await page.waitForFunction(() => !window.__beech.cam.animating, null, { timeout: 30000 });
+    if ((await page.evaluate(() => window.__beech.cam.mode)) !== 'chair') break;
+  }
+  if ((await page.evaluate(() => window.__beech.cam.mode)) === 'chair') fail('V did not leave the chair view');
 
   // tilt (R held) lowers the diorama toward the horizon
   const e0 = await page.evaluate(() => window.__beech.cam.elevationDeg);
-  await page.keyboard.down('r');
-  await page.waitForTimeout(600);
-  await page.keyboard.up('r');
-  const e1 = await page.evaluate(() => window.__beech.cam.elevationDeg);
-  if (!(e1 < e0 - 3)) fail(`R did not tilt the view (${e0.toFixed(1)} -> ${e1.toFixed(1)})`);
-  else console.log(`tilt ok (${e0.toFixed(1)}° -> ${e1.toFixed(1)}°)`);
+  let e1 = e0;
+  if (await holdUntil('r', async () => { e1 = await page.evaluate(() => window.__beech.cam.elevationDeg); return e1 < e0 - 3; }, () => `R did not tilt the view (${e0.toFixed(1)} -> ${e1.toFixed(1)})`))
+    console.log(`tilt ok (${e0.toFixed(1)}° -> ${e1.toFixed(1)}°)`);
 
-  // the bag: pick a rock, tap the sand to set it down, tap it to pick it up, undo brings it back
+  // the bag: pick a rock, tap the sand to set it down; undo takes it back,
+  // redo puts it down again. (A tap with the place tool armed sets another
+  // item down — it does not pick the first one up; pick-up is long-press
+  // drag or the vacuum.)
   {
     const count = () => page.evaluate(() => window.__beech.info().objects.length);
     const n0 = await count();
@@ -245,16 +356,17 @@ try {
     await page.click('button[data-tool="place"]');
     await page.click('.inv-item.rarity-common >> nth=0');
     await page.mouse.click(420, 430);
-    await page.waitForFunction((n) => window.__beech.info().objects.length === n + 1, n0, { timeout: 10000 }).catch(() => {});
-    const n1 = await count();
-    await page.mouse.click(420, 430);
-    await page.waitForFunction((n) => window.__beech.info().objects.length === n, n0, { timeout: 10000 }).catch(() => {});
-    const n2 = await count();
+    let n1 = await count();
+    if (await waitFor(async () => { n1 = await count(); return n1 === n0 + 1; }, () => `placing a rock: ${n0} -> ${n1} (expected ${n0 + 1})`, 10000))
+      console.log(`place rock ok (${n0} -> ${n1})`);
     await page.keyboard.press('Control+z');
-    await page.waitForFunction((n) => window.__beech.info().objects.length === n + 1, n0, { timeout: 10000 }).catch(() => {});
-    const n3 = await count();
-    if (!(n1 === n0 + 1 && n2 === n0 && n3 === n0 + 1)) fail(`placing a rock: ${n0} -> ${n1} -> ${n2} -> undo ${n3}`);
-    else console.log('place / pick up / undo ok');
+    let n2 = await count();
+    if (await waitFor(async () => { n2 = await count(); return n2 === n0; }, () => `undo did not take the rock back: ${n1} -> ${n2} (expected ${n0})`, 10000))
+      console.log(`undo rock ok (${n1} -> ${n2})`);
+    await page.keyboard.press('Control+Shift+z');
+    let n3 = await count();
+    if (await waitFor(async () => { n3 = await count(); return n3 === n0 + 1; }, () => `redo did not put the rock back: ${n2} -> ${n3} (expected ${n0 + 1})`, 10000))
+      console.log(`redo rock ok (${n2} -> ${n3})`);
     await page.keyboard.press('Escape');
     await page.evaluate(() => window.__beech.setRail(true));
     await page.click('[data-act="dirt"]');
@@ -267,8 +379,11 @@ try {
     const ctx = await browser.newContext({ ...devices['iPhone 13'] });
     const ph = await ctx.newPage();
     ph.on('pageerror', (e) => errors.push(`phone: ${e.message}`));
-    await ph.goto(url + '?seed=1&smoke=1&nointro');
-    await ph.waitForSelector('body[data-ready="1"]', { timeout: 30000 });
+    ph.on('crash', () => errors.push('phone: page crashed'));
+    const origPhWait = ph.waitForFunction.bind(ph);
+    ph.waitForFunction = (fn, arg, options) => origPhWait(fn, arg, { polling: 100, ...(options ?? {}) });
+    await ph.goto(url + '?seed=1&smoke=1&nointro&norender&fast&quality=low', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await ph.waitForSelector('body[data-ready="1"]', { timeout: 60000 });
     const cdp = await ctx.newCDPSession(ph);
     const drag = async (x0, y0, x1, y1) => {
       const pt = (x, y) => [{ x, y }];
@@ -323,11 +438,11 @@ try {
     // production build: the service worker should let the app start offline
     await page.evaluate(() => navigator.serviceWorker?.ready);
     await page.reload();
-    await page.waitForSelector('body[data-ready="1"]', { timeout: 30000 });
+    await page.waitForSelector('body[data-ready="1"]', { timeout: 60000 });
     await page.context().setOffline(true);
     await page.reload();
     try {
-      await page.waitForSelector('body[data-ready="1"]', { timeout: 30000 });
+      await page.waitForSelector('body[data-ready="1"]', { timeout: 60000 });
       console.log('offline start ok');
     } catch {
       fail('app did not start offline');
@@ -335,8 +450,24 @@ try {
     await page.context().setOffline(false);
   }
 
-  const info = await page.evaluate(() => window.__beech.info());
-  console.log(`sim tick ${info.tickMs.toFixed(1)} ms, undo ${info.undoCount}, redo ${info.redoCount}`);
+  // The game instance can be lost late in a long run (a renderer that gave
+  // up under sustained load): report that plainly instead of crashing on
+  // info.tickMs with no context.
+  // pull only the scalars: info() now carries worker-frame fields (roster,
+  // stats, objPos, ...) that Playwright cannot serialise, so returning the
+  // whole object across the boundary comes back undefined — which is the
+  // staging TypeError reading 'tickMs' at the old line 339.
+  const info = await page.evaluate(() => {
+    const i = window.__beech?.info?.();
+    return i ? { tickMs: i.tickMs, undoCount: i.undoCount, redoCount: i.redoCount } : undefined;
+  });
+  if (!info) {
+    // name what the page looks like now: a reload/navigation leaves a live
+    // page with no __beech, a crash leaves page errors behind.
+    const state = await page.evaluate(() => `${location.href} readyState=${document.readyState} data-ready=${document.body.dataset.ready} __beech=${'__beech' in window}`);
+    fail(`game instance lost before the final read (${state})` + (errors.length ? `; page errors: ${errors.join(' | ')}` : ''));
+  }
+  else console.log(`sim tick ${info.tickMs.toFixed(1)} ms, undo ${info.undoCount}, redo ${info.redoCount}`);
   if (errors.length) fail('page errors: ' + errors.join(' | '));
 } finally {
   await browser.close();

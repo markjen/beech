@@ -424,6 +424,11 @@ async function boot() {
   let prevT = 0;
   let frameAt = performance.now();
   let frames = 0;
+  /** rendered frames (tickFrame runs): the sim worker ticks on its own,
+   * but the picker copy the tests read is only synced inside tickFrame,
+   * so this — not frames() — is what a test waits on for the sand to
+   * catch up with the sim (scripts/smoke.mjs). */
+  let renderedFrames = 0;
   let swashRate = 0;
   let loadId = 0;
 
@@ -2555,6 +2560,7 @@ async function boot() {
     }
     const dt = Math.min(0.1, (now - last) / 1000);
     last = now;
+    renderedFrames++;
     const now0 = clockNow();
     const nowMs = now0.getTime();
     const fixed = fixedPalette ?? (settings.localWeather ? undefined : settings.palette);
@@ -4301,6 +4307,8 @@ async function boot() {
     origin: { x: ORIGIN_X, z: ORIGIN_Z },
     info: () => ({ ...info, buf: undefined, swashRate }),
     frames: () => frames,
+    /** rendered frames (see renderedFrames above) */
+    renderedFrames: () => renderedFrames,
     send,
     /** open (true) or close the rail, as the palm does */
     setRail: (on: boolean) => setCollapsed(!on),
