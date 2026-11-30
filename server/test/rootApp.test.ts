@@ -243,6 +243,37 @@ describe('the landing page and host routing', () => {
     expect(await (await root.request('/landing')).text()).toContain('href="/privacy.html"');
   });
 
+  it('serves a real robots.txt and sitemap.xml on the landing host, not the landing page', async () => {
+    // Regression (Search Console "Page with redirect", Nov 29): beech.games
+    // answered /robots.txt and /sitemap.xml with the landing HTML (200,
+    // text/html), so Google had no robots rules and no sitemap for this
+    // host — and the pages it found by crawling instead were the redirect
+    // aliases. The sitemap lists only canonical URLs that answer 200 here.
+    const robots = await on('/robots.txt', 'beech.games');
+    expect(robots.status).toBe(200);
+    expect(robots.headers.get('Content-Type')).toContain('text/plain');
+    const robotsText = await robots.text();
+    expect(robotsText).toContain('Sitemap: https://beech.games/sitemap.xml');
+    expect(robotsText).not.toContain(hero);
+    const map = await on('/sitemap.xml', 'beech.games');
+    expect(map.status).toBe(200);
+    expect(map.headers.get('Content-Type')).toContain('application/xml');
+    const xml = await map.text();
+    const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+    expect(locs).toEqual([
+      'https://beech.games/',
+      'https://beech.games/guide',
+      'https://beech.games/guide/releases',
+      'https://beech.games/privacy.html',
+      'https://beech.games/story',
+    ]);
+    for (const loc of locs) {
+      const r = await on(new URL(loc).pathname, 'beech.games');
+      expect(r.status).toBe(200);
+      expect(r.headers.get('location')).toBeNull();
+    }
+  });
+
   it('the landing page is previewable under /landing on the game host', async () => {
     const r = await root.request('/landing');
     expect(r.status).toBe(200);

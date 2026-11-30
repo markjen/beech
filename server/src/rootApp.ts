@@ -16,7 +16,7 @@ import { storyHtml } from './story.js';
 import { appleAppSiteAssociation, assetLinks } from './appLinks.js';
 import { createRateLimiter, httpLogger, logEvent } from './observability.js';
 import { createLiveBeaches, liveConfig, type LiveBeaches } from './liveBeach.js';
-import { landingHtml } from './landingSite.js';
+import { landingHtml, landingRobotsTxt, landingSitemapXml } from './landingSite.js';
 import { createSharePageHandler } from './shareMeta.js';
 import { createShoreSite } from './shoreSite.js';
 import { createStoreSite } from './merchSite.js';
@@ -189,6 +189,21 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
       p === '/hero-beach.jpg' ||
       p === '/favicon-32.png' || p === '/apple-touch-icon.png'
     ) return next();
+    // the crawler files are real here, not the landing page: beech.games
+    // used to answer /robots.txt and /sitemap.xml with the landing HTML
+    // (200, text/html), so Google had no robots rules and no sitemap for
+    // this host — and the pages it found by crawling instead were the
+    // redirect aliases (Search Console "Page with redirect", Nov 29).
+    if (p === '/robots.txt') {
+      c.header('Content-Type', 'text/plain; charset=utf-8');
+      c.header('Cache-Control', 'public, max-age=3600');
+      return c.text(landingRobotsTxt(landing.url));
+    }
+    if (p === '/sitemap.xml') {
+      c.header('Content-Type', 'application/xml; charset=utf-8');
+      c.header('Cache-Control', 'public, max-age=3600');
+      return c.body(landingSitemapXml(landing.url));
+    }
     return landingPage(c);
   });
   // the landing page under /landing on the game's own host (and in

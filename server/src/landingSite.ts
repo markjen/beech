@@ -20,6 +20,27 @@ export const LANDING_GAME_URL = 'https://play.beech.games';
 export const GOOGLE_PLAY_URL = 'https://play.google.com/store/apps/details?id=app.beech.beach';
 export const LANDING_SHORE_URL = 'https://beechshore.com';
 
+/** The landing site's own pages — the only URLs its sitemap lists. */
+export const LANDING_SITEMAP_PATHS = ['/', '/guide', '/guide/releases', '/privacy.html', '/story'];
+
+/** robots.txt for beech.games: everything crawlable, with the sitemap. */
+export function landingRobotsTxt(origin: string = 'https://beech.games'): string {
+  return `User-agent: *\nAllow: /\nSitemap: ${origin.replace(/\/$/, '')}/sitemap.xml\n`;
+}
+
+/**
+ * sitemap.xml for beech.games: only canonical URLs that answer 200 on this
+ * host. The shore lives on beechshore.com (its own sitemap), and the
+ * redirect aliases (/privacy, /help, /releases, /shore/) stay out — a
+ * sitemap entry that redirects is what Search Console reports as
+ * "Page with redirect".
+ */
+export function landingSitemapXml(origin: string = 'https://beech.games'): string {
+  const base = origin.replace(/\/$/, '');
+  const urls = LANDING_SITEMAP_PATHS.map((p) => `<url><loc>${base}${p}</loc></url>`).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
+}
+
 const minutes = (ms: number) => {
   const m = Math.round(ms / 60000);
   return m >= 60 && m % 60 === 0 ? `${m / 60} hour${m === 60 ? '' : 's'}` : `${m} minutes`;
