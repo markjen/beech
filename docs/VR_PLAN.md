@@ -379,8 +379,11 @@ reprojection (ASW) judder. **Target 72 Hz first.**
   two eyes = two view directions, so specular will be subtly wrong for one
   eye. Fix by deriving view direction in-shader from world position +
   per-eye camera position, or accept the artifact in Phase 0.
-- **Bundle:** 334 KB gzip, already 4 KB over the 330 KB budget in
-  `perf/budget.json`. XR features + `@babylonjs/gui` add more. Dynamic
+- **Bundle:** the main bundle is 327 KB gzip of its 330 KB budget, and
+  all JS is 440 KB gzip, exactly at its 440 KB budget (`perf/budget.json`,
+  measured on the sandbox build CI checks, 2026-11-30) — so there is no
+  headroom for XR code in the total. XR features + `@babylonjs/gui` add
+  more. Dynamic
   `import()` the XR/GUI code only when XR is supported/entered; raise the
   budget for the XR chunk explicitly, in the same commit, saying why.
   Babylon XR code is 2.3 MB uncompressed in
