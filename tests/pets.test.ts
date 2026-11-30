@@ -129,6 +129,39 @@ describe('each pet does its own thing', () => {
     for (let i = 0; i < s.trackCount; i++) expect(env.waterAt(s.tracks[i * 2], s.tracks[i * 2 + 1])).toBeLessThan(0.3);
   });
 
+  it('a turtle (and seal) with a spot on the sand goes back to sea even where the local shoreline sits landward', () => {
+    // Regression (Discord #bugs, Rose, 2026-11-30): an awake turtle never
+    // went in the water. The crawl-to-sea target and the seaward movement
+    // clamp used the nominal shoreline, while entering the water needs
+    // 0.12 m of local depth — on the real 1/12 slope the depth at the
+    // clamp line is only 0.125 m, so a 0.2 m landward shift of the local
+    // shoreline (inside the 0.45 m cusp range) stranded the pet pacing at
+    // the water's edge forever. The beach below uses the real profile:
+    // swash slope 1/12, still-water shoreline at z = 0.5.
+    const realSlopeBeach = (shift = 0): AnimalEnv => {
+      const heightAt = (_x: number, z: number) => (z - (0.5 - shift)) / 12;
+      return { heightAt, waterAt: (x, z) => Math.max(0, -heightAt(x, z)) };
+    };
+    for (const species of ['turtle', 'seal'] as PetSpecies[]) {
+      for (const shift of [0, 0.2]) {
+        const env = realSlopeBeach(shift);
+        const ctrl = new AnimalController(seeded(4));
+        ctrl.setPet({ species, name: 'Shelly', mood: 'happy', home: { x: 0, z: 5 } }, env);
+        const s = ctrl.snapshot();
+        expect(s.inWater).toBe(false); // its spot is on the sand
+        let firstWaterAt = -1;
+        let t = 0;
+        run(ctrl, env, 600, () => {
+          t += 0.05;
+          if (firstWaterAt < 0 && s.inWater) firstWaterAt = t;
+        });
+        expect(firstWaterAt).toBeGreaterThan(0); // it reached the sea
+        // ...but not before its rest ashore was up (ashoreMin 25 s)
+        expect(firstWaterAt).toBeGreaterThanOrEqual(ANIMALS.ashoreMin - 1);
+      }
+    }
+  });
+
   it('a pet dolphin turns round at the ends of its beach instead of leaving', () => {
     const env = slopedBeach();
     const ctrl = new AnimalController(seeded(8));
