@@ -681,7 +681,7 @@ export class AnimalController {
         const fleeDist = 3.2 + this.rand() * 2.0;
         this.enterFlee(
           this.clampX(s.x + Math.cos(awayAngle) * fleeDist),
-          this.clampZ(s.z + Math.sin(awayAngle) * fleeDist),
+          this.clampZ(s.z + Math.sin(awayAngle) * fleeDist, env),
         );
       }
     }
@@ -696,11 +696,13 @@ export class AnimalController {
         return;
       }
       if (this.ashoreLeft <= 0 && s.phase !== 'eating' && s.phase !== 'seeking_food') {
-        // crawl down the beach toward the sea
+        // crawl down the beach toward the sea, aiming at water deep enough
+        // to swim in at the actual local waterline — not the nominal
+        // shoreline, which beach cusps and dug/built sand shift landward
         if (s.phase !== 'wandering' || this.targetZ > s.z) {
           s.phase = 'wandering';
           this.targetX = this.clampX(s.x + (this.rand() - 0.5) * 2);
-          this.targetZ = SHORELINE_Z - 2.5;
+          this.targetZ = this.seaDepthZ(env, s.x, SHORELINE_Z - 1.5, ANIMALS.swimMinDepth);
           this.phaseTimer = 30;
         }
       }
@@ -709,7 +711,7 @@ export class AnimalController {
 
     // React to incoming wave wash
     if (!canSwim(s.species) && env.waterAt(s.x, s.z) > ANIMALS.crabWetDepth && s.phase !== 'fleeing') {
-      const upslopeZ = this.clampZ(s.z + 2.2 + this.rand() * 1.8);
+      const upslopeZ = this.clampZ(s.z + 2.2 + this.rand() * 1.8, env);
       const sideX = this.clampX(s.x + (this.rand() - 0.5) * 2.4);
       this.enterFlee(sideX, upslopeZ);
     }
@@ -839,7 +841,7 @@ export class AnimalController {
 
     const moveDist = Math.min(dist, maxSpeed * step);
     const nx = this.clampX(s.x + dirX * moveDist);
-    const nz = this.clampZ(s.z + dirZ * moveDist);
+    const nz = this.clampZ(s.z + dirZ * moveDist, env);
 
     // Don't voluntarily walk into deep water; turn upslope instead (seals and turtles swim off)
     const nextWater = env.waterAt(nx, nz);
@@ -852,7 +854,7 @@ export class AnimalController {
     }
     const wetLimit = canSwim(s.species) ? ANIMALS.swimMinDepth : s.species === 'sandpiper' ? ANIMALS.crabWetDepth * 3 : ANIMALS.crabWetDepth * 2;
     if (nextWater > wetLimit && nextWater > curWater) {
-      this.enterFlee(this.clampX(s.x + (this.rand() - 0.5) * 2.0), this.clampZ(s.z + 2.5));
+      this.enterFlee(this.clampX(s.x + (this.rand() - 0.5) * 2.0), this.clampZ(s.z + 2.5, env));
       return;
     }
 
@@ -885,10 +887,34 @@ export class AnimalController {
     return clamp(x, -HALF_X + ANIMALS.edgeMargin, HALF_X - ANIMALS.edgeMargin);
   }
 
-  private clampZ(z: number): number {
+  private clampZ(z: number, env?: AnimalEnv): number {
     // stay on the beach side of the slab (never wander off the offshore edge)
-    const minZ = Math.max(-HALF_Z + ANIMALS.edgeMargin, SHORELINE_Z - 1.5);
+    let minZ = Math.max(-HALF_Z + ANIMALS.edgeMargin, SHORELINE_Z - 1.5);
+    if (env && canSwim(this.snap.species)) {
+      // a seal or turtle crawling back to sea must be able to reach water
+      // deep enough to swim in: the nominal floor above strands it pacing
+      // at the water's edge wherever the local shoreline sits landward of
+      // the nominal one (beach cusps, dug/built sand). The step check still
+      // enters the water as soon as it is deep enough, so it never walks
+      // on foot past the swim-depth line.
+      minZ = Math.min(minZ, this.seaDepthZ(env, this.snap.x, minZ, ANIMALS.swimMinDepth));
+    }
     return clamp(z, minZ, HALF_Z - ANIMALS.edgeMargin);
+  }
+
+  /**
+   * Seaward z where the water at this x first reaches `minDepth`, scanning
+   * from `fromZ` toward the offshore edge in 0.25 m steps. Falls back to the
+   * slab edge when the water never gets that deep (a dry or near-flat beach).
+   */
+  private seaDepthZ(env: AnimalEnv, x: number, fromZ: number, minDepth: number): number {
+    const edge = -HALF_Z + ANIMALS.edgeMargin;
+    let z = Math.max(fromZ, edge);
+    for (let i = 0; i < 64 && z > edge; i++) {
+      if (env.waterAt(x, z) >= minDepth) return z;
+      z -= 0.25;
+    }
+    return edge;
   }
 
   private syncHeight(env: AnimalEnv): void {
@@ -935,7 +961,7 @@ export class AnimalController {
       const ox = home && away > ANIMALS.homeRadius ? home.x : s.x;
       const oz = home && away > ANIMALS.homeRadius ? home.z : s.z;
       const tx = this.clampX(ox + Math.cos(angle) * dist);
-      const tz = this.clampZ(oz + Math.sin(angle) * dist);
+      const tz = this.clampZ(oz + Math.sin(angle) * dist, env);
       if (env.waterAt(tx, tz) < ANIMALS.crabWetDepth && Number.isFinite(env.heightAt(tx, tz))) {
         s.phase = 'wandering';
         this.targetX = tx;
@@ -947,7 +973,7 @@ export class AnimalController {
     // Fallback: move upslope toward dry sand
     s.phase = 'wandering';
     this.targetX = this.clampX(s.x + (this.rand() - 0.5) * 2.0);
-    this.targetZ = this.clampZ(s.z + 2.0);
+    this.targetZ = this.clampZ(s.z + 2.0, env);
     this.phaseTimer = 2.5;
   }
 
@@ -962,7 +988,7 @@ export class AnimalController {
       const a = this.rand() * Math.PI * 2;
       const r = rMin + this.rand() * (rMax - rMin);
       const x = this.clampX(cx + Math.cos(a) * r);
-      const z = this.clampZ(cz + Math.sin(a) * r);
+      const z = this.clampZ(cz + Math.sin(a) * r, env);
       if (env.waterAt(x, z) > 0.02) continue;
       if (this.insideObstacle(x, z, env.obstacles)) continue;
       if (Number.isFinite(env.heightAt(x, z))) return { x, z };
@@ -972,7 +998,7 @@ export class AnimalController {
 
   private validateSpot(x: number, z: number, env: AnimalEnv): { x: number; y: number; z: number } | null {
     const cx = this.clampX(x);
-    const cz = this.clampZ(z);
+    const cz = this.clampZ(z, env);
     const y = env.heightAt(cx, cz);
     if (!Number.isFinite(y)) return null;
     return { x: cx, y, z: cz };
@@ -1424,7 +1450,7 @@ export class AnimalController {
       if (env.waterAt(x, z) < ANIMALS.crabWetDepth) {
         s.phase = 'wandering';
         this.targetX = x;
-        this.targetZ = this.clampZ(z - 0.2 + this.rand() * 0.6);
+        this.targetZ = this.clampZ(z - 0.2 + this.rand() * 0.6, env);
         this.phaseTimer = Math.hypot(x - s.x, this.targetZ - s.z) / this.kind.landSpeed + 0.6;
         return true;
       }
