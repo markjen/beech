@@ -13,7 +13,8 @@
 // three sizes), walls joining two towers, a moat ring around the whole
 // thing, and one flag on a tower. The stamp lays the plot out
 // CASTLE_DESIGN.plotMeters wide on the beach (src/sim/beachSim.ts,
-// moldCastleDesign). Size 2 is the round mold exactly (SANDCASTLE).
+// moldCastleDesign). Size 2 is the round mold's tower (SANDCASTLE), without
+// the spire the lone mold adds on top (src/sim/beachSim.ts, moldCastle).
 
 import { CASTLE_DESIGN } from '../config';
 import type { CastleShape } from '../sim/modes';

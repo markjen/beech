@@ -1190,6 +1190,10 @@ export class BeachSim {
     const radius = SANDCASTLE.radius / this.dx;
     const before = this.sand.slice();
     this.addTower(ci, cj, radius, SANDCASTLE.height, shape);
+    // A lone mold used to be a smooth mound, indistinguishable from a sand
+    // pile. Give it the same narrow spire the designed castles put on
+    // their flagged tower, so one tap reads as a castle tower.
+    this.addTower(ci, cj, CASTLE_DESIGN.spireRadius / this.dx, CASTLE_DESIGN.spireHeight, 'round');
     const entry = this.diffRegion(
       before,
       Math.max(0, Math.floor(ci - radius)),
