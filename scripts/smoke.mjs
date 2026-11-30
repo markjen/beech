@@ -497,16 +497,34 @@ try {
     (r) => r.status === 403 && r.url.startsWith('https://accounts.google.com/'),
   ).length;
   let excused403s = 0;
+  // /api/weather returns 503 by design when Open-Meteo is unreachable
+  // (server/src/app.ts, server/src/weather.ts): the client keeps the last
+  // report (or clear skies) and the game plays on — the smoke's own probes
+  // all passed through two of them on Deploy staging run 46456285717
+  // (2026-11-30), which failed only on the two "Failed to load resource …
+  // 503" console lines Chromium logs for the failed fetches, blocking the
+  // Deploy production gate. Tolerate ONLY that pair: a 503 resource
+  // failure backed by an actual 503 response from our own origin's
+  // /api/weather, counted one-for-one so an extra unexplained 503 still
+  // fails.
+  const weather503s = failedResponses.filter(
+    (r) => r.status === 503 && r.url === `${new URL(url).origin}/api/weather`,
+  ).length;
+  let excused503s = 0;
   const realErrors = errors.filter((msg) => {
     if (/\[GSI_LOGGER\]: The given origin is not allowed for the given client ID/.test(msg)) return false;
     if (/Failed to load resource: the server responded with a status of 403/.test(msg) && excused403s < gsi403s) {
       excused403s += 1;
       return false;
     }
+    if (/Failed to load resource: the server responded with a status of 503/.test(msg) && excused503s < weather503s) {
+      excused503s += 1;
+      return false;
+    }
     return true;
   });
   if (errors.length > realErrors.length)
-    console.log(`ignored ${errors.length - realErrors.length} known-benign Google Sign-In origin error(s) on staging`);
+    console.log(`ignored ${errors.length - realErrors.length} known-benign error(s) on staging (Google Sign-In origin / weather unavailable)`);
   if (realErrors.length) fail('page errors: ' + realErrors.join(' | '));
 } finally {
   await browser.close();
