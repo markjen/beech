@@ -58,6 +58,10 @@ const reqE = async (path: string, init: RequestInit = {}, token?: string) => {
 };
 /** a real dig: the brush travelled 3 m over 2 s */
 const dig = (token: string) => reqE('/dig-finds', json('POST', { pathM: 3, durationMs: 2000 }), token);
+/** the rare item a forced 0.05 roll draws: the first rare in the set live on
+    the server's clock (Date.now() + skew) — the set rotates weekly, so the
+    item is 'sunset-starfish' in Week 1 and 'bucket' in Week 2. */
+const thisWeeksRare = () => currentSet(Date.now() + skew)!.items.rare[0];
 
 describe('digging finds', () => {
   it('sign-in required, and the body is checked', async () => {
@@ -110,17 +114,17 @@ describe('digging finds', () => {
       const r = await dig(token);
       expect(r.status).toBe(200);
       const body = (await r.json()) as { found: boolean; item: string; rarity: string; findsToday: number; findsLeft: number };
-      expect(body).toMatchObject({ found: true, item: 'sunset-starfish', rarity: 'rare', findsToday: 1, findsLeft: DIG_FIND_DAILY_CAP - 1 });
-      expect(await owned(token, 'sunset-starfish')).toBe(1);
+      expect(body).toMatchObject({ found: true, item: thisWeeksRare(), rarity: 'rare', findsToday: 1, findsLeft: DIG_FIND_DAILY_CAP - 1 });
+      expect(await owned(token, thisWeeksRare())).toBe(1);
       const logged = await db.query<{ pool: string; item_id: string }>('SELECT pool, item_id FROM pulls WHERE user_id = $1', [user.id]);
-      expect(logged).toEqual([{ pool: 'dig', item_id: 'sunset-starfish' }]);
+      expect(logged).toEqual([{ pool: 'dig', item_id: thisWeeksRare() }]);
       // the bag's "found" list
       const list = (await (await req('/dig-finds', {}, token)).json()) as {
         finds: { item: string; rarity: string; at: number }[];
         counts: { item: string; count: number }[];
         diggable: string[];
       };
-      expect(list.finds.map((f) => [f.item, f.rarity])).toEqual([['sunset-starfish', 'rare']]);
+      expect(list.finds.map((f) => [f.item, f.rarity])).toEqual([[thisWeeksRare(), 'rare']]);
       // per-item totals (the collection counts from these, not the capped list)
       expect(list.counts).toEqual([{ item: body.item, count: 1 }]);
       // what this week's set can bury — the finds not made yet
@@ -200,7 +204,7 @@ describe('digging finds', () => {
       const done = await dig(token);
       expect(done.status).toBe(409);
       expect(((await done.json()) as { error: string }).error).toMatch(/all the buried treasure for today/);
-      expect(await owned(token, 'sunset-starfish')).toBe(DIG_FIND_DAILY_CAP);
+      expect(await owned(token, thisWeeksRare())).toBe(DIG_FIND_DAILY_CAP);
       // tomorrow the count starts over
       skew += 24 * 60 * 60 * 1000;
       const next = await dig(token);
@@ -219,7 +223,7 @@ describe('digging finds', () => {
       const [a, b] = await Promise.all([dig(token), dig(token)]);
       const statuses = [a.status, b.status].sort();
       expect(statuses).toEqual([200, 409]);
-      expect(await owned(token, 'sunset-starfish')).toBe(1);
+      expect(await owned(token, thisWeeksRare())).toBe(1);
     } finally {
       forcedRand = null;
     }
