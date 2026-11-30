@@ -15,7 +15,7 @@ const restAt = (sim: BeachSim, x: number, y: number): number =>
   sim.rest[Math.floor(y / sim.dx) * sim.nx + Math.floor(x / sim.dx)];
 
 describe('stamping a designed sandcastle', () => {
-  it('a one-tower design stamps exactly like the round mold', () => {
+  it('a one-tower design stamps the plain tower; the round mold adds a spire on top', () => {
     const one: CastleDesign = {
       v: 1,
       towers: [{ x: 0.5, y: 0.5, shape: 'round', size: 2 }],
@@ -28,7 +28,21 @@ describe('stamping a designed sandcastle', () => {
     a.moldCastleDesign(CX, CY, one);
     b.moldCastle(CX, CY, 'round');
     expect(a.undo.undoCount).toBe(1);
-    for (let k = 0; k < a.n; k++) expect(a.sand[k]).toBeCloseTo(b.sand[k], 6);
+    expect(b.undo.undoCount).toBe(1);
+    // off the spire the two agree: the same round tower
+    for (let k = 0; k < a.n; k++) {
+      const dx = (k % a.nx) - Math.floor(CX / a.dx);
+      const dy = Math.floor(k / a.nx) - Math.floor(CY / a.dx);
+      if (Math.hypot(dx, dy) * a.dx < 0.3) continue;
+      expect(a.sand[k]).toBeCloseTo(b.sand[k], 6);
+    }
+    // at the centre the mold stands a spire taller, so it reads as a castle
+    // tower instead of a sand pile (the stamp falls between cells, so the
+    // sampled peak is short of the spire's full 0.42 m)
+    const centre = Math.floor(CY / b.dx) * b.nx + Math.floor(CX / b.dx);
+    const extra = b.sand[centre] - a.sand[centre];
+    expect(extra).toBeGreaterThan(0.25);
+    expect(extra).toBeLessThanOrEqual(0.42);
   });
 
   it('the Keep raises towers, joins them with walls, digs a moat and flies a flag', () => {
