@@ -2202,11 +2202,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
        ), logged AS (
          INSERT INTO pulls (user_id, pool, day, item_id, rarity, created_at)
          SELECT user_id, 'dig', $2, $4, $5,
-           -- pulls is keyed (user_id, pool, created_at): two claims landing
-           -- in the same millisecond would collide, so a claim takes the
-           -- later of now and one past the player's last dig pull. The
+           -- keep created_at strictly increasing per player: two claims
+           -- landing in the same millisecond would otherwise share a
+           -- timestamp, and the bag lists finds newest-first by it. The
            -- dig_state row lock serialises racing claims, so the MAX sees
-           -- the other claim's committed row.
+           -- the other claim's committed row. (pulls has no uniqueness on
+           -- created_at since migration 47 — this is ordering, not a
+           -- collision guard.)
            GREATEST($6, (SELECT COALESCE(MAX(created_at), 0) + 1 FROM pulls WHERE user_id = $1 AND pool = 'dig'))
          FROM s RETURNING user_id
        )
