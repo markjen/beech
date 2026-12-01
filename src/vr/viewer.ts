@@ -502,17 +502,26 @@ export class XrViewer {
 
   /**
    * First head-tracked pose: put the user's feet on the sand at the seat,
-   * facing the sea. Eye height is the user's real head height
-   * (realWorldHeight above the sand), not the seated 1.15 m flat figure —
-   * forcing seated height on a standing user would be wrong.
+   * facing the sea. Babylon's WebXRCamera defines position.y as the GROUND
+   * level before the first frame — setTransformationFromNonVRCamera forces
+   * y = 0 ("set the ground level") and the first XR frame adds the
+   * headset's real head height on top (position.y += _referencedPosition.y)
+   * — so this must set the ground height only. Setting eye height here
+   * would double-count head height and spawn the user ~1.6 m above the
+   * sand. Do not read realWorldHeight here either: it is 0 until XR frames
+   * flow, so it can only ever be the 1.6 fallback at this point. The gaze
+   * target stays level with the ground (not at eye height) so the baked
+   * reference-space offset faces the sea horizontally; the headset takes
+   * over the eye height on the first frame. (Mid-session position writes
+   * such as finishTeleport are unaffected: _firstFrame is false by then,
+   * so setting eye height there is correct.)
    */
   private alignFloor(camera: WebXRCamera): void {
     const { cam } = this.ctx;
     const ground = cam.groundHeight(cam.seatX, cam.seatZ);
-    const eyeHeight = camera.realWorldHeight > 0 ? camera.realWorldHeight : 1.6;
-    const eye = (Number.isFinite(ground) ? ground : 0.8) + eyeHeight;
-    camera.position.set(cam.seatX, eye, cam.seatZ);
-    camera.setTarget(new Vector3(cam.seatX, eye, cam.seatZ - 10));
+    const base = Number.isFinite(ground) ? ground : 0.8;
+    camera.position.set(cam.seatX, base, cam.seatZ);
+    camera.setTarget(new Vector3(cam.seatX, base, cam.seatZ - 10));
     if (this.enterAt) {
       const ms = Math.round(performance.now() - this.enterAt);
       console.info(`[beech-xr] first head-tracked frame after ${ms} ms`);
