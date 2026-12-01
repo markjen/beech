@@ -65,6 +65,7 @@ export class Sky {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly mat: ShaderMaterial;
+  private readonly mesh: Mesh;
   private tex: RawTexture;
   private lastKey = '';
   private w = 4;
@@ -100,6 +101,12 @@ export class Sky {
     mesh.alwaysSelectAsActiveMesh = true;
     mesh.isPickable = false;
     mesh.freezeWorldMatrix();
+    this.mesh = mesh;
+  }
+
+  /** Hide the flat backdrop (in XR the dome in src/vr/viewer.ts replaces it). */
+  setEnabled(on: boolean): void {
+    this.mesh.setEnabled(on);
   }
 
   private makeTex(w: number, h: number): RawTexture {

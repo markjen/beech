@@ -56,3 +56,29 @@ body {
   inset: 0;
   pointer-events: none;
 }
+
+/* WebXR Phase 0 viewer (src/vr/viewer.ts): Enter VR button. Only added to
+   the DOM when immersive-vr is supported; hidden in-headset (DOM is
+   invisible in VR). Positioned bottom-centre, clear of the bag/dig controls. */
+.vr-enter {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  padding: 10px 22px;
+  border: none;
+  border-radius: 999px;
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  box-shadow: 0 2px 12px var(--ui-shadow);
+  font-family: var(--font);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+}
+
+.vr-enter:active {
+  transform: translateX(-50%) scale(0.97);
+}

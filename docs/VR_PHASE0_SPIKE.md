@@ -1,10 +1,16 @@
 # Beech WebXR Phase 0 — Viewer spike spec
 
-> **Status:** prepared Nov 30, 2026, for Mark's go-ahead. Not started.
-> **HELD until the rebuilt plan lands (Mark, Nov 30, 17:29 PT).** Do not
-> start the spike before then. Landed in the repo as
-> `docs/VR_PHASE0_SPIKE.md` with the plan PR #285, so the plan is
-> self-contained.
+> **Status:** started Nov 30, 2026 — Mark gave the go-ahead at 17:38 PT
+> (superseding the 17:29 PT hold). Plan PR #285 landed; spike PR
+> (issue #264) in progress. Implementation: `src/vr/viewer.ts` (XR
+> entry + rig + sky dome), `src/main.ts` (`xrCompatible`, lazy XR
+> chunk, XR frame guards), `src/input/cameraController.ts`
+> (suspend/resume), `src/render/sky.ts` (`setEnabled`), tests
+> `tests/xrViewer.test.ts`.
+> **Not yet measured (needs a Quest 3/3S on device):** sustained fps
+> at 0 / 400 / 2,000 things with `?quality=low`, from the spike's
+> frame log + OVR Metrics Tool. No on-device numbers exist yet —
+> the GO/NO-GO gate is still open.
 > **Purpose:** settle the two questions Mark asked Nov 30, 17:17 PT, with
 > measured numbers instead of audit estimates — (1) what performance
 > can WebXR actually hold on Quest 3/3S, and (2) does WebXR really
@@ -207,6 +213,10 @@ frame times, not from the audit alone.
   asked. It can run in parallel with the plan-PR review.
   **Update Nov 30, 17:29 PT — SUPERSEDED: Mark said to hold Phase 0
   until the rebuilt plan lands. Do not start before then.**
+  **Update Nov 30, 17:38 PT — SUPERSEDED AGAIN: Mark gave the
+  go-ahead ("Let's go ahead and build the spike"). The plan had
+  landed as PR #285, so the hold was lifted. Spike in progress
+  under issue #264.**
 - Q2 — Quest 3 only for the gate, or also Quest 2? Recommendation:
   Quest 3/3S only. Quest 2 is the weaker GPU and is not the
   v1 target in either plan.

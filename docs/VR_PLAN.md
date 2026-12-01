@@ -281,10 +281,12 @@ the world root, you do not swap cameras (the headset owns the camera).
 
 ## 4. WebXR boot + Phase 0 gate (VR-1) — first work after this plan lands
 
-> **Held until this plan lands (Mark, Nov 30, 17:29 PT).** Do not start
-> the Phase 0 spike before then. The spec is `docs/VR_PHASE0_SPIKE.md`
-> (viewer-only, chair only, 72 Hz GO gate, 3–5 days) and VR-1 is the
-> first work after the plan lands, run exactly to that spec.
+> **Started Nov 30, 2026 (Mark's go-ahead 17:38 PT).** The plan landed
+> as PR #285, lifting the 17:29 PT hold. The spec is
+> `docs/VR_PHASE0_SPIKE.md` (viewer-only, chair only, 72 Hz GO gate,
+> 3–5 days) and VR-1 is in progress under issue #264, run exactly to
+> that spec. On-device numbers are still unmeasured — the gate is open
+> until a Quest 3/3S run reports.
 
 VR-1 is the perf go/no-go gate. Stand on the beach in a Quest 3/3S
 headset via WebXR in the Quest Browser: look around, waves + day cycle

@@ -21,6 +21,7 @@ import { ObjectView } from './render/objects';
 import { Horizon } from './render/horizon';
 import { Sky, type SkyDisc } from './render/sky';
 import { Precipitation } from './render/precip';
+import type { XrViewer } from './vr/viewer';
 import { AnimalController, type AnimalEnv, type AnimalObstacle } from './world/animals';
 import { WaterlineFigureController } from './world/waterlineFigure';
 import { petByItem, petKind, type PetSpecies } from './world/pets';
@@ -188,7 +189,10 @@ async function boot() {
   const noRender = params.has('norender');
   const engine = new Engine(canvas, !noRender, {
     stencil: false,
-    preserveDrawingBuffer: true,
+    // xrCompatible: WebXR (Phase 0, src/vr/viewer.ts) needs the drawing buffer
+    // to be XR-compatible. preserveDrawingBuffer was dropped with it: share()
+    // already does render-then-capture in the same task, so screenshots keep working.
+    xrCompatible: true,
     powerPreference: 'high-performance',
   });
   canvas.addEventListener('webglcontextlost', () => reportError('webgl', 'WebGL context lost', { source: 'canvas' }));
@@ -218,6 +222,9 @@ async function boot() {
   const chosen = await chooseTier(settings, worker);
   settings = chosen.settings;
   const tier = chosen.tier;
+  // WebXR Phase 0 viewer (src/vr/viewer.ts): lazily created after the render
+  // loop is registered, so a failed XR import never breaks flat boot.
+  let xrViewer: XrViewer | null = null;
   reportEvent('app_boot', {
     tier,
     dpr: Math.round((window.devicePixelRatio || 1) * 10) / 10,
@@ -1004,6 +1011,8 @@ async function boot() {
   sendWaves();
 
   const share = async () => {
+    // Render-then-capture in the same task: works without preserveDrawingBuffer
+    // (dropped when xrCompatible was added for the WebXR Phase 0 viewer).
     scene.render();
     const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'));
     if (!blob) return;
@@ -2574,7 +2583,9 @@ async function boot() {
 
   const tickFrame = () => {
     const now = performance.now();
-    if (settings.batterySaver) {
+    // Battery saver halves the frame rate; never in XR (the headset sets its
+    // own frame rate, and a halved XR frame rate would be unusable).
+    if (settings.batterySaver && !xrViewer?.inSession) {
       skip = !skip;
       if (skip) return;
     }
@@ -2596,10 +2607,14 @@ async function boot() {
       sendSea();
     }
     updatePlace();
-    if (!noRender && !document.hidden && !params.has('fixedres')) adaptResolution(dt);
+    // Dynamic resolution is driven by the XR framebuffer scale in XR; the
+    // flat adaptResolution must not fight it.
+    if (!noRender && !document.hidden && !params.has('fixedres') && !xrViewer?.inSession) adaptResolution(dt);
 
     const palette = viewState.palette;
-    gamepad.poll(dt);
+    // The flat gamepad path pans/zooms the camera; in XR the headset owns
+    // the camera and the thumbstick is wired by the viewer instead.
+    if (!xrViewer?.inSession) gamepad.poll(dt);
     cam.update(dt, gestures.cameraActive);
     updateRing(dt, palette);
     updateSteamRichPresence(beach.name, cam.mode);
@@ -2648,16 +2663,28 @@ async function boot() {
     const sunDisc = fixed ? undefined : skyDisc(sk.sun.dir, sk.sun.elevation);
     // slow on purpose: the sky texture redraws each time the clouds move a pixel
     cloudDrift += dt * (0.002 + 0.006 * look.wind);
-    sky.update(
-      palette,
-      {
-        sun: sunDisc ? { ...sunDisc, alpha: sunDisc.alpha * skyOpen } : undefined,
-        moon: fixed || !moonDisc ? undefined : { ...moonDisc, alpha: moonDisc.alpha * (0.35 + 0.65 * sk.night) * skyOpen, phase: sk.moon.phase, fraction: sk.moon.fraction },
+    if (xrViewer?.inSession) {
+      // XR: the sky dome (src/vr/viewer.ts) replaces the screen-space sky.
+      // Same sun/moon directions and alphas as the flat sky at this time of day.
+      xrViewer.updateSky(palette, {
+        sunDir: sk.sun.dir,
+        sunAlpha: sunDisc ? sunDisc.alpha * skyOpen : 0,
+        moonDir: sk.moon.dir,
+        moonAlpha: moonDisc ? moonDisc.alpha * (0.35 + 0.65 * sk.night) * skyOpen : 0,
         stars: fixed ? (fixed === 'night' ? 1 : 0) : sk.night * skyOpen * (1 - look.clouds * 0.4),
-        clouds: fixed ? undefined : { amount: look.clouds, overcast: look.overcast, drift: cloudDrift },
-      },
-      cam.aspect(),
-    );
+      });
+    } else {
+      sky.update(
+        palette,
+        {
+          sun: sunDisc ? { ...sunDisc, alpha: sunDisc.alpha * skyOpen } : undefined,
+          moon: fixed || !moonDisc ? undefined : { ...moonDisc, alpha: moonDisc.alpha * (0.35 + 0.65 * sk.night) * skyOpen, phase: sk.moon.phase, fraction: sk.moon.fraction },
+          stars: fixed ? (fixed === 'night' ? 1 : 0) : sk.night * skyOpen * (1 - look.clouds * 0.4),
+          clouds: fixed ? undefined : { amount: look.clouds, overcast: look.overcast, drift: cloudDrift },
+        },
+        cam.aspect(),
+      );
+    }
     precip.update(fixed ? { ...look, rain: 0 } : look, dt, sk.night, !settings.batterySaver);
     clear.set(palette.fog[0], palette.fog[1], palette.fog[2], 1);
     scene.clearColor = clear;
@@ -2710,6 +2737,18 @@ async function boot() {
   };
 
   if (!noRender) engine.runRenderLoop(tickFrame);
+
+  // WebXR Phase 0 viewer: lazy-load the XR chunk only (keeps the flat bundle
+  // untouched) and show the Enter VR button when immersive-vr is supported.
+  // A failed import must never break flat boot.
+  void import('./vr/viewer')
+    .then(({ XrViewer }) => {
+      xrViewer = new XrViewer({ engine, scene, cam, sky, tier, uiRoot });
+      return xrViewer.maybeShowEnterButton();
+    })
+    .catch((err) => {
+      console.warn('[beech-xr] XR viewer failed to load; flat mode unaffected', err);
+    });
 
   const onResize = () => {
     engine.resize();
