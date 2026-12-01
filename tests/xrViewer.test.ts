@@ -8,10 +8,12 @@ import type { Palette } from '../src/palette';
 import {
   XR_SETTINGS,
   XrSkyDome,
+  XrViewer,
   footWaterDepth,
   landingFromRay,
   stepWalk,
 } from '../src/vr/viewer';
+import type { XrViewerContext } from '../src/vr/viewer';
 
 const engines: NullEngine[] = [];
 
@@ -206,5 +208,40 @@ describe('seat constants', () => {
   it('seats the viewer at WORLD_SIZE_Z/2 - 5.5', () => {
     const cam = makeCam(() => 0);
     expect(cam.seatZ).toBe(WORLD_SIZE_Z / 2 - 5.5);
+  });
+});
+
+describe('alignFloor (spawn height)', () => {
+  it('sets the camera position to ground level, not eye height', () => {
+    const cam = makeCam(() => 0);
+    // makeCam stubs groundHeight to 0.5 and seats the viewer in chair mode.
+    const viewer = new XrViewer({ cam } as unknown as XrViewerContext);
+    const position = { x: 0, y: 0, z: 0 };
+    let target: { x: number; y: number; z: number } | null = null;
+    const mockCamera = {
+      // Even with a real head height available, it must NOT be added here:
+      // Babylon's WebXRCamera adds the headset's head height to
+      // position.y on the first frame, so eye height here would
+      // double-count and spawn the user ~1.7 m above the sand.
+      realWorldHeight: 1.7,
+      position: {
+        set: (x: number, y: number, z: number) => {
+          position.x = x;
+          position.y = y;
+          position.z = z;
+        },
+      },
+      setTarget: (v: { x: number; y: number; z: number }) => {
+        target = { x: v.x, y: v.y, z: v.z };
+      },
+    };
+    (viewer as unknown as { alignFloor(c: unknown): void }).alignFloor(mockCamera);
+    expect(position.x).toBe(cam.seatX);
+    expect(position.y).toBe(0.5);
+    expect(position.z).toBe(cam.seatZ);
+    expect(target).not.toBeNull();
+    expect(target!.x).toBe(cam.seatX);
+    expect(target!.y).toBe(0.5);
+    expect(target!.z).toBe(cam.seatZ - 10);
   });
 });
