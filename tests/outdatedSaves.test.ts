@@ -57,6 +57,9 @@ const mine = (id: string): BeachRef => ({ id, code: id.toUpperCase(), owned: tru
 async function pile(store: BeachStore, id: string) {
   const sim = store.editSim(id)!;
   sim.beginStroke(16, 10, 1, 'pile');
+  // two ticks: one tick at the softened dig rate (2026-12-01) piles less
+  // than the 0.01 m the assertions below look for
+  sim.stepEdit(1 / 30);
   sim.stepEdit(1 / 30);
   sim.endStroke();
   store.edited(id);

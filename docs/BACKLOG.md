@@ -832,6 +832,11 @@ picked up.
   (flattenRate 120 → 300); dig/build rates up (rateStart 0.16 → 0.5,
   rateHeld 0.6 → 1.0, holdRamp 1.2 → 0.6 s) — 0.4 m dug in 0.67 s
   holding still (was 1.40 s), a 1 m/s drag digs 0.085 m (was 0.027 m).
+  Retuned 2026-12-01 (Discord #bugs, Rose: a brief hold plunged too deep):
+  rateStart 0.5 → 0.35, rateHeld 1.0 → 0.6, holdRamp 0.6 → 2.0 s — a
+  half-second hold now digs 0.16 m (was 0.31 m), one second 0.32 m (was
+  0.46 m), three seconds 0.49 m (was 0.61 m); a 1 m/s drag still digs a
+  real trench at 0.062 m (was 0.088 m). See tests/digRamp.test.ts.
   Returning scooped-up items to the bag is the clearing tool's dozer mode
   (PR #17), which carries the sweep mechanism — this PR keeps only the
   rate tuning. New `tests/bulldozer.test.ts` (5 tests: one-pass flatten,
