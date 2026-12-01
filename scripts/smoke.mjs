@@ -25,7 +25,10 @@
 //   (src/sim/beachSim.ts, BRUSH.levelDrag) and only deepens again after
 //   the pointer sits still for BRUSH.levelPause, so the dig drags pause
 //   along the way — a fast continuous drag over flat sand changes nothing
-//   by design, and a test that drags that way can never pass.
+//   by design, and a test that drags that way can never pass. The pauses
+//   are frame-based (dwell, below), not wall-clock: still-time accrues in
+//   game time (dt clamped to 0.1 s/frame), so at 2 fps a 300 ms pause is
+//   ~0.1 s of game time and the stroke never resumes deepening.
 // - a tap with the place tool armed sets another item down — it does not
 //   pick the first one up (pick-up is long-press drag or the vacuum), so
 //   the bag test asserts place / undo / redo on the count, not a tap pickup.
@@ -67,12 +70,16 @@ const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--ena
 try {
   const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
   const errors = [];
-  page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+  // Stacks, parallel to `errors`: a page error's message alone (e.g. a
+  // minified "Cannot read properties of undefined (reading 'P')") names no
+  // call site, so keep the stack to print when the smoke fails.
+  const errorStacks = [];
+  page.on('pageerror', (e) => { errors.push(e.message); errorStacks.push(e.stack || e.message); });
+  page.on('console', (m) => { if (m.type() === 'error') { errors.push(m.text()); errorStacks.push(m.text()); } });
   // A renderer that gives up under sustained load takes the game with it
   // (the tab shows "Aw, snap" and window.__beech is gone) without a
   // pageerror — record the crash so the failure names it.
-  page.on('crash', () => errors.push('page crashed'));
+  page.on('crash', () => { errors.push('page crashed'); errorStacks.push('page crashed'); });
   // Failed subresource responses, so the final page-error check can tell a
   // known-benign Google Sign-In 403 from a real one (see the GSI note at
   // the final check below).
@@ -112,6 +119,30 @@ try {
       return;
     }
     await page.waitForFunction(([base, count]) => window.__beech.renderedFrames() >= base + count, [r0, n], { timeout: 30000 });
+  };
+
+  // Pause with the pointer still, long enough for a levelling stroke to
+  // resume deepening (BRUSH.levelPause, 0.2 s of *game* time): st.still
+  // accumulates dt, clamped to 0.1 s per rendered frame, so a wall-clock
+  // pause is meaningless at low fps — at 2 fps a 300 ms pause is ~0.1 s
+  // of game time and the stroke never resumes (Dec 1, 2026, staging runs
+  // on PR #289's head: the chair dig added nothing twice, then passed on
+  // the third attempt). Wait for both 300 ms of wall clock and 4 rendered
+  // frames, so the dwell is >= 0.2 s of game time at any frame rate
+  // (4 frames x 0.1 s at low fps; 300 ms at high fps, where dt tracks
+  // wall clock).
+  const dwell = async () => {
+    const r0 = await page.evaluate(() => window.__beech.renderedFrames?.() ?? -1);
+    if (r0 < 0) {
+      // Fallback, unreachable in practice (main.ts always exposes
+      // renderedFrames): 1200 ms is >= 0.2 s of game time at ~2 fps.
+      await page.waitForTimeout(1200);
+      return;
+    }
+    await Promise.all([
+      page.waitForTimeout(300),
+      page.waitForFunction(([base, count]) => window.__beech.renderedFrames() >= base + count, [r0, 4], { timeout: 30000 }),
+    ]);
   };
 
   // Hold a key until a live-game condition holds (or the 30 s cap), then
@@ -235,7 +266,7 @@ try {
   for (let i = 0; i < 20; i++) {
     await page.mouse.move(300 + i * 6, 560 + i * 2);
     await page.waitForTimeout(30);
-    if (i % 5 === 4) await page.waitForTimeout(300);
+    if (i % 5 === 4) await dwell();
   }
   await page.mouse.up();
   await settle();
@@ -326,7 +357,7 @@ try {
   for (let i = 0; i < 12; i++) {
     await page.mouse.move(470 + i * 6, 560);
     await page.waitForTimeout(40);
-    if (i % 4 === 3) await page.waitForTimeout(300);
+    if (i % 4 === 3) await dwell();
   }
   await page.mouse.up();
   await settle();
@@ -385,8 +416,8 @@ try {
     const { devices } = require('playwright');
     const ctx = await browser.newContext({ ...devices['iPhone 13'] });
     const ph = await ctx.newPage();
-    ph.on('pageerror', (e) => errors.push(`phone: ${e.message}`));
-    ph.on('crash', () => errors.push('phone: page crashed'));
+    ph.on('pageerror', (e) => { errors.push(`phone: ${e.message}`); errorStacks.push(`phone: ${e.stack || e.message}`); });
+    ph.on('crash', () => { errors.push('phone: page crashed'); errorStacks.push('phone: page crashed'); });
     const origPhWait = ph.waitForFunction.bind(ph);
     ph.waitForFunction = (fn, arg, options) => origPhWait(fn, arg, { polling: 100, ...(options ?? {}) });
     await ph.goto(url + '?seed=1&smoke=1&nointro&norender&fast&quality=low', { waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -511,7 +542,8 @@ try {
     (r) => r.status === 503 && r.url === `${new URL(url).origin}/api/weather`,
   ).length;
   let excused503s = 0;
-  const realErrors = errors.filter((msg) => {
+  const realIdx = [];
+  const realErrors = errors.filter((msg, i) => {
     if (/\[GSI_LOGGER\]: The given origin is not allowed for the given client ID/.test(msg)) return false;
     if (/Failed to load resource: the server responded with a status of 403/.test(msg) && excused403s < gsi403s) {
       excused403s += 1;
@@ -521,11 +553,18 @@ try {
       excused503s += 1;
       return false;
     }
+    realIdx.push(i);
     return true;
   });
   if (errors.length > realErrors.length)
     console.log(`ignored ${errors.length - realErrors.length} known-benign error(s) on staging (Google Sign-In origin / weather unavailable)`);
-  if (realErrors.length) fail('page errors: ' + realErrors.join(' | '));
+  if (realErrors.length) {
+    // The message alone rarely names the call site (minified code) — print
+    // the stacks so the next failure of this kind is diagnosable from the
+    // log instead of needing a repro.
+    for (const i of realIdx) console.error('page error stack:\n' + errorStacks[i]);
+    fail('page errors: ' + realErrors.join(' | '));
+  }
 } finally {
   await browser.close();
   server?.kill();

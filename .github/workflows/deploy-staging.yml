@@ -186,9 +186,29 @@ jobs:
         run: |
           echo "verifying staging ${{ needs.deploy.outputs.sha }} at $GAME_URL"
           curl -fsS "$GAME_URL/api/health"
-          SERVER_BUILD=$(curl -fsS "$GAME_URL/api/version" | grep -oE '[0-9a-f]{12}')
-          WEB_BUILD=$(curl -fsS "$GAME_URL/version.json" | grep -oE '[0-9a-f]{12}')
-          test -n "$SERVER_BUILD" && test "$SERVER_BUILD" = "$WEB_BUILD"
+          # The deploy rolls a second revision ("Point staging links at
+          # staging") and Cloud Run shifts traffic over seconds, so a
+          # single read can catch the old revision on one endpoint and
+          # the new one on the other — and the old check (server build =
+          # web build) would even have passed while serving the previous
+          # revision on both. Poll until both endpoints report the
+          # revision just deployed.
+          EXPECTED="${{ needs.deploy.outputs.sha }}"
+          EXPECTED="${EXPECTED:0:12}"
+          # Fail closed if the deploy job emitted no SHA: without this,
+          # an empty EXPECTED would match empty builds on attempt 1.
+          test -n "$EXPECTED"
+          for i in $(seq 1 30); do
+            SERVER_BUILD=$(curl -fsS "$GAME_URL/api/version" | grep -oE '[0-9a-f]{12}' || true)
+            WEB_BUILD=$(curl -fsS "$GAME_URL/version.json" | grep -oE '[0-9a-f]{12}' || true)
+            if [ "$SERVER_BUILD" = "$EXPECTED" ] && [ "$WEB_BUILD" = "$EXPECTED" ]; then
+              echo "staging is serving $EXPECTED"
+              break
+            fi
+            echo "attempt $i: server=$SERVER_BUILD web=$WEB_BUILD (want $EXPECTED)"
+            if [ "$i" = 30 ]; then echo "staging did not serve $EXPECTED"; exit 1; fi
+            sleep 3
+          done
           curl -fsS -o /dev/null "$GAME_URL/"
           # the landing page, previewable under /landing on any host
           curl -fsS "$GAME_URL/landing" | grep -q 'a quiet place by the sea'
@@ -227,4 +247,22 @@ jobs:
         # staging — signed-in flows are tested locally (npm run e2e)
         # and, once the OAuth origin is added, by hand on staging.
         # See docs/STAGING.md.
-        run: SMOKE_URL="$GAME_URL/" node scripts/smoke.mjs
+        # The smoke is the production gate, so a transient failure (a
+        # cold runner, a slow frame, a one-off page error) blocks prod
+        # for an hour if it fails once — Dec 1, 2026, PR #289's head
+        # failed the smoke twice and passed on the third attempt with
+        # no code change. Retry it in place: a real regression fails
+        # all three attempts and still blocks prod.
+        run: |
+          for attempt in 1 2 3; do
+            echo "smoke attempt $attempt/3"
+            if SMOKE_URL="$GAME_URL/" node scripts/smoke.mjs; then
+              exit 0
+            fi
+            echo "smoke attempt $attempt failed"
+            # Don't sleep after the final attempt — a real regression
+            # should fail out immediately.
+            if [ "$attempt" -lt 3 ]; then sleep 30; fi
+          done
+          echo "smoke failed on all 3 attempts"
+          exit 1

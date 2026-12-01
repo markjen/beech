@@ -58,6 +58,24 @@ push to main
   deploy job, so its failure shows as its own failed check, and the
   staging workflow run's conclusion is `failure` — the prod gate
   job then fails and the deploy job never starts.
+- **Flakes are retried in place, not re-run by hand (Dec 1, 2026).**
+  The smoke step retries up to 3 times, 30 s apart: a real regression
+  fails all three attempts and still blocks prod, but a transient
+  failure (a cold runner, a slow frame, a one-off page error) no
+  longer blocks prod for an hour — PR #289's head failed the smoke
+  twice and passed on the third attempt with no code change. A flake
+  that survives the retries, or recurs, is still a real signal:
+  investigate the test or the code (see `scripts/smoke.mjs`, `dwell`,
+  and the page-error stacks it prints on failure). The curl smoke
+  polls until both endpoints report the revision just deployed, so
+  the e2e never tests the previous revision during a traffic shift.
+- **Watchdog for a lost push trigger (Dec 1, 2026).** The push that
+  merged PR #288 produced no Deploy staging run at all (GitHub lost
+  or delayed the push event) and staging had to be dispatched by
+  hand. `.github/workflows/staging-watchdog.yml` runs every 15
+  minutes and dispatches Deploy staging when the main head has no
+  staging run at all. It never redispatches a failed run — a failure
+  is a signal, not a trigger gap.
 - **Branch dispatches never reach prod.** The prod workflow's
   `workflow_run` trigger is filtered to `branches: [main]`, so a
   `workflow_dispatch` of the staging workflow for a PR branch does
@@ -238,7 +256,10 @@ point of a production-like staging.
   `smoke.mjs` run is therefore the one in GitHub Actions
   (ubuntu-latest, no egress proxy, hardware-ish rendering), which is
   the run that gates production. If it flakes there, that is a real
-  signal — investigate the test or the code, don't just re-run.
+  signal — the workflow now retries the smoke in place (see "Flakes
+  are retried in place" above), and a flake that survives the retries
+  or recurs gets investigated in the test or the code, not re-run
+  by hand.
   (Local note: this VM reaches staging only through its egress
   proxy, which MITMs TLS; Chromium there needed a local CONNECT
   forward proxy plus `--ignore-certificate-errors`. None of that is
