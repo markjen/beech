@@ -178,8 +178,41 @@ export class CameraController {
     scene.activeCamera = this.camera;
   }
 
+  /**
+   * XR owns the camera while this is set (Phase 0 viewer, src/vr/viewer.ts):
+   * update() is a no-op, mode switches are ignored, and `active` is the XR
+   * camera, so flat-camera code that reads forward()/ray() follows the
+   * headset. Set only by suspendXR()/resumeXR().
+   */
+  suspended = false;
+
   get active(): Camera {
+    if (this.suspended) return this.scene.activeCamera ?? this.chairCam;
     return this.mode === 'chair' || this.anim ? this.chairCam : this.camera;
+  }
+
+  /**
+   * Hand the camera to XR: snap any in-flight diorama↔chair transition to
+   * its destination (so the scenery listeners fire and the mode is settled),
+   * then stop rewriting the camera. The headset owns it from here.
+   */
+  suspendXR(): void {
+    this.snapAnim();
+    this.suspended = true;
+  }
+
+  /** Hand the camera back to the flat views: re-sync the flat camera to the seat. */
+  resumeXR(): void {
+    this.suspended = false;
+    if (this.mode === 'chair') this.applyChair();
+    this.scene.activeCamera = this.active;
+  }
+
+  /** Snap an in-flight transition to its destination (listeners fire). No-op at rest. */
+  private snapAnim(): void {
+    if (!this.anim) return;
+    this.anim.t = 1;
+    this.stepAnim(0);
   }
 
   onModeChange(fn: (m: ViewMode) => void): void {
@@ -191,6 +224,7 @@ export class CameraController {
    * down into the beach chair (or back up). The scenery swaps halfway.
    */
   setMode(m: ViewMode, animate = true): void {
+    if (this.suspended) return; // XR owns the camera; switch after resumeXR()
     if (this.anim) {
       // reversing mid-flight: turn around from where we are
       if ((m === 'chair') !== this.anim.toChair) {
@@ -714,6 +748,7 @@ export class CameraController {
   }
 
   update(dt: number, panning: boolean): void {
+    if (this.suspended) return; // XR owns the camera; the headset drives it
     if (this.anim) {
       this.stepAnim(dt);
       return;
