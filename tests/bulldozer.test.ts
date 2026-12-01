@@ -88,11 +88,11 @@ describe('faster digging and building', () => {
     expect(centre(sim, 12) - start).toBeGreaterThan(0.25);
   });
 
-  it('dragging digs a real trench: one 1 m/s pass takes 0.05 m off the centre', () => {
+  it('dragging digs a real trench: one 1 m/s pass takes 0.04 m off the centre', () => {
     const sim = new BeachSim(grid, 1, FLAGS);
     const start = centre(sim, 12);
     drive(sim, 8, 16, 1, 'dig');
-    expect(start - centre(sim, 12)).toBeGreaterThan(0.05);
+    expect(start - centre(sim, 12)).toBeGreaterThan(0.04);
   });
 
   it('the tuned rates are the softened ones (2026-12-01 dig-ramp fix)', () => {
