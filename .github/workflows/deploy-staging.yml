@@ -195,6 +195,9 @@ jobs:
           # revision just deployed.
           EXPECTED="${{ needs.deploy.outputs.sha }}"
           EXPECTED="${EXPECTED:0:12}"
+          # Fail closed if the deploy job emitted no SHA: without this,
+          # an empty EXPECTED would match empty builds on attempt 1.
+          test -n "$EXPECTED"
           for i in $(seq 1 30); do
             SERVER_BUILD=$(curl -fsS "$GAME_URL/api/version" | grep -oE '[0-9a-f]{12}' || true)
             WEB_BUILD=$(curl -fsS "$GAME_URL/version.json" | grep -oE '[0-9a-f]{12}' || true)
