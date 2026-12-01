@@ -257,7 +257,9 @@ jobs:
               exit 0
             fi
             echo "smoke attempt $attempt failed"
-            sleep 30
+            # Don't sleep after the final attempt — a real regression
+            # should fail out immediately.
+            if [ "$attempt" -lt 3 ]; then sleep 30; fi
           done
           echo "smoke failed on all 3 attempts"
           exit 1

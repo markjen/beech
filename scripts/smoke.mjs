@@ -134,7 +134,9 @@ try {
   const dwell = async () => {
     const r0 = await page.evaluate(() => window.__beech.renderedFrames?.() ?? -1);
     if (r0 < 0) {
-      await page.waitForTimeout(800);
+      // Fallback, unreachable in practice (main.ts always exposes
+      // renderedFrames): 1200 ms is >= 0.2 s of game time at ~2 fps.
+      await page.waitForTimeout(1200);
       return;
     }
     await Promise.all([
