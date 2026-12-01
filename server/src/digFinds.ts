@@ -12,13 +12,18 @@
 // whether the stroke sweeps a trench or holds one hole deep.
 //
 // One thing keeps digging from becoming a free-item faucet: a stroke only
-// banks when it really dug (the thresholds below), and each stroke banks at
-// most DIG_METER_MAX_PER_STROKE_M. There is no chance roll, no cooldown and
-// no daily cap — the amount dug is the throttle. The finds themselves are
-// logged in `pulls` (pool 'dig') and granted in `inventory` (source
-// 'pull', like any other random draw), so a find that lands in the bag is
-// indistinguishable from a claw or vending win — and just as hard to mint
-// twice.
+// banks when it really dug (the thresholds below), each stroke banks at
+// most DIG_METER_MAX_PER_STROKE_M, and — the part that binds a lying
+// client — a bank is capped by real time: at most the seconds since the
+// player's last bank × DIG_RATE_HELD_M_S. A scripted client firing
+// requests as fast as it likes banks almost nothing, because no real time
+// has passed; an honest player digging steadily is never capped, because
+// real digging takes at least as long as the metres it banks. There is no
+// chance roll, no cooldown and no daily cap — real time is the throttle.
+// The finds themselves are logged in `pulls` (pool 'dig') and granted in
+// `inventory` (source 'pull', like any other random draw), so a find that
+// lands in the bag is indistinguishable from a claw or vending win — and
+// just as hard to mint twice.
 
 import { drawVending, type VendingRarity, type VendingSet } from './vending.js';
 
@@ -50,8 +55,12 @@ export function qualifiesForFind(pathM: number, durationMs: number): boolean {
  * the brush moves and ramps to DIG_RATE_HELD_M_S while it holds still
  * (below DIG_MOVE_SPEED_M_S), so the stroke's mean speed picks the rate —
  * a slow stroke digs at up to the held rate, a fast sweep at the starting
- * rate. Capped per stroke, so one (lying) stroke can never bank a find
- * on its own.
+ * rate. That is an approximation of the sim, not its exact behaviour: the
+ * sim ramps over BRUSH.holdRamp (2 s), so a 1 s hold digs ~0.40 m in the
+ * sim while this credits the full held rate (0.6 m) from t=0. The
+ * difference is bounded by the per-stroke cap and the wall-clock throttle
+ * in POST /dig-finds, and it errs towards the player. Capped per stroke,
+ * so one (lying) stroke can never bank a find on its own.
  */
 export function dugMeters(pathM: number, durationMs: number): number {
   const seconds = durationMs / 1000;

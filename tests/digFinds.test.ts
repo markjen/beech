@@ -38,7 +38,7 @@ describe('digging finds', () => {
   });
 
   it('dug metres follow the dig rate: holding digs at the held rate, sweeping at the starting rate', () => {
-    // holding still for a second digs a metre at the held rate
+    // holding still for a second digs 0.6 m at the held rate
     expect(dugMeters(0, 1000)).toBeCloseTo(DIG_RATE_HELD_M_S, 5);
     // sweeping 3 m in 2 s is fast, so it digs at the starting rate
     expect(dugMeters(3, 2000)).toBeCloseTo(2 * DIG_RATE_START_M_S, 5);

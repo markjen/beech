@@ -403,12 +403,12 @@ unique stayed claimed for nobody (migration 47; see "Bugs found
 
 ## Buried finds (`DigFinds.tla`)
 
-`server/src/digFinds.ts`. State: `dig_state` (meter_m, day, finds), and
-each request's step. One player digs on two devices.
+`server/src/digFinds.ts`. State: `dig_state` (meter_m, last_bank_at, day,
+finds), and each request's step. One player digs on two devices.
 
 | Action | Route | Code |
 | --- | --- | --- |
-| `Bank` | `POST /dig-finds` | one statement: `INSERT INTO dig_state … ON CONFLICT DO UPDATE … meter_m = meter_m + dug` |
+| `Bank` | `POST /dig-finds` | one statement: `INSERT INTO dig_state … ON CONFLICT DO UPDATE … meter_m = ROUND(meter_m + banked, 3)`, where `banked` is the stroke's dug metres capped by the real seconds since `last_bank_at` × the held rate (a first bank, with no anchor, banks in full) |
 | `Claim` | the same | one statement: `UPDATE dig_state SET meter_m = meter_m - threshold, finds = finds + 1 WHERE meter_m >= threshold`, with the pull log and the grant |
 
 Invariants: `GrantedBounded`, `MeterCounted`. A claim that trusts the

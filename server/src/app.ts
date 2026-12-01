@@ -75,7 +75,7 @@ import { POOLS, GRAB_CHANCE, COOLDOWN_MAX_MS, COOLDOWN_MIN_MS, cooldownAfter, cr
 import { currentSet, drawVending, nextUtcMidnight } from './vending.js';
 import { CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS, claimPaidPull, paidTryPrice } from './paidPulls.js';
 import { countryCode, paidRandomBlocked } from './paidRandomCountries.js';
-import { DIG_METER_PER_FIND_M, drawDigFind, dugMeters, qualifiesForFind } from './digFinds.js';
+import { DIG_METER_PER_FIND_M, DIG_RATE_HELD_M_S, drawDigFind, dugMeters, qualifiesForFind } from './digFinds.js';
 import {
   adoptPet,
   cleanPetName,
@@ -2091,7 +2091,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // this week's vending set at the vending odds (server/src/digFinds.ts).
   // The app reports the stroke (brush travel in metres, duration in ms);
   // the server turns that into dug metres and banks them. No chance roll,
-  // no cooldown, no daily cap — the amount dug is the throttle.
+  // no cooldown, no daily cap — real time is the throttle: a bank is capped
+  // by the seconds since the player's last bank × the held dig rate, so a
+  // scripted client firing as fast as it likes banks almost nothing.
   // what you've dug up so far (the "found" collection), newest first
   app.get('/dig-finds', requireUser, async (c) => {
     const rows = await db.query<{ item_id: string; rarity: string; created_at: string }>(
@@ -2157,17 +2159,28 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const today = pullDay(now);
     // the meter: this stroke banks the metres it dug (capped per stroke),
     // in one atomic statement, so two strokes at once both count — nothing
-    // is lost to a race
+    // is lost to a race. The bank is also capped by real time: at most the
+    // seconds since this player's last bank × the held dig rate, so a
+    // scripted client firing requests as fast as it likes banks almost
+    // nothing — the stroke's reported duration is its own claim and can't
+    // be trusted. A first bank (a new row, or a row predating
+    // last_bank_at) has no anchor yet and banks in full; every bank stamps
+    // last_bank_at. The sum is rounded to the millimetre, so banked metres
+    // stay clean numbers: 25 × 0.6 m must read 15, not 14.999999999999995.
     const dug = dugMeters(pathM!, durationMs!);
     const banked = (
       await db.query<{ meter_m: number }>(
-        `INSERT INTO dig_state (user_id, day, finds, meter_m) VALUES ($1, $2, 0, $3)
+        `INSERT INTO dig_state (user_id, day, finds, meter_m, last_bank_at) VALUES ($1, $2, 0, $3, $4)
          ON CONFLICT (user_id) DO UPDATE SET
            day = EXCLUDED.day,
            finds = CASE WHEN dig_state.day = EXCLUDED.day THEN dig_state.finds ELSE 0 END,
-           meter_m = dig_state.meter_m + EXCLUDED.meter_m
+           meter_m = ROUND((dig_state.meter_m +
+             CASE WHEN dig_state.last_bank_at IS NULL THEN EXCLUDED.meter_m
+             ELSE LEAST(EXCLUDED.meter_m, GREATEST(0, (EXCLUDED.last_bank_at - dig_state.last_bank_at) / 1000.0 * $5))
+             END)::numeric, 3),
+           last_bank_at = EXCLUDED.last_bank_at
          RETURNING meter_m`,
-        [me, today, dug],
+        [me, today, dug, now, DIG_RATE_HELD_M_S],
       )
     )[0];
     const meter = Number(banked?.meter_m ?? 0);
@@ -2188,7 +2201,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
          RETURNING user_id
        ), logged AS (
          INSERT INTO pulls (user_id, pool, day, item_id, rarity, created_at)
-         SELECT user_id, 'dig', $2, $4, $5, $6 FROM s RETURNING user_id
+         SELECT user_id, 'dig', $2, $4, $5,
+           -- pulls is keyed (user_id, pool, created_at): two claims landing
+           -- in the same millisecond would collide, so a claim takes the
+           -- later of now and one past the player's last dig pull. The
+           -- dig_state row lock serialises racing claims, so the MAX sees
+           -- the other claim's committed row.
+           GREATEST($6, (SELECT COALESCE(MAX(created_at), 0) + 1 FROM pulls WHERE user_id = $1 AND pool = 'dig'))
+         FROM s RETURNING user_id
        )
        INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
        SELECT user_id, $4, 1, 'pull', $6, NULL FROM logged RETURNING item_id`,

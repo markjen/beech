@@ -61,6 +61,15 @@ const dig = (token: string) => reqE('/dig-finds', json('POST', { pathM: 3, durat
 /** a hold in one place for `seconds`: the brush digs at the held rate, so a
     hold banks 0.6 m a second (up to the per-stroke cap) */
 const hold = (token: string, seconds: number) => reqE('/dig-finds', json('POST', { pathM: 0, durationMs: seconds * 1000 }), token);
+/** a hold in real time: move the server clock on by the stroke first, so
+    the wall-clock throttle (a bank is capped by the real seconds since the
+    last bank) lets the stroke bank in full — a real player digging for
+    `seconds` before asking. A bare hold() with no clock move is a second
+    stroke in the same instant, which banks almost nothing. */
+const holdReal = async (token: string, seconds: number) => {
+  skew += seconds * 1000;
+  return hold(token, seconds);
+};
 /** the rare item a forced 0.05 draw picks: the first rare in the set live on
     the server's clock (Date.now() + skew) — the set rotates weekly, so the
     item is 'sunset-starfish' in Week 1 and 'bucket' in Week 2. */
@@ -97,7 +106,7 @@ describe('digging finds', () => {
     try {
       // 30 m dug, 15 m per find: exactly two finds, nothing left banked
       for (let i = 0; i < 3; i++) {
-        const r = await hold(token, 25);
+        const r = await holdReal(token, 25);
         expect(r.status).toBe(200);
       }
       expect(await owned(token, thisWeeksRare())).toBe(2);
@@ -116,7 +125,7 @@ describe('digging finds', () => {
     forcedRand = () => 0.05;
     try {
       expect(await (await hold(token, 10)).json()).toEqual({ found: false, meterM: 6, meterPerFindM: DIG_METER_PER_FIND_M });
-      const r = await hold(token, 15); // 6 + 9 = 15 m: one find, nothing left
+      const r = await holdReal(token, 15); // 6 + 9 = 15 m: one find, nothing left
       expect(r.status).toBe(200);
       expect(await r.json()).toMatchObject({ found: true, item: thisWeeksRare(), rarity: 'rare', findsToday: 1, meterM: 0 });
       expect(await owned(token, thisWeeksRare())).toBe(1);
@@ -133,7 +142,7 @@ describe('digging finds', () => {
     forcedRand = () => 0.05;
     try {
       expect((await hold(token, 10)).status).toBe(200);
-      const r = await hold(token, 15);
+      const r = await holdReal(token, 15);
       expect(r.status).toBe(200);
       const body = (await r.json()) as { found: boolean; item: string; rarity: string; findsToday: number; meterM: number };
       expect(body).toMatchObject({ found: true, item: thisWeeksRare(), rarity: 'rare', findsToday: 1, meterM: 0 });
@@ -175,7 +184,7 @@ describe('digging finds', () => {
     forcedRand = () => 0.005; // draw 0.005 < 0.03: unique
     try {
       expect((await hold(token, 10)).status).toBe(200);
-      const r = await hold(token, 15); // 15 m: one find
+      const r = await holdReal(token, 15); // 15 m: one find
       expect(r.status).toBe(200);
       expect(await r.json()).toMatchObject({ found: true, item: 'nautilus', rarity: 'unique' });
       expect(await owned(token, 'nautilus')).toBe(1);
@@ -193,12 +202,12 @@ describe('digging finds', () => {
     forcedRand = () => 0.005; // draw 0.005 < 0.03: unique
     try {
       expect((await hold(first.token, 10)).status).toBe(200);
-      const r1 = await hold(first.token, 15);
+      const r1 = await holdReal(first.token, 15);
       expect(r1.status).toBe(200);
       expect(await r1.json()).toMatchObject({ found: true, item: 'nautilus', rarity: 'unique' });
       // the same dice for someone else: the nautilus is taken, so a rare
       expect((await hold(second.token, 10)).status).toBe(200);
-      const r2 = await hold(second.token, 15);
+      const r2 = await holdReal(second.token, 15);
       expect(r2.status).toBe(200);
       const won = (await r2.json()) as { found: boolean; item: string; rarity: string };
       expect(won).toMatchObject({ found: true, rarity: 'rare' });
@@ -240,8 +249,13 @@ describe('digging finds', () => {
     try {
       // warm the edit token first: two concurrent claims would fence each other
       await editToken(token);
-      // each 25 s hold banks 10 m (the per-stroke cap); 20 m crosses one
-      // 15 m threshold, not two
+      // a real 25 s hold banks 10 m (the per-stroke cap); then let 25 s pass
+      // and fire two 25 s holds at once. The first to bank finds 25 s of
+      // real time since the last bank and banks 10 m (20 m: one threshold,
+      // not two); the second finds no real time has passed since that bank
+      // and banks almost nothing — the wall-clock throttle, not a lost race.
+      expect((await holdReal(token, 25)).status).toBe(200);
+      skew += 25_000;
       const [a, b] = await Promise.all([hold(token, 25), hold(token, 25)]);
       expect(a.status).toBe(200);
       expect(b.status).toBe(200);
@@ -250,6 +264,34 @@ describe('digging finds', () => {
       expect(await owned(token, thisWeeksRare())).toBe(1);
     } finally {
       forcedRand = null;
+      skew = 0;
+    }
+  });
+
+  it('a scripted client firing as fast as it likes banks almost nothing', async () => {
+    const { token, user } = await signIn('digger-scripted');
+    forcedRand = () => 0.05; // every find draws the first rare
+    try {
+      expect((await hold(token, 25)).status).toBe(200); // first bank: 10 m
+      // ten more 25 s holds with no real time passing: a lying client can
+      // claim any stroke duration it likes, but the bank is capped by the
+      // real seconds since the last bank — a few milliseconds each — so the
+      // meter barely moves and no find is granted
+      for (let i = 0; i < 10; i++) expect((await hold(token, 25)).status).toBe(200);
+      expect(await owned(token, thisWeeksRare())).toBe(0);
+      const st = await db.query<{ meter_m: number }>('SELECT meter_m FROM dig_state WHERE user_id = $1', [user.id]);
+      expect(Number(st[0].meter_m)).toBeLessThan(11);
+      // ... but real digging time still banks: 25 s later a hold banks 10 m
+      skew += 25_000;
+      const r = await hold(token, 25);
+      expect(r.status).toBe(200);
+      const body = (await r.json()) as { found: boolean; meterM: number };
+      expect(body.found).toBe(true);
+      expect(body.meterM).toBeCloseTo(5, 0);
+      expect(await owned(token, thisWeeksRare())).toBe(1);
+    } finally {
+      forcedRand = null;
+      skew = 0;
     }
   });
 });

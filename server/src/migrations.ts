@@ -1234,8 +1234,14 @@ const MIGRATIONS: string[] = [
   // DIG_METER_PER_FIND_M metres grants one find. The meter carries across
   // days (it is progress, not a daily allowance); day/finds still count
   // finds today for the pane. last_roll_at went with the cooldown.
+  // last_bank_at is the wall-clock throttle: a bank is capped by the real
+  // seconds since the last bank × the held dig rate, so a scripted client
+  // firing requests as fast as it likes banks almost nothing. It is NULL
+  // for rows predating this column (the bank treats that as "no anchor
+  // yet" and banks the stroke in full); every bank after that stamps it.
   `
   ALTER TABLE dig_state ADD COLUMN meter_m DOUBLE PRECISION NOT NULL DEFAULT 0;
+  ALTER TABLE dig_state ADD COLUMN last_bank_at BIGINT;
   ALTER TABLE dig_state DROP COLUMN last_roll_at;
   `,
 ];

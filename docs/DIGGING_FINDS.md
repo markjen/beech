@@ -33,19 +33,23 @@ vending set, at the vending odds. It goes straight into your bag.
 
 ## Anti-farming
 
-Digging is a treat, not a faucet — two server-side limits, both in
-`server/src/digFinds.ts`:
+Digging is a treat, not a faucet — three server-side limits, all in
+`server/src/digFinds.ts` and `POST /api/dig-finds`:
 
 | Limit | Value | Why |
 |---|---|---|
 | Stroke must bank | 2 m travelled, or 1 s in place | taps and wiggles don't bank |
 | Per stroke | 10 m max | one (lying) stroke can't bank a find on its own |
+| Per bank | real seconds since your last bank × 0.6 m/s | a scripted client firing requests as fast as it likes banks almost nothing — the stroke's reported duration is its own claim and can't be trusted |
 
-There is no chance roll, no cooldown, and no daily cap: the amount dug is
-the throttle. Two strokes at once still grant only what the meter covers —
-the threshold claim is one atomic statement that re-checks the meter as it
-stands (`server/src/app.ts`, `specs/tla/DigFinds.tla`), so a racing second
-stroke finds the meter short.
+There is no chance roll, no cooldown, and no daily cap: the meter still
+fills at full speed while you actually dig, because real digging takes at
+least as long as the metres it banks. Two strokes at once still grant
+only what the meter covers — the threshold claim is one atomic statement
+that re-checks the meter as it stands (`server/src/app.ts`,
+`specs/tla/DigFinds.tla`), so a racing second stroke finds the meter
+short. The last-bank time is stored in `dig_state.last_bank_at`
+(migration 54); a first bank has no anchor yet and banks in full.
 
 The numbers are deliberately close to the other free draws: the vending
 machine gives 1 ball a day, the claw rests minutes between goes, and
@@ -63,7 +67,9 @@ stays rare (about 1 in 33 finds).
   `GET /api/pane` returns the finds today and the meter (`meterM`,
   `meterPerFindM`).
 - `server/src/migrations.ts` — migration 11, `dig_state` (finds today);
-  migration 54, `dig_state.meter_m` (banked metres, carries across days).
+  migration 54, `dig_state.meter_m` (banked metres, carries across days)
+  and `dig_state.last_bank_at` (the wall-clock throttle: ms of the last
+  bank).
 - `specs/tla/DigFinds.tla` — the meter model: bank, then claim one
   threshold; at most one find per threshold banked, however many devices
   dig. `server/test/stateMachines/digFindsModel.ts` is the model in
@@ -85,15 +91,18 @@ fails if they drift apart. The dig rates (`DIG_RATE_START_M_S`,
 `BRUSH` in `src/config.ts` — the root test checks — because the meter
 credits dug metres at the brush's rate: retuning the ramp retunes the
 meter with it. A find rate that feels too generous or too stingy on a real
-phone is a one-line change to the threshold; the per-stroke cap is what
-keeps it from becoming a faucet either way.
+phone is a one-line change to the threshold; the per-stroke cap and the
+wall-clock throttle together are what keep it from becoming a faucet.
 
 ## Calibration
 
 15 m per find, chosen Dec 1, 2026 (Rose: digging a lot and almost never
-finding anything under the old 1-in-10 roll). A 1 s hold in place digs
-about 0.6 m, so ~25 holds — about 40 seconds of digging — turns up a
-find, against ~5 minutes of digging per find under the old roll (one roll
-per 30 s at 10%). A minute of steady digging is ~2 finds. The daily cap
-is gone with the roll: that is a decision for Mark — say the word and a
-cap comes back.
+finding anything under the old 1-in-10 roll). A 1 s hold in place is
+credited about 0.6 m, so ~25 holds — about 25 seconds of holding — turns
+up a find, against ~5 minutes of digging per find under the old roll (one
+roll per 30 s at 10%). A minute of steady digging is ~2 finds. (The
+credit is the server's mean-speed approximation: the sim itself ramps
+over 2 s, so a 1 s hold digs ~0.40 m in the sim — the server credits the
+held rate from the start, deliberately, and the per-stroke cap and the
+wall-clock throttle bound the difference.) The daily cap is gone with
+the roll: that is a decision for Mark — say the word and a cap comes back.
