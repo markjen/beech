@@ -109,9 +109,11 @@ Grounded in the current code (`src/main.ts`, `src/input/cameraController.ts`,
    Replace it for the XR session with a sky dome + world-direction
    sun/moon. No re-art-direction — match the flat look at the
    same time-of-day, side by side in the PR.
-5. **Scenery:** chair mode as today — Horizon ON, rock base /
-   apron / water skirt OFF (`beachRenderer.setChairView(true)`).
-   No new scenery in this spike.
+5. **Scenery:** chair mode as today — Horizon ON, apron / water
+   skirt OFF (`beachRenderer.setChairView(true)`); the stepped rock
+   base stays as in flat chair (under the slab, not visible from
+   the beach — it is not disabled by `setChairView`). No new
+   scenery in this spike.
 6. **Settings for the gate:** low grid tier 192², render scale
    start 0.8, fixed foveated rendering level 2. Record the exact
    settings with every measurement. Do not silently lower
