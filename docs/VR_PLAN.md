@@ -64,7 +64,7 @@ same `dist/`, the same server.
   src/input/xrInput.ts — controllers + hand tracking
   src/ui/xrUi.ts — Babylon GUI 3D (wrist belt, panels, bag)
   src/render/sky.ts — 3D sky dome (replaces screen Layer in XR)
-  cameraController.ts — suspend flat camera, XR rig positioning
+  src/input/cameraController.ts — suspend flat camera, XR rig positioning
   src/platform/quality.ts — XR tier, render scale, foveation
 ```
 
@@ -282,10 +282,9 @@ the world root, you do not swap cameras (the headset owns the camera).
 ## 4. WebXR boot + Phase 0 gate (VR-1) — first work after this plan lands
 
 > **Held until this plan lands (Mark, Nov 30, 17:29 PT).** Do not start
-> the Phase 0 spike before then. The spec is ready at
-> `~/workspace/beech-webxr-phase0-spike.md` (viewer-only, chair only,
-> 72 Hz GO gate, 3–5 days) and VR-1 is the first work after the plan
-> lands, run exactly to that spec.
+> the Phase 0 spike before then. The spec is `docs/VR_PHASE0_SPIKE.md`
+> (viewer-only, chair only, 72 Hz GO gate, 3–5 days) and VR-1 is the
+> first work after the plan lands, run exactly to that spec.
 
 VR-1 is the perf go/no-go gate. Stand on the beach in a Quest 3/3S
 headset via WebXR in the Quest Browser: look around, waves + day cycle
@@ -523,7 +522,7 @@ per frame. A miss = half-rate reprojection judder.
   justifies it.
 - Hot-loop allocations: audit `renderer.update()` + `main.ts` loop for
   per-frame `new Vector3` etc.; reuse temp vectors. GC pause inside
-  11.1 ms = dropped frame.
+  13.9 ms = dropped frame at the 72 Hz target (11.1 ms at the 90 Hz stretch).
 - Verify on-device whether the Quest path is multiview single-pass or
   two-pass (do not assume from typings); record the finding in the PR
   and in this plan.
@@ -646,8 +645,8 @@ Ship two ways, in order. Target Quest 3/3S only.
 - **Release channels:** Alpha/Beta/RC (default 200 users/channel, up
   to 2500 on request) for staged rollout.
 - **VRC self-test** on a real headset before submission: APK <1 GB,
-  64-bit only, Signature Scheme v2, ≥60 fps sustained (72 Hz minimum,
-  90 Hz recommended), head-tracked graphics or VR loading indicator
+  64-bit only, Signature Scheme v2, ≥60 fps sustained is the VRC floor
+  (this project targets 72 Hz minimum, 90 Hz recommended), head-tracked graphics or VR loading indicator
   within 4 s, load-to-interactive <15 s, no thermal throttling in
   first 5 min, no crashes, single-player pauses on system request,
   reset-forward-direction control, focus-loss behaviour (keep
@@ -779,7 +778,7 @@ is what this program follows; the playbook draft needs the same fix.)
 
 | Milestone | Scope | Issues | Estimate |
 |---|---|---|---|
-| **M-VR0 — spike** | Phase 0 viewer, chair only, 72 Hz GO gate (spec held at `~/workspace/beech-webxr-phase0-spike.md`, first work after this plan lands) | #264 (VR-1) | 3–5 dev-days |
+| **M-VR0 — spike** | Phase 0 viewer, chair only, 72 Hz GO gate (spec: `docs/VR_PHASE0_SPIKE.md`, first work after this plan lands) | #264 (VR-1) | 3–5 dev-days |
 | **M-VR1 — dig & move** | Controller + hand input, rig, teleport/fly, UI skeleton | #265 (VR-2), #266 (VR-3), #269 (VR-6) | 1–2 wks |
 | **M-VR2 — full game** | GUI 3D UI, bag, shore/leaderboard, audio, perf pass | #267 (VR-4), #268 (VR-5), #270 (VR-7) | 2–4 wks |
 | **M-VR3 — polish + distribution** | Commerce gating, PWA packaging, store submission, QA | #271 (VR-8), #272 (VR-9), #273 (VR-10) | 1–2 wks dev + 2–4 wks store buffer |
