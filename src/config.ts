@@ -179,14 +179,19 @@ export const CASTLE_DESIGN = {
 export const BRUSH = {
   /** brush radius on screen, CSS pixels (constant regardless of zoom) */
   screenRadiusPx: 24,
-  /** dig rate at the brush centre when first touching (m/s). Kept high on
-   * purpose: dragging should dig a real trench, not just scratch the sand —
-   * the old 0.16 barely moved anything while the finger was moving. */
-  rateStart: 0.5,
-  /** dig rate after holding (m/s) */
-  rateHeld: 1.0,
-  /** seconds of holding to reach the held rate */
-  holdRamp: 0.6,
+  /** dig rate at the brush centre when first touching (m/s). Kept high
+   * enough that dragging digs a real trench, not just scratch the sand —
+   * the old 0.16 barely moved anything while the finger was moving — but
+   * softened from 0.5: at 0.5 a half-second touch already dug 0.31 m
+   * (Discord #bugs, Rose 2026-12-01). */
+  rateStart: 0.35,
+  /** dig rate after holding (m/s): 0.6, down from 1.0, so a sustained hold
+   * deepens the hole more slowly once the ramp has run its course. */
+  rateHeld: 0.6,
+  /** seconds of holding to reach the held rate: 2.0, up from 0.6, so a
+   * brief hold stays near the start rate instead of plunging to full
+   * rate almost immediately. */
+  holdRamp: 2.0,
   /** pointer speed (m/s) above which holding counts as moving */
   moveSpeed: 0.6,
   /** bulldozer: blade radius as a multiple of the brush, and how fast it

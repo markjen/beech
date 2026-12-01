@@ -30,7 +30,9 @@ describe('hold-and-drag levelling', () => {
     const sim = new BeachSim(grid, 1, quiet);
     const h0 = heightAt(sim, 16, 20);
     sim.beginStroke(16, 20, 0.5);
-    hold(sim, 12);
+    // 1 s hold: the softened dig rate (2026-12-01) needs a full second to
+    // reach the anchor depth the old 0.4 s hold reached
+    hold(sim, 30);
     const anchorDepth = h0 - heightAt(sim, 16, 20);
     expect(anchorDepth).toBeGreaterThan(0.1);
     // still working in place: no target yet
@@ -53,7 +55,7 @@ describe('hold-and-drag levelling', () => {
   it('pausing and holding after a drag lowers the whole stroke together', () => {
     const sim = new BeachSim(grid, 1, quiet);
     sim.beginStroke(16, 20, 0.5);
-    hold(sim, 12);
+    hold(sim, 30);
     drag(sim, 16, 18.4, 20, 0.5, 8);
     const xs = [16.8, 17.4, 18.0];
     const before = xs.map((x) => heightAt(sim, x, 20));
@@ -61,8 +63,9 @@ describe('hold-and-drag levelling', () => {
     const frozen = sim.levelTarget;
     expect(frozen).not.toBeNull();
     // keep holding at the far end: once the pause dwell passes, the target
-    // moves down and the whole span follows it together
-    hold(sim, 10);
+    // moves down and the whole span follows it together (0.5 s: 0.2 s dwell
+    // plus 0.3 s of movement at the softened rate, 2026-12-01)
+    hold(sim, 15);
     expect(sim.levelTarget!).toBeLessThan(frozen! - 0.05);
     const after = xs.map((x) => heightAt(sim, x, 20));
     const drops = after.map((h, i) => before[i] - h);
@@ -78,7 +81,8 @@ describe('hold-and-drag levelling', () => {
     const sim = new BeachSim(grid, 1, quiet);
     const h0 = heightAt(sim, 16, 20);
     sim.beginStroke(16, 20, 0.5, 'pile');
-    hold(sim, 12);
+    // 1 s hold: see the held-dig test above
+    hold(sim, 30);
     const anchorHeight = heightAt(sim, 16, 20) - h0;
     expect(anchorHeight).toBeGreaterThan(0.1);
     // the target is set when levelling starts, and dragging further never
@@ -98,7 +102,7 @@ describe('hold-and-drag levelling', () => {
   it('pausing and holding after a drag raises the whole built stroke together', () => {
     const sim = new BeachSim(grid, 1, quiet);
     sim.beginStroke(16, 20, 0.5, 'pile');
-    hold(sim, 12);
+    hold(sim, 30);
     drag(sim, 16, 18.4, 20, 0.5, 8);
     const xs = [16.8, 17.4, 18.0];
     const before = xs.map((x) => heightAt(sim, x, 20));
@@ -106,8 +110,8 @@ describe('hold-and-drag levelling', () => {
     const frozen = sim.levelTarget;
     expect(frozen).not.toBeNull();
     // keep holding at the far end: once the pause dwell passes, the target
-    // moves up and the whole span follows it together
-    hold(sim, 10);
+    // moves up and the whole span follows it together (0.5 s, see above)
+    hold(sim, 15);
     expect(sim.levelTarget!).toBeGreaterThan(frozen! + 0.05);
     const after = xs.map((x) => heightAt(sim, x, 20));
     const rises = after.map((h, i) => h - before[i]);
@@ -120,7 +124,7 @@ describe('hold-and-drag levelling', () => {
   it('a pause shorter than the dwell does not move the target; a longer one does', () => {
     const sim = new BeachSim(grid, 1, quiet);
     sim.beginStroke(16, 20, 0.5);
-    hold(sim, 12);
+    hold(sim, 30);
     drag(sim, 16, 18.4, 20, 0.5, 8);
     const frozen = sim.levelTarget;
     expect(frozen).not.toBeNull();
@@ -129,10 +133,10 @@ describe('hold-and-drag levelling', () => {
     hold(sim, 3);
     expect(sim.levelTarget).toBe(frozen);
     // keep holding past the 0.2 s dwell: the target moves down now, and
-    // the whole dragged span follows it
+    // the whole dragged span follows it (0.5 s, see above)
     const xs = [16.8, 17.4, 18.0];
     const before = xs.map((x) => heightAt(sim, x, 20));
-    hold(sim, 10);
+    hold(sim, 15);
     expect(sim.levelTarget!).toBeLessThan(frozen! - 0.05);
     const after = xs.map((x) => heightAt(sim, x, 20));
     const drops = after.map((h, i) => before[i] - h);

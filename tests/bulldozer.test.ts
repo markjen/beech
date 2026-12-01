@@ -69,35 +69,38 @@ describe('drag to flatten', () => {
 });
 
 describe('faster digging and building', () => {
-  it('holding still digs 0.4 m in under a second (was ~1.4 s)', () => {
+  it('holding still digs ~0.32 m in a second (softened from 0.46 m, 2026-12-01)', () => {
     const sim = new BeachSim(grid, 1, FLAGS);
     const start = centre(sim, 12);
     sim.beginStroke(12, y, 0.5, 'dig');
     for (let s = 0; s < 30; s++) sim.step(DT);
     sim.endStroke();
-    expect(start - centre(sim, 12)).toBeGreaterThan(0.35);
+    expect(start - centre(sim, 12)).toBeGreaterThan(0.25);
+    expect(start - centre(sim, 12)).toBeLessThan(0.4);
   });
 
-  it('holding still builds 0.3 m in a second (was ~0.25 m)', () => {
+  it('holding still builds ~0.28 m in a second (softened from ~0.33 m, 2026-12-01)', () => {
     const sim = new BeachSim(grid, 1, FLAGS);
     const start = centre(sim, 12);
     sim.beginStroke(12, y, 0.5, 'pile');
     for (let s = 0; s < 30; s++) sim.step(DT);
     sim.endStroke();
-    expect(centre(sim, 12) - start).toBeGreaterThan(0.3);
+    expect(centre(sim, 12) - start).toBeGreaterThan(0.25);
   });
 
-  it('dragging digs a real trench: one 1 m/s pass takes 0.05 m off the centre', () => {
+  it('dragging digs a real trench: one 1 m/s pass takes 0.04 m off the centre', () => {
     const sim = new BeachSim(grid, 1, FLAGS);
     const start = centre(sim, 12);
     drive(sim, 8, 16, 1, 'dig');
-    expect(start - centre(sim, 12)).toBeGreaterThan(0.05);
+    expect(start - centre(sim, 12)).toBeGreaterThan(0.04);
   });
 
-  it('the tuned rates are the faster ones', () => {
-    expect(BRUSH.rateStart).toBeGreaterThanOrEqual(0.5);
-    expect(BRUSH.rateHeld).toBeGreaterThanOrEqual(1.0);
-    expect(BRUSH.holdRamp).toBeLessThanOrEqual(0.6);
+  it('the tuned rates are the softened ones (2026-12-01 dig-ramp fix)', () => {
+    expect(BRUSH.rateStart).toBeGreaterThanOrEqual(0.3);
+    expect(BRUSH.rateStart).toBeLessThanOrEqual(0.4);
+    expect(BRUSH.rateHeld).toBeGreaterThanOrEqual(0.5);
+    expect(BRUSH.rateHeld).toBeLessThanOrEqual(0.7);
+    expect(BRUSH.holdRamp).toBeGreaterThanOrEqual(1.5);
     expect(BRUSH.flattenRate).toBeGreaterThanOrEqual(300);
   });
 });
