@@ -32,7 +32,7 @@ import { mixLive, shoreLightMix } from './world/shoreLight';
 import { LiveAnnouncer } from './world/liveAnnounce';
 import { BEACHES, beachById, defaultBeach, nearestBeach, type Beach } from './world/locations';
 import { isClearingMode, isSandMode, type BrushMode, type CastleShape, type ClearingMode, type SandMode } from './sim/modes';
-import { DIG_FIND_ROLL_COOLDOWN_MS, qualifiesForFind } from './sim/digFinds';
+import { qualifiesForFind } from './sim/digFinds';
 import { POS_STRIDE, type ObjectState, type PlacedObject } from './sim/objects';
 import type { FrameInfo, FromWorker, ToWorker } from './sim/protocol';
 import { makeSwell } from './sim/waves';
@@ -708,8 +708,6 @@ async function boot() {
   /** a dig stroke's effort, for buried finds: brush travel (m) and when it started */
   let digPathM = 0;
   let digStrokeStart = 0;
-  /** last time the app asked the server for a digging roll (the server enforces the same gap) */
-  let lastDigFindAttempt = 0;
   /**
    * Every edit names the beach it lands on, by id (docs/BEACH_STORE.md), and
    * where that beach sits along the shore. The one the worker simulates is
@@ -939,28 +937,25 @@ async function boot() {
     }, 1500);
   };
 
-  /** At the end of a good dig, ask the server whether something was buried there. */
+  /** At the end of a good dig, ask the server to bank its dug metres — the meter may cover a find. */
   const tryDigFind = async (pathM: number, durationMs: number) => {
     if (!digFindApi || !digFindApi.signedIn || !digFind) return; // signed out, or the sandbox build
-    if (fenced) return; // view-only: digging is off, so there is no roll
-    // for tests (the e2e scripts): ?nofinds never rolls, so a 1-in-10 find
-    // can't pop up over whatever the test does next
+    if (fenced) return; // view-only: digging is off, so there is no find
+    // for tests (the e2e scripts): ?nofinds never asks, so a find can't
+    // pop up over whatever the test does next
     if (params.has('nofinds')) return;
     if (!qualifiesForFind(pathM, durationMs)) return;
-    const now = performance.now();
-    if (now - lastDigFindAttempt < DIG_FIND_ROLL_COOLDOWN_MS) return;
-    lastDigFindAttempt = now;
     let res;
     try {
-      // the beach it was dug on: the roll goes through that beach's lease
+      // the beach it was dug on: the find goes through that beach's lease
       res = await digFindApi.find(pathM, durationMs, sync.id);
     } catch {
-      return; // offline, or the server said not yet: nothing is lost, the roll is server-side
+      return; // offline, or the server said not yet: nothing is lost, the meter is server-side
     }
     refreshPaneStats();
     if (!res.found || !res.item || !res.rarity) return;
     refreshOwned();
-    digFind.show({ item: res.item, rarity: res.rarity }, res.findsLeft ?? 0);
+    digFind.show({ item: res.item, rarity: res.rarity }, res.meterM ?? 0, res.meterPerFindM ?? 0);
     unlockSteamAchievement('BURIED_FIND');
     audio.whoosh(true);
     haptics.impact('medium');
@@ -3138,9 +3133,10 @@ async function boot() {
       syncChip = SYNC_CHIP[st] ?? '';
       updatePlace(true);
     });
-    // the stars on the beach in view, and your buried finds today (GET /pane):
-    // fetched when the beach in view changes, after a dig find, and every 2 minutes
-    let paneStats: { beach: string | null; stars: number | null; findsToday: number; findsCap: number } | null = null;
+    // the stars on the beach in view, your buried finds today, and how far
+    // your digging meter is towards the next find (GET /pane): fetched when
+    // the beach in view changes, after a dig find, and every 2 minutes
+    let paneStats: { beach: string | null; stars: number | null; findsToday: number; meterM: number; meterPerFindM: number } | null = null;
     let paneStatsAt = 0;
     let paneStatsBusy = false;
     const paneBeach = () => neighbors?.beachAt(neighbors.nearestIndex(cam.focusX))?.id ?? (sync.id && sync.id !== LOCAL_BEACH ? sync.id : null);
@@ -3153,7 +3149,7 @@ async function boot() {
         .fetch(`/api/pane${beachId ? `?beach=${encodeURIComponent(beachId)}` : ''}`)
         .then(async (r) => {
           if (!r.ok) return;
-          const d = (await r.json()) as { stars: number | null; findsToday: number; findsCap: number };
+          const d = (await r.json()) as { stars: number | null; findsToday: number; meterM: number; meterPerFindM: number };
           paneStats = { beach: beachId, ...d };
           updatePlace(true);
         })
@@ -3165,7 +3161,11 @@ async function boot() {
       const stale = !paneStatsAt || performance.now() - paneStatsAt > 120_000;
       if (stale || (paneStats && paneStats.beach !== paneBeach())) refreshPaneStats();
       if (!paneStats) return [];
-      return [paneStats.stars !== null ? `★ ${paneStats.stars}` : '', `finds ${paneStats.findsToday}/${paneStats.findsCap}`].filter(Boolean);
+      return [
+        paneStats.stars !== null ? `★ ${paneStats.stars}` : '',
+        `finds ${paneStats.findsToday}`,
+        `dug ${Math.floor(paneStats.meterM)}/${paneStats.meterPerFindM} m`,
+      ].filter(Boolean);
     };
     account.onChange(() => {
       paneStats = null;

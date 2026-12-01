@@ -6,6 +6,8 @@ import { openTestDb } from './testDb.js';
 
 let db: Db;
 let app: ReturnType<typeof createApp>;
+/** the server's clock in these tests: real time plus however far a test moved it on */
+let skew = 0;
 
 beforeAll(async () => {
   db = await openTestDb();
@@ -14,6 +16,7 @@ beforeAll(async () => {
     appleClientIds: [],
     allowedOrigins: ['capacitor://localhost'],
     devAuth: true,
+    now: () => Date.now() + skew,
     rand: () => 0.01,
   });
 });
@@ -76,7 +79,16 @@ describe('animals feeding (A2)', () => {
   it('grants a free bonus beach snack when a dig find hits and the roll succeeds', async () => {
     const u = await signIn('SnackDigger');
     const edit = ((await (await req('/edit-session', { method: 'POST' }, u.token)).json()) as { token: string }).token;
-    const dig = await req('/dig-finds', { ...json('POST', { pathM: 4, durationMs: 2000 }), headers: { 'Content-Type': 'application/json', 'X-Edit-Token': edit } }, u.token);
+    // one stroke banks at most 10 m: two 25 s holds bank 20 m, past the
+    // 15 m threshold, so the second one finds. The second hold happens
+    // 25 s of real digging later (the wall-clock throttle banks nothing
+    // for a second stroke in the same instant), so move the clock on.
+    const headers = { 'Content-Type': 'application/json', 'X-Edit-Token': edit };
+    const first = await req('/dig-finds', { ...json('POST', { pathM: 0, durationMs: 25_000 }), headers }, u.token);
+    expect(first.status).toBe(200);
+    expect(((await first.json()) as { found: boolean }).found).toBe(false);
+    skew += 25_000;
+    const dig = await req('/dig-finds', { ...json('POST', { pathM: 0, durationMs: 25_000 }), headers }, u.token);
     expect(dig.status).toBe(200);
     const data = (await dig.json()) as { found: boolean; bonusTreat?: boolean };
     expect(data.found).toBe(true);
@@ -87,6 +99,7 @@ describe('animals feeding (A2)', () => {
     const body = (await feed.json()) as { ok: boolean; remaining: number };
     expect(body.ok).toBe(true);
     expect(body.remaining).toBe(0);
+    skew = 0;
   });
 
   it('picks a tossed snack back up into the bag, once, and takes back its wild feed', async () => {
