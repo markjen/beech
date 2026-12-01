@@ -13,8 +13,8 @@ vending set, at the vending odds. It goes straight into your bag.
 - **The meter.** The app asks the server (`POST /api/dig-finds`, with the
   stroke's metres and milliseconds), and the server banks the metres the
   stroke dug — the sim's own dig rate, from the stroke's travel and
-  duration: a stroke sweeping fast digs at the starting rate (0.5 m/s),
-  one holding still ramps to the held rate (1.0 m/s), so time × rate is the
+  duration: a stroke sweeping fast digs at the starting rate (0.35 m/s),
+  one holding still ramps to the held rate (0.6 m/s), so time × rate is the
   amount dug, whether the stroke sweeps a trench or holds one hole deep
   (`server/src/digFinds.ts`, `dugMeters`). The meter is per player, stored
   server-side, so it survives reconnects and carries across days.
@@ -92,7 +92,7 @@ keeps it from becoming a faucet either way.
 
 15 m per find, chosen Dec 1, 2026 (Rose: digging a lot and almost never
 finding anything under the old 1-in-10 roll). A 1 s hold in place digs
-about 1 m, so ~15 holds — about half a minute of digging — turns up a
+about 0.6 m, so ~25 holds — about 40 seconds of digging — turns up a
 find, against ~5 minutes of digging per find under the old roll (one roll
 per 30 s at 10%). A minute of steady digging is ~2 finds. The daily cap
 is gone with the roll: that is a decision for Mark — say the word and a

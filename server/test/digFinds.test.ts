@@ -56,10 +56,10 @@ const reqE = async (path: string, init: RequestInit = {}, token?: string) => {
   const headers = { ...(init.headers as Record<string, string>), ...(token ? { 'X-Edit-Token': await editToken(token) } : {}) };
   return req(path, { ...init, headers }, token);
 };
-/** a real dig: the brush travelled 3 m over 2 s (1 m dug, at the starting rate) */
+/** a real dig: the brush travelled 3 m over 2 s (0.7 m dug, at the starting rate) */
 const dig = (token: string) => reqE('/dig-finds', json('POST', { pathM: 3, durationMs: 2000 }), token);
 /** a hold in one place for `seconds`: the brush digs at the held rate, so a
-    hold banks one metre a second (up to the per-stroke cap) */
+    hold banks 0.6 m a second (up to the per-stroke cap) */
 const hold = (token: string, seconds: number) => reqE('/dig-finds', json('POST', { pathM: 0, durationMs: seconds * 1000 }), token);
 /** the rare item a forced 0.05 draw picks: the first rare in the set live on
     the server's clock (Date.now() + skew) — the set rotates weekly, so the
@@ -83,12 +83,12 @@ describe('digging finds', () => {
 
   it('a short dig banks metres but finds nothing yet', async () => {
     const { token, user } = await signIn('digger-short');
-    const r = await hold(token, 5); // 5 m dug, 15 m per find
+    const r = await hold(token, 5); // 3 m dug, 15 m per find
     expect(r.status).toBe(200);
-    expect(await r.json()).toEqual({ found: false, meterM: 5, meterPerFindM: DIG_METER_PER_FIND_M });
+    expect(await r.json()).toEqual({ found: false, meterM: 3, meterPerFindM: DIG_METER_PER_FIND_M });
     expect(await owned(token, 'pink-shell')).toBe(0);
     const st = await db.query<{ meter_m: number }>('SELECT meter_m FROM dig_state WHERE user_id = $1', [user.id]);
-    expect(Number(st[0].meter_m)).toBe(5);
+    expect(Number(st[0].meter_m)).toBe(3);
   });
 
   it('a fixed amount of digging yields exactly the expected finds', async () => {
@@ -97,7 +97,7 @@ describe('digging finds', () => {
     try {
       // 30 m dug, 15 m per find: exactly two finds, nothing left banked
       for (let i = 0; i < 3; i++) {
-        const r = await hold(token, 10);
+        const r = await hold(token, 25);
         expect(r.status).toBe(200);
       }
       expect(await owned(token, thisWeeksRare())).toBe(2);
@@ -115,8 +115,8 @@ describe('digging finds', () => {
     const { token, user } = await signIn('digger-carry');
     forcedRand = () => 0.05;
     try {
-      expect(await (await hold(token, 7)).json()).toEqual({ found: false, meterM: 7, meterPerFindM: DIG_METER_PER_FIND_M });
-      const r = await hold(token, 8); // 7 + 8 = 15 m: one find, nothing left
+      expect(await (await hold(token, 10)).json()).toEqual({ found: false, meterM: 6, meterPerFindM: DIG_METER_PER_FIND_M });
+      const r = await hold(token, 15); // 6 + 9 = 15 m: one find, nothing left
       expect(r.status).toBe(200);
       expect(await r.json()).toMatchObject({ found: true, item: thisWeeksRare(), rarity: 'rare', findsToday: 1, meterM: 0 });
       expect(await owned(token, thisWeeksRare())).toBe(1);
@@ -129,11 +129,11 @@ describe('digging finds', () => {
 
   it('a find draws from this week’s set and lands in the bag', async () => {
     const { token, user } = await signIn('digger-hit');
-    // a 10 s hold banks 10 m, a 5 s hold 5 m: 15 m, one find. Draw 0.05: rare (0.03–0.15), first rare item.
+    // a 10 s hold banks 6 m, a 15 s hold 9 m: 15 m, one find. Draw 0.05: rare (0.03–0.15), first rare item.
     forcedRand = () => 0.05;
     try {
       expect((await hold(token, 10)).status).toBe(200);
-      const r = await hold(token, 5);
+      const r = await hold(token, 15);
       expect(r.status).toBe(200);
       const body = (await r.json()) as { found: boolean; item: string; rarity: string; findsToday: number; meterM: number };
       expect(body).toMatchObject({ found: true, item: thisWeeksRare(), rarity: 'rare', findsToday: 1, meterM: 0 });
@@ -175,7 +175,7 @@ describe('digging finds', () => {
     forcedRand = () => 0.005; // draw 0.005 < 0.03: unique
     try {
       expect((await hold(token, 10)).status).toBe(200);
-      const r = await hold(token, 5); // 15 m: one find
+      const r = await hold(token, 15); // 15 m: one find
       expect(r.status).toBe(200);
       expect(await r.json()).toMatchObject({ found: true, item: 'nautilus', rarity: 'unique' });
       expect(await owned(token, 'nautilus')).toBe(1);
@@ -193,12 +193,12 @@ describe('digging finds', () => {
     forcedRand = () => 0.005; // draw 0.005 < 0.03: unique
     try {
       expect((await hold(first.token, 10)).status).toBe(200);
-      const r1 = await hold(first.token, 5);
+      const r1 = await hold(first.token, 15);
       expect(r1.status).toBe(200);
       expect(await r1.json()).toMatchObject({ found: true, item: 'nautilus', rarity: 'unique' });
       // the same dice for someone else: the nautilus is taken, so a rare
       expect((await hold(second.token, 10)).status).toBe(200);
-      const r2 = await hold(second.token, 5);
+      const r2 = await hold(second.token, 15);
       expect(r2.status).toBe(200);
       const won = (await r2.json()) as { found: boolean; item: string; rarity: string };
       expect(won).toMatchObject({ found: true, rarity: 'rare' });
@@ -219,9 +219,9 @@ describe('digging finds', () => {
     const real = Date.now();
     skew = Math.floor(real / 86400000) * 86400000 + 24 * 3600000 - 60_000 - real;
     try {
-      expect((await hold(token, 10)).status).toBe(200); // 10 m banked, no find
+      expect((await hold(token, 25)).status).toBe(200); // 10 m banked, no find
       skew += 120_000; // past midnight
-      const r = await hold(token, 10); // 10 + 10 = 20 m: one find, 5 m left
+      const r = await hold(token, 25); // 10 + 10 = 20 m: one find, 5 m left
       expect(r.status).toBe(200);
       expect(await r.json()).toMatchObject({ found: true, findsToday: 1, meterM: 5 });
       expect(await owned(token, thisWeeksRare())).toBe(1);
@@ -240,8 +240,9 @@ describe('digging finds', () => {
     try {
       // warm the edit token first: two concurrent claims would fence each other
       await editToken(token);
-      // each hold banks 10 m; 20 m crosses one 15 m threshold, not two
-      const [a, b] = await Promise.all([hold(token, 10), hold(token, 10)]);
+      // each 25 s hold banks 10 m (the per-stroke cap); 20 m crosses one
+      // 15 m threshold, not two
+      const [a, b] = await Promise.all([hold(token, 25), hold(token, 25)]);
       expect(a.status).toBe(200);
       expect(b.status).toBe(200);
       const found = [await a.json(), await b.json()].filter((j) => (j as { found: boolean }).found);

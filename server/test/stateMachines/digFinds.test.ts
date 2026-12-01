@@ -47,10 +47,11 @@ async function interleave<T>(first: () => Promise<T>, second: () => Promise<T>, 
 describe('dig finds: transitions', () => {
   it('Bank: two devices digging at once past one threshold get one find', async () => {
     const w = await digger();
-    // each 10 s hold banks 10 m; 20 m crosses one 15 m threshold, not two.
-    // The first dig pauses before its bank, so the second banks first (10 m,
-    // no find) and the first banks second (20 m) and claims the find.
-    const [a, b] = await interleave(() => dig(w), () => dig(w));
+    // each 25 s hold banks 10 m (the per-stroke cap); 20 m crosses one
+    // 15 m threshold, not two. The first dig pauses before its bank, so
+    // the second banks first (10 m, no find) and the first banks second
+    // (20 m) and claims the find.
+    const [a, b] = await interleave(() => dig(w, 0, 25), () => dig(w, 0, 25));
     expect([a.status, b.status]).toEqual([200, 200]);
     expect([a.found, b.found]).toEqual([true, false]);
     expect([...(await findsBy(w.id)).values()]).toEqual([1]);
@@ -60,16 +61,16 @@ describe('dig finds: transitions', () => {
 
   it('Claim: a stroke that banked past the threshold loses it to a racing stroke (the DigFinds.cfg GrantedBounded trace)', async () => {
     const w = await digger();
-    expect(await dig(w, 0, 10)).toEqual({ status: 200, found: false }); // 10 m banked
+    expect(await dig(w, 0, 25)).toEqual({ status: 200, found: false }); // 10 m banked
     // The first dig banks 10 m more (20 m: past the threshold) and pauses
-    // before its claim; the second banks 5 m (25 m) and claims the one
+    // before its claim; the second banks 3 m (23 m) and claims the one
     // threshold, so the first's claim finds the meter short.
-    const [a, b] = await interleave(() => dig(w, 0, 10), () => dig(w, 0, 5), undefined, /WITH s AS/);
+    const [a, b] = await interleave(() => dig(w, 0, 25), () => dig(w, 0, 5), undefined, /WITH s AS/);
     expect([a.status, b.status]).toEqual([200, 200]);
     expect([a.found, b.found]).toEqual([false, true]);
     expect([...(await findsBy(w.id)).values()]).toEqual([1]);
     const st = await s.db.query<{ meter_m: number }>('SELECT meter_m FROM dig_state WHERE user_id = $1', [w.id]);
-    expect(Number(st[0].meter_m)).toBe(10);
+    expect(Number(st[0].meter_m)).toBe(8);
   });
 });
 

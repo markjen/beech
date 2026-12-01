@@ -28,9 +28,9 @@ export const DIG_METER_PER_FIND_M = 15;
 export const DIG_METER_MAX_PER_STROKE_M = 10;
 /** the sim's dig rate at the brush centre when first touching (m/s) — keep
  * in step with BRUSH.rateStart in src/config.ts (tests/digFinds.test.ts) */
-export const DIG_RATE_START_M_S = 0.5;
+export const DIG_RATE_START_M_S = 0.35;
 /** the sim's dig rate after holding (m/s) — keep in step with BRUSH.rateHeld */
-export const DIG_RATE_HELD_M_S = 1.0;
+export const DIG_RATE_HELD_M_S = 0.6;
 /** pointer speed (m/s) below which the brush counts as holding still — keep
  * in step with BRUSH.moveSpeed */
 export const DIG_MOVE_SPEED_M_S = 0.6;
