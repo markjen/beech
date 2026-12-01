@@ -22,7 +22,7 @@ rest of `npm test` in `server/`. No E2E, no rendering.
 | Push notifications | `Push.tla` | `push.test.ts` | a push sent twice, two in an hour, a push after unsubscribing, signing out, blocking or muting |
 | Promo codes | `PromoBucks.tla` | `promo.test.ts` | a capped code oversold, a player using a code twice (standalone + pack race), a bonus not clawed back on refund |
 | Claw and vending machines | `Claw.tla` | `claw.test.ts` | two free goes in one rest, a starter gift twice, a paid try charged without the bucks, a unique prize in two bags or claimed for nobody |
-| Buried finds | `DigFinds.tla` | `digFinds.test.ts` | more than 3 finds a day, two rolls inside 30 s, a roll from before midnight counted on the new day |
+| Buried finds | `DigFinds.tla` | `digFinds.test.ts` | more than one find per threshold banked, a claim that doesn't subtract, the meter miscounted |
 | Shop orders and refunds | `ShopOrders.tla` | `shop.test.ts` | a payment granted twice, a refund that doesn't stick, a paid order left ungranted (app stores, Xsolla, Steam) |
 | Checkpoints | `Checkpoints.tla` | `checkpoints.test.ts` | more named checkpoints than the limit, the 16 MB store overfilled by two at once |
 | Sandcastle designs | `Sandcastles.tla` | `sandcastles.test.ts` | two devices saving at the limit, a design saved half-written |
@@ -403,19 +403,18 @@ unique stayed claimed for nobody (migration 47; see "Bugs found
 
 ## Buried finds (`DigFinds.tla`)
 
-`server/src/digFinds.ts`. State: `dig_state` (day, finds, last roll), the
-clock, and each request's `now` and step. One player digs on two devices.
+`server/src/digFinds.ts`. State: `dig_state` (meter_m, day, finds), and
+each request's step. One player digs on two devices.
 
 | Action | Route | Code |
 | --- | --- | --- |
-| `Roll` | `POST /dig-finds` | reads the clock once, the early 409s (cap, cooldown), the roll |
-| `Write` | the same | one statement: `INSERT INTO dig_state … ON CONFLICT DO UPDATE … WHERE (day <> today OR finds < cap) AND now - last_roll_at >= cooldown`, with the pull log and the grant (a miss records its roll the same way) |
-| `Tick` | the clock | |
+| `Bank` | `POST /dig-finds` | one statement: `INSERT INTO dig_state … ON CONFLICT DO UPDATE … meter_m = meter_m + dug` |
+| `Claim` | the same | one statement: `UPDATE dig_state SET meter_m = meter_m - threshold, finds = finds + 1 WHERE meter_m >= threshold`, with the pull log and the grant |
 
-Invariants: `CapHolds`, `OneRollPerCooldown`, `Counted`. A write that
-trusts the early read breaks the first two. `digFinds.test.ts` replays two
-devices at once and a roll that started before midnight and landed after
-another device rolled the new day. No code change was needed.
+Invariants: `GrantedBounded`, `MeterCounted`. A claim that trusts the
+bank-time meter breaks both. `digFinds.test.ts` replays two devices at
+once: one banks past the threshold and the other claims it first, and two
+banks past one threshold granting one find.
 
 ## Shop orders and refunds (`ShopOrders.tla`)
 

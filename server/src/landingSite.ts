@@ -11,7 +11,6 @@
 import { BEACH_CAP } from './app.js';
 import { CHECKPOINTS_PER_BEACH } from './checkpoints.js';
 import { DISCORD_INVITE_URL, INSTAGRAM_PROFILE_URL, X_PROFILE_URL } from './community.js';
-import { DIG_FIND_DAILY_CAP } from './digFinds.js';
 import { COOLDOWN_MAX_MS, COOLDOWN_MIN_MS } from './pulls.js';
 import { RELEASE_NOTES } from './releaseNotes.js';
 import { escapeHtml as esc } from './shareMeta.js';
@@ -1026,7 +1025,7 @@ footer nav a:hover { color: var(--sea); text-decoration: underline; }
       <article class="pillar">
         <div class="pillar-icon">${PILLAR_SHELL_SVG}</div>
         <h3>Finds &amp; seaside machines</h3>
-        <p>The tide brings shells, sea glass, and driftwood, and digging deep can uncover up to ${DIG_FIND_DAILY_CAP} buried finds a day. Play the free claw machine (rests ${minutes(COOLDOWN_MIN_MS)} to ${minutes(COOLDOWN_MAX_MS)}) and the daily vending machine’s rotating weekly set — vending balls never slip.</p>
+        <p>The tide brings shells, sea glass, and driftwood, and digging turns up buried finds — one for every stretch you dig. Play the free claw machine (rests ${minutes(COOLDOWN_MIN_MS)} to ${minutes(COOLDOWN_MAX_MS)}) and the daily vending machine’s rotating weekly set — vending balls never slip.</p>
       </article>
       <article class="pillar">
         <div class="pillar-icon">${PILLAR_SHORE_SVG}</div>

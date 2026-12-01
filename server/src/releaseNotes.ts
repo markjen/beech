@@ -16,6 +16,13 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    date: '2026-12-01',
+    title: 'Digging finds now come by the metre',
+    changes: [
+      'Digging up buried finds no longer depends on luck: every stretch you dig banks towards the next find, and a find turns up regularly as you dig — no more long dry spells, and no daily limit.',
+    ],
+  },
+  {
     date: '2026-11-29',
     title: 'Play with a keyboard, TV remote or controller, level digging and building, beech on X and Instagram, and connected sign-ins work again',
     changes: [

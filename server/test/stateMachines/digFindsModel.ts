@@ -1,48 +1,45 @@
 // The reference model for buried finds: specs/tla/DigFinds.tla with
-// Fixed = TRUE (docs/STATE_MACHINES.md). One player; each dig is taken
-// atomically at its own `now` and returns the status the server should give.
+// Fixed = TRUE (docs/STATE_MACHINES.md). One player; each dig banks its
+// dug metres, then claims one find per Threshold banked. The bank and the
+// claim are separate steps, like the server's two statements, so a test can
+// interleave them; the walk uses dig() for the two together.
 import { pullDay } from '../../src/pulls.js';
 
 export class DigFindsModel {
-  day = '';
-  finds = 0;
-  last = -Infinity;
+  meter = 0;
+  /** ghost: all metres banked, ever */
+  totalDug = 0;
   /** ghost: finds granted on each UTC day */
   granted = new Map<string, number>();
-  /** ghost: when rolls were recorded */
-  rolls: number[] = [];
-  constructor(
-    readonly cap: number,
-    readonly cooldown: number,
-  ) {}
+  constructor(readonly threshold: number) {}
 
-  findsOn(now: number) {
-    return this.day === pullDay(now) ? this.finds : 0;
+  /** Bank `dug` metres. */
+  bank(dug: number) {
+    this.meter += dug;
+    this.totalDug += dug;
   }
 
-  /** Roll + Write: 409 at the cap or within the cooldown, else 200 (found or not) */
-  dig(now: number, found: boolean): number {
-    if ((found && this.findsOn(now) >= this.cap) || now - this.last < this.cooldown) return 409;
-    this.finds = this.findsOn(now) + (found ? 1 : 0);
-    this.day = pullDay(now);
-    this.last = now;
-    this.rolls.push(now);
-    if (found) this.granted.set(this.day, (this.granted.get(this.day) ?? 0) + 1);
-    return 200;
+  /** Claim one find if the meter covers a threshold. */
+  claim(now: number): boolean {
+    if (this.meter < this.threshold) return false;
+    this.meter -= this.threshold;
+    const day = pullDay(now);
+    this.granted.set(day, (this.granted.get(day) ?? 0) + 1);
+    return true;
   }
 
-  /** a roll the server would refuse before rolling (the early 409) */
-  refusedEarly(now: number) {
-    return this.findsOn(now) >= this.cap || now - this.last < this.cooldown;
+  /** Bank and claim together (a sequential dig). */
+  dig(now: number, dug: number): boolean {
+    this.bank(dug);
+    return this.claim(now);
   }
 
-  /** the spec's invariants */
+  /** the spec's invariants (metres are floats: compare within a hair) */
   check(): string[] {
     const bad: string[] = [];
-    for (const [d, n] of this.granted) if (n > this.cap) bad.push(`CapHolds ${d}: ${n}`);
-    const t = [...this.rolls].sort((a, b) => a - b);
-    for (let i = 1; i < t.length; i++) if (t[i] - t[i - 1] < this.cooldown) bad.push(`OneRollPerCooldown ${t[i - 1]} ${t[i]}`);
-    if (this.day && this.finds !== (this.granted.get(this.day) ?? 0)) bad.push('Counted');
+    const total = [...this.granted.values()].reduce((s, n) => s + n, 0);
+    if (total > Math.floor(this.totalDug / this.threshold)) bad.push(`GrantedBounded: ${total} > ${this.totalDug}/${this.threshold}`);
+    if (Math.abs(this.meter - (this.totalDug - total * this.threshold)) > 1e-9) bad.push('MeterCounted');
     return bad;
   }
 }

@@ -47,10 +47,10 @@ export class DigFind {
     return this.root.classList.contains('open');
   }
 
-  show(prize: { item: string; rarity: string }, findsLeft: number): void {
+  show(prize: { item: string; rarity: string }, meterM: number, meterPerFindM: number): void {
     const placeable = !!itemById(prize.item);
-    this.note.textContent =
-      findsLeft > 0 ? `${findsLeft} more buried today.` : 'That is all the buried treasure for today.';
+    const left = Math.max(0, meterPerFindM - meterM);
+    this.note.textContent = `Keep digging — about ${left.toFixed(1)} m more to the next find.`;
     this.reveal.className = `digfind-reveal rarity-${prize.rarity}`;
     this.reveal.innerHTML = `
       <div class="digfind-prize">${itemIcon(prize.item)}</div>

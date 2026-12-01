@@ -826,6 +826,12 @@ picked up.
   good digs, at most 3 finds a day and one roll every 30 s, granted atomically
   to the bag and shown in a "You dug something up!" dialog (Keep it / Put it
   on the beach). Design in DIGGING_FINDS.md.
+  Retuned 2026-12-01 (Discord #bugs, Rose: digging a lot and almost never
+  finding anything): the chance roll, the 30 s cooldown and the 3-a-day cap
+  are gone — digging fills a meter, one find per 15 m dug, remainder
+  carried; the meter uses the sim's dig rates, so a ramp retune retunes it
+  (root test keeps the server rates in step with BRUSH). No daily cap: that
+  is Mark's call. See docs/DIGGING_FINDS.md.
 
 - [x] **Bulldozer drag-flattens, dig/build/flatten faster**
   (2026-11-22, 3ad5ed4): one pass of the blade now flattens at any drag speed

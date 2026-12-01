@@ -21,7 +21,7 @@ import type { Db } from './db.js';
 import { INSTAGRAM_PROFILE_URL, X_PROFILE_URL } from './community.js';
 import { PLACES } from './beachImage.js';
 import { CHECKPOINTS_PER_BEACH, FREE_ITEMS } from './checkpoints.js';
-import { DIG_FIND_CHANCE, DIG_FIND_DAILY_CAP, DIG_FIND_ROLL_COOLDOWN_MS } from './digFinds.js';
+import { DIG_METER_PER_FIND_M } from './digFinds.js';
 import { COOLDOWN_MAX_MS, COOLDOWN_MIN_MS, GRAB_CHANCE, POOLS, type Rarity } from './pulls.js';
 import { NOTE_MAX, NOTES_PER_BEACH_DAY, NOTES_PER_HOUR, QUICK_NOTES, RATING_SHOWN_AT, SCREEN_NAME_MAX } from './inbox.js';
 import { CLAIM_WINDOW_MS, GUIDE_BONUS, GUIDE_STEPS, INVITE_BONUS, REWARD_CAP, SETTLE_STEPS, ladder } from './referrals.js';
@@ -319,7 +319,7 @@ export function guideHtml(now: number, foundBy: ReadonlyMap<string, string> = ne
 <p>Things you won or bought show how many you have left to place. Long press an owned thing to trade it in or gift it to the owner of another beach (see <a href="#shop">Shop</a>).</p>
 
 <h2 id="finds">Digging finds</h2>
-<p>A good dig (dragging at least 2 m, or holding in one place for a second) has a ${pct(DIG_FIND_CHANCE)} chance to turn up something buried, drawn from this week’s <a href="#vending">vending set</a> at the vending odds. At most one try every ${DIG_FIND_ROLL_COOLDOWN_MS / 1000} seconds, and at most ${DIG_FIND_DAILY_CAP} finds a day (the day turns over at midnight UTC). Signed in only.</p>
+<p>A good dig (dragging at least 2 m, or holding in one place for a second) banks the metres it dug, and every ${DIG_METER_PER_FIND_M} m dug turns up something buried, drawn from this week’s <a href="#vending">vending set</a> at the vending odds. There is no daily limit — the more you dig, the more you find. Signed in only.</p>
 
 <h2 id="animals">Animals</h2>
 <p>Now and then a wild sand crab pops out of the sand, scurries sideways across the beach, dodges incoming waves and your digging brush, and burrows back down after a couple of minutes — or a dolphin cruises through the deeper water offshore and leaps across the surf. An animal is around roughly half the time, and the first one usually shows up within a minute of opening the game.</p>

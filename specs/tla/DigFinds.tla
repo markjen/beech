@@ -3,99 +3,79 @@
 (* Buried finds (POST /dig-finds, server/src/digFinds.ts,                  *)
 (* docs/STATE_MACHINES.md).                                                *)
 (*                                                                         *)
-(* A good dig rolls for a find: at most one roll every Cooldown, and at   *)
-(* most Cap finds a day (UTC). A miss still records the roll, so the next *)
-(* waits. One player digs on two devices at once (Requests); each request *)
-(* reads the clock once when it starts (`now`, and `today` from it), then *)
-(* reads dig_state (the cap and the cooldown, to answer early), rolls,    *)
-(* and writes: a miss records its roll, a find records it, counts it and  *)
-(* grants the item (with the pull log, in the same statement). A unique   *)
-(* find is claimed first, as on the vending machine (Claw.tla).            *)
+(* Digging fills a meter: each qualifying stroke banks the metres it dug  *)
+(* (the sim's dig rate, from the stroke's travel and duration), and every *)
+(* Threshold metres banked grants one find, drawn from this week's        *)
+(* vending set at the vending odds. No chance roll, no cooldown, no      *)
+(* daily cap — the amount dug is the throttle. One player digs on two     *)
+(* devices at once (Requests); each request banks its dug amount (Bank),  *)
+(* then claims a threshold (Claim): the claim is one UPDATE ... WHERE     *)
+(* meter >= Threshold that subtracts the threshold, logs the pull and     *)
+(* grants the item, so a racing second claim finds the meter short.       *)
 (*                                                                         *)
-(* Fixed = FALSE: the write trusts the early read. Fixed = TRUE (the      *)
-(* code): the write is one INSERT ... ON CONFLICT DO UPDATE ... WHERE     *)
-(* that re-checks both limits with the request's own `now`:               *)
-(*   (dig_state.day <> today OR finds < Cap) AND now - last_roll_at >= Cd *)
-(* so a racing second roll, or one that started before midnight and      *)
-(* lands after, claims nothing.                                            *)
+(* Fixed = FALSE: the claim trusts the bank-time meter and grants without  *)
+(* re-checking it, so two requests that both banked past the threshold    *)
+(* each grant a find. Fixed = TRUE (the code): the claim re-checks        *)
+(* meter >= Threshold with the meter as it stands, and subtracts it.      *)
+(* Banked metres are bounded by MaxTotal, so the model stays finite; a    *)
+(* request that starts once the meter is full stutters, like the old      *)
+(* model's roll at the cap.                                               *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
-CONSTANTS Requests, Cap, Cooldown, DayLen, MaxTime, Fixed
-
-DayOf(t) == t \div DayLen
-NoRoll == -Cooldown                 \* no dig_state row yet: any roll is cool
+CONSTANTS Requests, Threshold, MaxDug, MaxTotal, Fixed
 
 VARIABLES
-    clock,      \* the time now
-    day,        \* dig_state.day
-    finds,      \* dig_state.finds (on `day`)
-    last,       \* dig_state.last_roll_at
-    pc,         \* [Requests -> "idle" | "rolled"]
-    at,         \* [Requests -> time]: the request's `now`
-    found,      \* [Requests -> BOOLEAN]: the roll found something
-    granted,    \* ghost: [days -> Nat] finds granted on each day
-    rolls       \* ghost: the times rolls were recorded at, with repeats as a count
+    meter,      \* dig_state.meter_m, in whole metres
+    totalDug,   \* ghost: all metres banked, ever
+    granted,    \* ghost: finds granted
+    pc,         \* [Requests -> "idle" | "banked"]
+    dug,        \* [Requests -> Nat]: the metres this request banked
+    earned      \* [Requests -> BOOLEAN]: this request's claim granted a find
 
-vars == <<clock, day, finds, last, pc, at, found, granted, rolls>>
-Days == 0..DayOf(MaxTime)
-Times == 0..MaxTime
+vars == <<meter, totalDug, granted, pc, dug, earned>>
 
 Init ==
-    /\ clock = 0 /\ day = 0 /\ finds = 0 /\ last = NoRoll
+    /\ meter = 0 /\ totalDug = 0 /\ granted = 0
     /\ pc = [r \in Requests |-> "idle"]
-    /\ at = [r \in Requests |-> 0]
-    /\ found = [r \in Requests |-> FALSE]
-    /\ granted = [d \in Days |-> 0]
-    /\ rolls = [t \in Times |-> 0]
+    /\ dug = [r \in Requests |-> 0]
+    /\ earned = [r \in Requests |-> FALSE]
 
-Tick == clock < MaxTime /\ clock' = clock + 1 /\ UNCHANGED <<day, finds, last, pc, at, found, granted, rolls>>
-
-findsOn(t) == IF day = DayOf(t) THEN finds ELSE 0
-
-(* the request starts: its clock, the early checks (409s), the roll *)
-Roll(r) ==
+(* the request starts: it banks the metres it dug *)
+Bank(r) ==
     /\ pc[r] = "idle"
-    /\ at' = [at EXCEPT ![r] = clock]
-    /\ IF findsOn(clock) >= Cap \/ clock - last < Cooldown
-         THEN UNCHANGED <<pc, found>>                            \* 409: all found today / slow down
-         ELSE /\ pc' = [pc EXCEPT ![r] = "rolled"]
-              /\ \E f \in BOOLEAN : found' = [found EXCEPT ![r] = f]
-    /\ UNCHANGED <<clock, day, finds, last, granted, rolls>>
+    /\ IF totalDug >= MaxTotal
+         THEN UNCHANGED <<pc, dug, meter, totalDug>>       \* nothing left to bank
+         ELSE /\ \E d \in 1..MaxDug :
+                   /\ totalDug + d <= MaxTotal
+                   /\ dug' = [dug EXCEPT ![r] = d]
+                   /\ meter' = meter + d
+                   /\ totalDug' = totalDug + d
+              /\ pc' = [pc EXCEPT ![r] = "banked"]
+    /\ UNCHANGED <<granted, earned>>
 
-Record(r) ==
-    LET t == at[r] IN
-    /\ day' = DayOf(t)
-    /\ finds' = (IF found[r] THEN findsOn(t) + 1 ELSE findsOn(t))
-    /\ last' = t
-    /\ rolls' = [rolls EXCEPT ![t] = @ + 1]
-    /\ granted' = IF found[r] THEN [granted EXCEPT ![DayOf(t)] = @ + 1] ELSE granted
-
-(* the write: a miss records the roll; a find records, counts and grants *)
-Write(r) ==
-    LET t == at[r] IN
-    /\ pc[r] = "rolled"
+(* the claim: one threshold, if the meter covers it *)
+Claim(r) ==
+    /\ pc[r] = "banked"
     /\ pc' = [pc EXCEPT ![r] = "idle"]
-    /\ IF ~Fixed \/ ((~found[r] \/ day # DayOf(t) \/ finds < Cap) /\ t - last >= Cooldown)
-         THEN Record(r)
-         ELSE UNCHANGED <<day, finds, last, granted, rolls>>    \* 409: claims nothing
-    /\ UNCHANGED <<clock, at, found>>
+    /\ IF meter >= Threshold
+         THEN /\ granted' = granted + 1
+              /\ earned' = [earned EXCEPT ![r] = TRUE]
+              /\ IF Fixed THEN meter' = meter - Threshold ELSE UNCHANGED meter
+         ELSE /\ UNCHANGED <<meter, granted>>
+              /\ earned' = [earned EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<totalDug, dug>>
 
-Next == Tick \/ \E r \in Requests : Roll(r) \/ Write(r)
+Next == \E r \in Requests : Bank(r) \/ Claim(r)
 
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-TypeOK == clock \in Times /\ finds \in 0..Cap + 2 /\ day \in Days
+TypeOK == meter \in 0..MaxTotal /\ granted \in 0..totalDug /\ totalDug \in 0..MaxTotal
 
-\* At most Cap finds a day, however many devices dig.
-CapHolds == \A d \in Days : granted[d] <= Cap
+\* Every Threshold metres banked grants at most one find.
+GrantedBounded == granted <= totalDug \div Threshold
 
-\* At most one roll every Cooldown: no two recorded rolls closer than that.
-OneRollPerCooldown ==
-    /\ \A t \in Times : rolls[t] <= 1
-    /\ \A t1, t2 \in Times : (t1 < t2 /\ rolls[t1] > 0 /\ rolls[t2] > 0) => t2 - t1 >= Cooldown
-
-\* The row counts what was granted on its day.
-Counted == finds = granted[day]
+\* The meter holds the banked metres minus the thresholds claimed.
+MeterCounted == meter = totalDug - granted * Threshold
 =============================================================================

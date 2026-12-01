@@ -27,7 +27,7 @@
 //   POST   /api/neighbors/code                             -> { code } (new code; old one stops working)
 //   POST   /api/gifts            { code, item }            -> { item, to: { name, code } }
 //   GET    /api/inventory                                  -> { items: [{ item, quantity, source, ... }] }
-//   POST   /api/dig-finds        { pathM, durationMs, beachId? } -> { found, item?, rarity?, findsToday, findsLeft, nextFindsAt }
+//   POST   /api/dig-finds        { pathM, durationMs, beachId? } -> { found, item?, rarity?, findsToday, meterM, meterPerFindM }
 //   POST   /api/store/web-checkout { productId }           -> { order, url }  (web only; Xsolla Pay Station)
 //   GET    /api/store/web-orders/:id                       -> { order }
 //   POST   /api/store/xsolla/webhook                       Xsolla's signed webhooks (no session)
@@ -75,7 +75,7 @@ import { POOLS, GRAB_CHANCE, COOLDOWN_MAX_MS, COOLDOWN_MIN_MS, cooldownAfter, cr
 import { currentSet, drawVending, nextUtcMidnight } from './vending.js';
 import { CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS, claimPaidPull, paidTryPrice } from './paidPulls.js';
 import { countryCode, paidRandomBlocked } from './paidRandomCountries.js';
-import { DIG_FIND_DAILY_CAP, DIG_FIND_ROLL_COOLDOWN_MS, digDraw, qualifiesForFind } from './digFinds.js';
+import { DIG_METER_PER_FIND_M, drawDigFind, dugMeters, qualifiesForFind } from './digFinds.js';
 import {
   adoptPet,
   cleanPetName,
@@ -2086,11 +2086,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- digging finds
-  // A good dig can turn up something buried: the server rolls (never the
-  // app), from this week's vending set at the vending odds (server/src/digFinds.ts).
+  // A good dig fills a meter: every DIG_METER_PER_FIND_M metres dug turns
+  // up something buried, drawn here on the server (never the app), from
+  // this week's vending set at the vending odds (server/src/digFinds.ts).
   // The app reports the stroke (brush travel in metres, duration in ms);
-  // the roll needs a real dig, at most one roll every 30 s, and at most 3
-  // finds a day (UTC). A miss still records the roll, so the next one waits.
+  // the server turns that into dug metres and banks them. No chance roll,
+  // no cooldown, no daily cap — the amount dug is the throttle.
   // what you've dug up so far (the "found" collection), newest first
   app.get('/dig-finds', requireUser, async (c) => {
     const rows = await db.query<{ item_id: string; rarity: string; created_at: string }>(
@@ -2116,7 +2117,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   // GET /pane?beach=ID: the expanded status pane's chips (palm-first UI): the
   // stars on the beach in view (anyone's: the leaderboard counts them in the
-  // open), and your buried finds today out of the daily cap. Read-only.
+  // open), your buried finds today, and how far your digging meter is
+  // towards the next find. Read-only.
   app.get('/pane', requireUser, async (c) => {
     const me = c.get('user').id;
     const beach = c.req.query('beach') ?? '';
@@ -2124,9 +2126,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const stars = UUID_PATTERN.test(beach)
       ? Number((await db.query<{ n: string }>('SELECT COUNT(*) AS n FROM favorites WHERE beach_id = $1', [beach]))[0].n)
       : null;
-    const st = (await db.query<{ day: string; finds: number }>('SELECT day, finds FROM dig_state WHERE user_id = $1', [me]))[0];
+    const st = (await db.query<{ day: string; finds: number; meter_m: number }>('SELECT day, finds, meter_m FROM dig_state WHERE user_id = $1', [me]))[0];
     const findsToday = st && st.day === pullDay(now) ? Number(st.finds) : 0;
-    return c.json({ stars, findsToday, findsCap: DIG_FIND_DAILY_CAP });
+    return c.json({ stars, findsToday, meterM: st ? Number(st.meter_m) : 0, meterPerFindM: DIG_METER_PER_FIND_M });
   });
 
   app.post('/dig-finds', requireUser, async (c) => {
@@ -2153,77 +2155,66 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     }
     const set = currentSet(now) ?? fail(409, 'nothing buried here yet');
     const today = pullDay(now);
-    // the cap and the cooldown, before the roll (the claim below re-checks,
-    // so two rolls at once still can't both win)
-    const st = (
-      await db.query<{ day: string; finds: number; last_roll_at: string }>(
-        'SELECT day, finds, last_roll_at FROM dig_state WHERE user_id = $1',
-        [me],
-      )
-    )[0];
-    const findsToday = st && st.day === today ? Number(st.finds) : 0;
-    if (findsToday >= DIG_FIND_DAILY_CAP)
-      return c.json({ error: 'that is all the buried treasure for today', nextFindsAt: nextUtcMidnight(now) }, 409);
-    if (st && now - Number(st.last_roll_at) < DIG_FIND_ROLL_COOLDOWN_MS)
-      return c.json({ error: 'slow down', nextRollAt: Number(st.last_roll_at) + DIG_FIND_ROLL_COOLDOWN_MS }, 409);
-    const drawn = digDraw(set, rand);
-    if (!drawn.found) {
-      // the roll happened: record when, so the next one waits
-      const rows = await db.query(
-        `INSERT INTO dig_state (user_id, day, finds, last_roll_at) VALUES ($1, $2, 0, $3)
+    // the meter: this stroke banks the metres it dug (capped per stroke),
+    // in one atomic statement, so two strokes at once both count — nothing
+    // is lost to a race
+    const dug = dugMeters(pathM!, durationMs!);
+    const banked = (
+      await db.query<{ meter_m: number }>(
+        `INSERT INTO dig_state (user_id, day, finds, meter_m) VALUES ($1, $2, 0, $3)
          ON CONFLICT (user_id) DO UPDATE SET
            day = EXCLUDED.day,
            finds = CASE WHEN dig_state.day = EXCLUDED.day THEN dig_state.finds ELSE 0 END,
-           last_roll_at = EXCLUDED.last_roll_at
-         WHERE $3 - dig_state.last_roll_at >= $4
-         RETURNING user_id`,
-        [me, today, now, DIG_FIND_ROLL_COOLDOWN_MS],
-      );
-      if (!rows[0]) return c.json({ error: 'slow down', nextRollAt: now + DIG_FIND_ROLL_COOLDOWN_MS }, 409);
-      return c.json({ found: false });
-    }
-    // one of a kind: claim it first (someone else has it: a rare instead)
-    const unique = await claimUnique(me, { item: drawn.item!, rarity: drawn.rarity! as string }, now, rareFrom(set));
-    drawn.item = unique.got.item;
-    drawn.rarity = unique.got.rarity as typeof drawn.rarity;
-    // one statement: claim the find (only if still under the cap and the
-    // cooldown has passed) and grant it — a racing second roll claims nothing
+           meter_m = dig_state.meter_m + EXCLUDED.meter_m
+         RETURNING meter_m`,
+        [me, today, dug],
+      )
+    )[0];
+    const meter = Number(banked?.meter_m ?? 0);
+    if (meter < DIG_METER_PER_FIND_M)
+      return c.json({ found: false, meterM: meter, meterPerFindM: DIG_METER_PER_FIND_M });
+    // the meter covers a find: draw it, claim a unique first (someone else
+    // has it: a rare instead), then claim one threshold in one statement —
+    // the WHERE re-checks the meter as it stands, so a racing second stroke
+    // that already claimed this threshold claims nothing here
+    const drawn = drawDigFind(set, rand);
+    const unique = await claimUnique(me, { item: drawn.item, rarity: drawn.rarity as string }, now, rareFrom(set));
+    const item = unique.got.item;
+    const rarity = unique.got.rarity as typeof drawn.rarity;
     const rows = await db.query<{ item_id: string }>(
       `WITH s AS (
-         INSERT INTO dig_state (user_id, day, finds, last_roll_at) VALUES ($1, $2, 1, $5)
-         ON CONFLICT (user_id) DO UPDATE SET
-           day = EXCLUDED.day,
-           finds = CASE WHEN dig_state.day = EXCLUDED.day THEN dig_state.finds + 1 ELSE 1 END,
-           last_roll_at = EXCLUDED.last_roll_at
-         WHERE (dig_state.day <> EXCLUDED.day OR dig_state.finds < $3)
-           AND $5 - dig_state.last_roll_at >= $4
-         RETURNING user_id, finds
+         UPDATE dig_state SET meter_m = meter_m - $3, finds = finds + 1
+         WHERE user_id = $1 AND meter_m >= $3
+         RETURNING user_id
        ), logged AS (
          INSERT INTO pulls (user_id, pool, day, item_id, rarity, created_at)
-         SELECT user_id, 'dig', $2, $6, $7, $5 FROM s RETURNING user_id
+         SELECT user_id, 'dig', $2, $4, $5, $6 FROM s RETURNING user_id
        )
        INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
-       SELECT user_id, $6, 1, 'pull', $5, NULL FROM logged RETURNING item_id`,
-      [me, today, DIG_FIND_DAILY_CAP, DIG_FIND_ROLL_COOLDOWN_MS, now, drawn.item, drawn.rarity],
+       SELECT user_id, $4, 1, 'pull', $6, NULL FROM logged RETURNING item_id`,
+      [me, today, DIG_METER_PER_FIND_M, item, rarity, now],
     ).catch(async (e) => {
       await unique.release();
       throw e;
     });
     if (!rows[0]) {
+      // a racing stroke claimed this threshold first: the dug metres stay
+      // banked towards the next find, and the unique goes back
       await unique.release();
-      return c.json({ error: 'slow down', nextRollAt: now + DIG_FIND_ROLL_COOLDOWN_MS }, 409);
+      const after = Number(
+        (await db.query<{ meter_m: number }>('SELECT meter_m FROM dig_state WHERE user_id = $1', [me]))[0]?.meter_m ?? 0,
+      );
+      return c.json({ found: false, meterM: after, meterPerFindM: DIG_METER_PER_FIND_M });
     }
-    const after = Number(
-      (await db.query<{ finds: number }>('SELECT finds FROM dig_state WHERE user_id = $1', [me]))[0]?.finds ?? 1,
-    );
+    const st = (await db.query<{ finds: number; meter_m: number }>('SELECT finds, meter_m FROM dig_state WHERE user_id = $1', [me]))[0];
     const bonusTreat = await maybeGrantBonusTreat(db, me, now, rand);
     return c.json({
       found: true,
-      item: drawn.item,
-      rarity: drawn.rarity,
-      findsToday: after,
-      findsLeft: DIG_FIND_DAILY_CAP - after,
-      nextFindsAt: after >= DIG_FIND_DAILY_CAP ? nextUtcMidnight(now) : null,
+      item,
+      rarity,
+      findsToday: Number(st?.finds ?? 1),
+      meterM: Number(st?.meter_m ?? 0),
+      meterPerFindM: DIG_METER_PER_FIND_M,
       ...(bonusTreat ? { bonusTreat: true } : {}),
     });
   });

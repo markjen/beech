@@ -1450,14 +1450,16 @@ export class InboxApi {
   }
 }
 
-/** Digging finds: the server rolls when a good dig ends (never the app). */
+/** Digging finds: the server banks the metres a good dig dug and grants a find per threshold. */
 export interface DigFindResult {
   found: boolean;
   item?: string;
   rarity?: string;
   findsToday?: number;
-  findsLeft?: number;
-  nextFindsAt?: number | null;
+  /** metres banked towards the next find, after this stroke */
+  meterM?: number;
+  /** metres dug per find */
+  meterPerFindM?: number;
 }
 
 export class DigFindApi {
@@ -1485,7 +1487,7 @@ export class DigFindApi {
     };
   }
 
-  /** One roll for a finished dig stroke: `found` false is a normal miss. */
+  /** One finished dig stroke: the server banks its dug metres and says whether the meter covered a find. */
   async find(pathM: number, durationMs: number, beachId?: string | null): Promise<DigFindResult> {
     const res = await this.account.fetch('/api/dig-finds', {
       method: 'POST',
