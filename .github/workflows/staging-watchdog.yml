@@ -1,0 +1,50 @@
+name: Staging watchdog
+
+# Dec 1, 2026 (PR #288): the push to main that merged #288 produced no
+# Deploy staging run at all — no push-triggered workflow ran for that
+# commit for ~7 minutes (GitHub lost or delayed the push event), and
+# staging had to be dispatched by hand. This watchdog fills that gap:
+# every 15 minutes it checks whether the main head has any Deploy
+# staging run; if none exists, it dispatches one. It never redispatches
+# a run that failed (a failure is a signal, not a trigger gap) and never
+# dispatches while a run for the head is in progress — it only covers
+# the "no run at all" case. A dispatch from here still goes through the
+# normal staging -> e2e -> prod gate.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          HEAD_JSON=$(gh api repos/${{ github.repository }}/commits/main)
+          HEAD_SHA=$(echo "$HEAD_JSON" | jq -r '.sha')
+          export HEAD_SHA
+          HEAD_DATE=$(echo "$HEAD_JSON" | jq -r '.commit.committer.date')
+          # Give the push trigger 10 minutes: a fresh push may not have
+          # produced its run yet.
+          HEAD_TS=$(date -d "$HEAD_DATE" +%s)
+          NOW_TS=$(date +%s)
+          if [ $((NOW_TS - HEAD_TS)) -lt 600 ]; then
+            echo "main head $HEAD_SHA is $((NOW_TS - HEAD_TS))s old; push trigger may still be in flight — skipping"
+            exit 0
+          fi
+          # Any run for this SHA — success, failure, or in progress —
+          # means the trigger fired; only the absence of a run is the gap.
+          EXISTING=$(gh run list --workflow deploy-staging.yml --branch main --limit 10 --json headSha --jq '[.[] | select(.headSha == env.HEAD_SHA)] | length')
+          if [ "$EXISTING" -gt 0 ]; then
+            echo "Deploy staging already ran for $HEAD_SHA — nothing to do"
+            exit 0
+          fi
+          echo "No Deploy staging run for main head $HEAD_SHA ($HEAD_DATE) — dispatching"
+          gh workflow run deploy-staging.yml --ref main
