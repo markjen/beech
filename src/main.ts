@@ -77,7 +77,7 @@ import { ownBeachLabel } from './ui/shoreConnect';
 import type { Leaderboard } from './ui/leaderboard';
 import { NeighborView } from './render/neighbors';
 import { loadSettings, saveSettings, type Settings, type WaveStrength } from './ui/settingsStore';
-import { initTelemetry, reportError, reportEvent } from './net/telemetry';
+import { initTelemetry, reportError, reportEvent, workerErrorReport } from './net/telemetry';
 import { loadChunk } from './net/chunkLoad';
 import { APP_VERSION, watchForNewVersion } from './platform/version';
 import { isSteam, steamBridge, usesHostedClient } from './platform/runtime';
@@ -207,13 +207,23 @@ async function boot() {
   scene.skipPointerMovePicking = true;
   scene.skipFrustumClipping = true;
 
+  // The worker can fail before it ever runs (a chunk that fails to load
+  // fires an error event with no message, filename, or thrown Error) or
+  // crash mid-run. Report the thrown Error when the browser attaches one,
+  // plus the user agent, the beach id, and whether the worker had ever
+  // started, so the next "sim worker error" in Cloud Logging is
+  // diagnosable. `beach` itself is resolved below, so the id is tracked in
+  // a separate mutable until then (reading `beach` here would hit its
+  // temporal dead zone if the worker errored during boot).
+  let workerReady = false;
+  let workerBeachId: string | undefined = params.get('beach') ?? settings.beach ?? undefined;
+  const reportWorkerError = (ev: { message?: string; filename?: string; lineno?: number; colno?: number; error?: unknown }) => {
+    const r = workerErrorReport(ev, { ua: navigator.userAgent, beach: workerBeachId, ready: workerReady });
+    reportError('worker', r.error, { source: r.source, meta: r.meta });
+  };
   const worker = new Worker(new URL('./sim/sim.worker.ts', import.meta.url), { type: 'module' });
-  worker.addEventListener('error', (e) =>
-    reportError('worker', e.message || 'sim worker error', {
-      source: e.filename ? `${e.filename.split('?')[0]}:${e.lineno ?? 0}` : 'sim.worker',
-    }),
-  );
-  worker.addEventListener('messageerror', () => reportError('worker', 'sim worker messageerror', { source: 'sim.worker' }));
+  worker.addEventListener('error', reportWorkerError);
+  worker.addEventListener('messageerror', () => reportWorkerError({ message: 'sim worker messageerror' }));
   const send = (m: ToWorker, transfer: Transferable[] = []) => {
     if (params.has('trace') && m.type !== 'return') console.log('send', JSON.stringify(m));
     worker.postMessage(m, transfer);
@@ -235,7 +245,10 @@ async function boot() {
 
   const ready = await new Promise<Extract<FromWorker, { type: 'ready' }>>((resolve) => {
     worker.onmessage = (ev: MessageEvent<FromWorker>) => {
-      if (ev.data.type === 'ready') resolve(ev.data);
+      if (ev.data.type === 'ready') {
+        workerReady = true;
+        resolve(ev.data);
+      }
     };
     send({ type: 'init', grid, seed, flags: { waves: true, tide: true, erosion: true, healing: true, seep: true } });
   });
@@ -245,6 +258,7 @@ async function boot() {
 
   // ---------------------------------------------------------------- the real beach
   let beach: Beach = beachById(params.get('beach')) ?? beachById(settings.beach) ?? defaultBeach();
+  workerBeachId = beach.id;
   const live = new LiveConditions(beach);
   let liveState = live.compute(clockNow());
   /**

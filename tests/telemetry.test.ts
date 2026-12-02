@@ -11,6 +11,7 @@ import {
   sanitizeStack,
   sendClientEvent,
   telemetryEvent,
+  workerErrorReport,
 } from '../src/net/telemetry';
 
 afterEach(() => {
@@ -108,6 +109,75 @@ describe('client telemetry payloads', () => {
     expect(clientEventsUrl('')).toBe('/api/client-events');
     expect(clientEventsUrl('https://play.beech.games')).toBe('https://play.beech.games/api/client-events');
     expect(clientEventsUrl('https://beech.markjen.com/')).toBe('https://beech.markjen.com/api/client-events');
+  });
+});
+
+describe('worker error reports', () => {
+  const ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1';
+  const ctx = { ua, beach: 'manhattan', ready: true };
+
+  it('passes the thrown Error through so its message and stack survive', () => {
+    // Defensive path only: a real worker error event always carries
+    // `error: null` (WHATWG HTML spec), so this uses a synthetic
+    // same-realm Error to exercise the pass-through branch — do not
+    // assume stacks flow from the browser here.
+    const err = new Error('sim blew up');
+    err.stack = 'Error: sim blew up\n    at tick (https://play.beech.games/sim.worker.js?x=1:10:5)';
+    const r = workerErrorReport(
+      { message: 'sim blew up', filename: 'https://play.beech.games/sim.worker.js?x=1', lineno: 10, colno: 5, error: err },
+      ctx,
+    );
+    expect(r.error).toBe(err);
+    expect(r.source).toBe('https://play.beech.games/sim.worker.js:10:5');
+    expect(r.meta).toEqual({ ua: ua.slice(0, 120), beach: 'manhattan', ready: true });
+  });
+
+  it('falls back to "sim worker error" with source sim.worker when the event is empty', () => {
+    // A worker that fails to load fires an ErrorEvent with no message,
+    // filename, or error object — this is the bare report seen in prod.
+    const r = workerErrorReport({ message: '', filename: '', lineno: 0, colno: 0 }, { ua, ready: false });
+    expect(r.error).toBe('sim worker error');
+    expect(r.source).toBe('sim.worker');
+    expect(r.meta).toEqual({ ua: ua.slice(0, 120), ready: false });
+  });
+
+  it('keeps a plain message when there is no thrown Error, and omits a missing colno', () => {
+    const r = workerErrorReport({ message: 'Script error.', filename: 'https://play.beech.games/sim.worker.js', lineno: 42 }, ctx);
+    expect(r.error).toBe('Script error.');
+    expect(r.source).toBe('https://play.beech.games/sim.worker.js:42');
+  });
+
+  it('uses a thrown string as the message', () => {
+    const r = workerErrorReport({ message: '', error: 'out of memory' }, ctx);
+    expect(r.error).toBe('out of memory');
+    expect(r.source).toBe('sim.worker');
+  });
+
+  it('posts the enriched worker report through reportError', () => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', mockFetch);
+    vi.stubGlobal('window', {
+      location: { pathname: '/' },
+      addEventListener: () => {},
+    });
+    initTelemetry('https://play.beech.games');
+    const err = new Error('sim blew up');
+    err.stack = 'Error: sim blew up\n    at tick (sim.worker.js:10:5)';
+    const r = workerErrorReport(
+      { message: 'sim blew up', filename: 'https://play.beech.games/sim.worker.js', lineno: 10, colno: 5, error: err },
+      ctx,
+    );
+    reportError('worker', r.error, { source: r.source, meta: r.meta });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({
+      kind: 'error',
+      category: 'worker',
+      message: 'sim blew up',
+      source: 'https://play.beech.games/sim.worker.js:10:5',
+      stack: 'Error: sim blew up\n    at tick (sim.worker.js:10:5)',
+      meta: { ua: ua.slice(0, 120), beach: 'manhattan', ready: true },
+    });
   });
 });
 
