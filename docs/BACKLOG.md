@@ -259,6 +259,16 @@ picked up.
 
 ## Done (recent)
 
+- [x] **Staging watchdog never ran its gh commands** (2026-12-02;
+  PR #291): the watchdog (PR #290, Dec 1) has no `actions/checkout`
+  step, so its first scheduled run (46932978115, Dec 2 09:21 PST) died
+  at the `gh run list` EXISTING check with `failed to determine base
+  repo: failed to run git: fatal: not a git repository` — the
+  `gh api .../commits/main` call was fine (it names the repo), but the
+  `gh run list` and `gh workflow run` calls did not. Fix: add
+  `--repo ${{ github.repository }}` to both. Side note: only one
+  scheduled watchdog run exists despite the `*/15` cron since Dec 1 —
+  the schedule may only recently have become active.
 - [x] **Sandcastle designs on the server (model first)** (2026-11-29;
   PR #255): a designed castle can be kept on the server under a name, so it
   follows the player across devices — the builder (signed in) has a Saved

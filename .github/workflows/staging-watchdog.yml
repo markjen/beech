@@ -41,10 +41,14 @@ jobs:
           fi
           # Any run for this SHA — success, failure, or in progress —
           # means the trigger fired; only the absence of a run is the gap.
-          EXISTING=$(gh run list --workflow deploy-staging.yml --branch main --limit 10 --json headSha --jq '[.[] | select(.headSha == env.HEAD_SHA)] | length')
+          # No checkout step in this job, so every gh command must name
+          # the repo explicitly (--repo); without it gh fails with
+          # "failed to determine base repo: ... not a git repository".
+          # (Dec 2, 2026: watchdog run 46932978115 failed exactly that way.)
+          EXISTING=$(gh run list --repo ${{ github.repository }} --workflow deploy-staging.yml --branch main --limit 10 --json headSha --jq '[.[] | select(.headSha == env.HEAD_SHA)] | length')
           if [ "$EXISTING" -gt 0 ]; then
             echo "Deploy staging already ran for $HEAD_SHA — nothing to do"
             exit 0
           fi
           echo "No Deploy staging run for main head $HEAD_SHA ($HEAD_DATE) — dispatching"
-          gh workflow run deploy-staging.yml --ref main
+          gh workflow run --repo ${{ github.repository }} deploy-staging.yml --ref main
