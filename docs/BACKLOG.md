@@ -260,7 +260,7 @@ picked up.
 ## Done (recent)
 
 - [x] **Staging watchdog never ran its gh commands** (2026-12-02;
-  PR #TBD): the watchdog (PR #290, Dec 1) has no `actions/checkout`
+  PR #291): the watchdog (PR #290, Dec 1) has no `actions/checkout`
   step, so its first scheduled run (46932978115, Dec 2 09:21 PST) died
   at the `gh run list` EXISTING check with `failed to determine base
   repo: failed to run git: fatal: not a git repository` — the
