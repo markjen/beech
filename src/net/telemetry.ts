@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 
 import { APP_VERSION } from '../platform/version';
 import { APP_BUILD } from '../platform/version';
+import type { FromWorker } from '../sim/protocol';
 
 // Reports client errors (both unhandled and caught failures like sign-in,
 // purchases, sync, worker or WebGL crashes), page-load timing, and lightweight
@@ -142,6 +143,22 @@ export interface WorkerErrorReport {
   meta?: ClientMeta;
 }
 
+/** `filename:lineno:colno` of a worker error, or `sim.worker` when there is none. */
+function workerErrorSource(ev: { filename?: string; lineno?: number; colno?: number }): string {
+  const file = ev.filename ? ev.filename.split('?')[0] : '';
+  const loc = [ev.lineno, ev.colno].filter((n) => typeof n === 'number' && n > 0).join(':');
+  return file ? (loc ? `${file}:${loc}` : file) : 'sim.worker';
+}
+
+/** Context available on the main thread when a worker error is reported. */
+function workerErrorMeta(ctx?: WorkerErrorContext): ClientMeta | undefined {
+  return sanitizeMeta({
+    ...(ctx?.ua ? { ua: ctx.ua } : {}),
+    ...(ctx?.beach ? { beach: ctx.beach } : {}),
+    ...(ctx?.ready !== undefined ? { ready: ctx.ready } : {}),
+  });
+}
+
 /**
  * Build the reportError inputs for a sim-worker `error`/`messageerror`
  * event. Pure: testable in node.
@@ -163,14 +180,31 @@ export function workerErrorReport(ev: WorkerErrorEvent, ctx?: WorkerErrorContext
   const thrown = ev.error;
   const error: unknown =
     thrown instanceof Error || typeof thrown === 'string' ? thrown : ev.message || 'sim worker error';
-  const file = ev.filename ? ev.filename.split('?')[0] : '';
-  const loc = [ev.lineno, ev.colno].filter((n) => typeof n === 'number' && n > 0).join(':');
-  const source = file ? (loc ? `${file}:${loc}` : file) : 'sim.worker';
-  const meta = sanitizeMeta({
-    ...(ctx?.ua ? { ua: ctx.ua } : {}),
-    ...(ctx?.beach ? { beach: ctx.beach } : {}),
-    ...(ctx?.ready !== undefined ? { ready: ctx.ready } : {}),
-  });
+  const source = workerErrorSource(ev);
+  const meta = workerErrorMeta(ctx);
+  return { error, source, ...(meta ? { meta } : {}) };
+}
+
+/** A sim-worker error reported from inside the worker (see src/sim/sim.worker.ts). */
+export type WorkerErrorMessage = Extract<FromWorker, { type: 'worker-error' }>;
+
+/**
+ * Build the reportError inputs for a `worker-error` message posted by the
+ * worker's own error handler. Pure: testable in node.
+ *
+ * Unlike the main-thread `error` event (see workerErrorReport), this path
+ * carries a real stack: inside the worker, the error event's `.error`
+ * property is the thrown Error, so the worker posts its message + stack and
+ * the main thread reports it as a plain { message, stack } object, which
+ * reportError already turns into a client_error with a stack (no server
+ * change needed). The message is never empty: a bare report still says
+ * "sim worker error".
+ */
+export function workerErrorMessageReport(msg: WorkerErrorMessage, ctx?: WorkerErrorContext): WorkerErrorReport {
+  const error: { message: string; stack?: string } = { message: msg.message || 'sim worker error' };
+  if (msg.stack) error.stack = msg.stack;
+  const source = workerErrorSource(msg);
+  const meta = workerErrorMeta(ctx);
   return { error, source, ...(meta ? { meta } : {}) };
 }
 

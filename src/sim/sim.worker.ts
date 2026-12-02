@@ -29,6 +29,36 @@ function post(msg: FromWorker, transfer: Transferable[] = []) {
   self.postMessage(msg, transfer);
 }
 
+// Report uncaught worker errors to the main thread with a real stack. The
+// `error` event fired at the Worker object on the main thread carries
+// `error: null` (WHATWG HTML spec), so no stack can ever arrive through
+// that path — but inside the worker, the error event's `.error` property is
+// the thrown Error, with its stack. (An `addEventListener('error', …)` here
+// rather than `self.onerror = …`: this repo's worker lib types declare no
+// `onerror` property on DedicatedWorkerGlobalScope.) Reporting only: an
+// uncaught error in loop() still halts the sim — no next setTimeout is
+// scheduled — and nothing here restarts it. This listener never calls
+// `preventDefault()`, so the main thread's `error` event listener still
+// fires too (it catches the errors this message can't reach, e.g. one
+// thrown before `ready`). The `postMessage` above goes out during the
+// worker-side error dispatch, before the Worker-object error event is
+// queued, so the with-stack report normally arrives first and the
+// stack-less duplicate is deduped away by `reportError`'s 10s window.
+self.addEventListener('error', (ev) => {
+  try {
+    post({
+      type: 'worker-error',
+      message: ev.message || 'sim worker error',
+      ...(ev.error instanceof Error && ev.error.stack ? { stack: ev.error.stack } : {}),
+      ...(ev.filename ? { filename: ev.filename } : {}),
+      ...(typeof ev.lineno === 'number' && ev.lineno > 0 ? { lineno: ev.lineno } : {}),
+      ...(typeof ev.colno === 'number' && ev.colno > 0 ? { colno: ev.colno } : {}),
+    });
+  } catch {
+    /* reporting must never throw */
+  }
+});
+
 function loop() {
   const now = performance.now();
   if (!sim || paused) {

@@ -11,6 +11,7 @@ import {
   sanitizeStack,
   sendClientEvent,
   telemetryEvent,
+  workerErrorMessageReport,
   workerErrorReport,
 } from '../src/net/telemetry';
 
@@ -165,6 +166,75 @@ describe('worker error reports', () => {
     err.stack = 'Error: sim blew up\n    at tick (sim.worker.js:10:5)';
     const r = workerErrorReport(
       { message: 'sim blew up', filename: 'https://play.beech.games/sim.worker.js', lineno: 10, colno: 5, error: err },
+      ctx,
+    );
+    reportError('worker', r.error, { source: r.source, meta: r.meta });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({
+      kind: 'error',
+      category: 'worker',
+      message: 'sim blew up',
+      source: 'https://play.beech.games/sim.worker.js:10:5',
+      stack: 'Error: sim blew up\n    at tick (sim.worker.js:10:5)',
+      meta: { ua: ua.slice(0, 120), beach: 'manhattan', ready: true },
+    });
+  });
+});
+
+describe('worker-error messages reported from inside the worker', () => {
+  const ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1';
+  const ctx = { ua, beach: 'manhattan', ready: true };
+
+  it('keeps the worker-side stack as a plain { message, stack } error', () => {
+    const r = workerErrorMessageReport(
+      {
+        type: 'worker-error',
+        message: 'sim blew up',
+        stack: 'Error: sim blew up\n    at tick (sim.worker.js:10:5)',
+        filename: 'https://play.beech.games/sim.worker.js',
+        lineno: 10,
+        colno: 5,
+      },
+      ctx,
+    );
+    expect(r.error).toEqual({ message: 'sim blew up', stack: 'Error: sim blew up\n    at tick (sim.worker.js:10:5)' });
+    expect(r.source).toBe('https://play.beech.games/sim.worker.js:10:5');
+    expect(r.meta).toEqual({ ua: ua.slice(0, 120), beach: 'manhattan', ready: true });
+  });
+
+  it('falls back to "sim worker error" with source sim.worker when the message is bare', () => {
+    const r = workerErrorMessageReport({ type: 'worker-error', message: '' }, { ua, ready: false });
+    expect(r.error).toEqual({ message: 'sim worker error' });
+    expect(r.source).toBe('sim.worker');
+    expect(r.meta).toEqual({ ua: ua.slice(0, 120), ready: false });
+  });
+
+  it('omits a missing colno from the source', () => {
+    const r = workerErrorMessageReport(
+      { type: 'worker-error', message: 'Script error.', filename: 'https://play.beech.games/sim.worker.js', lineno: 42 },
+      ctx,
+    );
+    expect(r.source).toBe('https://play.beech.games/sim.worker.js:42');
+  });
+
+  it('posts the worker-side stack through reportError', () => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', mockFetch);
+    vi.stubGlobal('window', {
+      location: { pathname: '/' },
+      addEventListener: () => {},
+    });
+    initTelemetry('https://play.beech.games');
+    const r = workerErrorMessageReport(
+      {
+        type: 'worker-error',
+        message: 'sim blew up',
+        stack: 'Error: sim blew up\n    at tick (sim.worker.js:10:5)',
+        filename: 'https://play.beech.games/sim.worker.js',
+        lineno: 10,
+        colno: 5,
+      },
       ctx,
     );
     reportError('worker', r.error, { source: r.source, meta: r.meta });

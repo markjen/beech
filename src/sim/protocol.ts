@@ -65,6 +65,11 @@ export type FromWorker =
   /** the sim was made again at another depth (sand rows inland): its grid and rest beach */
   | { type: 'regrid'; grid: GridSpec; rest: Float32Array }
   | { type: 'bench'; msPerTickLow: number }
+  /** an uncaught error inside the worker, reported from its own error
+   * handler with the real stack: the `error` event fired at the Worker
+   * object on the main thread carries `error: null` (WHATWG HTML spec),
+   * so no stack can ever arrive through that path */
+  | { type: 'worker-error'; message: string; stack?: string; filename?: string; lineno?: number; colno?: number }
   | { type: 'sand'; id: number; delta: Float32Array; objects: PlacedObject[]; cover?: Float32Array; history?: UndoHistory }
   | ({
       type: 'frame';
