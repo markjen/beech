@@ -117,6 +117,10 @@ describe('worker error reports', () => {
   const ctx = { ua, beach: 'manhattan', ready: true };
 
   it('passes the thrown Error through so its message and stack survive', () => {
+    // Defensive path only: a real worker error event always carries
+    // `error: null` (WHATWG HTML spec), so this uses a synthetic
+    // same-realm Error to exercise the pass-through branch — do not
+    // assume stacks flow from the browser here.
     const err = new Error('sim blew up');
     err.stack = 'Error: sim blew up\n    at tick (https://play.beech.games/sim.worker.js?x=1:10:5)';
     const r = workerErrorReport(

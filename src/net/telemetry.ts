@@ -147,14 +147,17 @@ export interface WorkerErrorReport {
  * event. Pure: testable in node.
  *
  * The old handler passed only `e.message`, which loses two things. When
- * the worker throws, browsers attach the thrown Error (with message and
- * stack) as `e.error` — passing the Error through is what surfaces it.
- * And when the worker fails to load, the event carries no message,
- * filename, or error at all, so the report was just "sim worker error" /
- * "sim.worker" with nothing to go on; the user agent, beach id, and
- * whether the worker had ever started at least say which clients hit it
- * and whether it died at load or mid-run. No client session id exists yet
- * (there is nothing to attach), so none is invented here.
+ * the worker throws, the event carries its message plus
+ * `filename:lineno:colno` — but no error object: per the WHATWG HTML
+ * spec, `error` is null on the error event fired at the Worker object,
+ * so the Error branch below is defensive pass-through only and no stack
+ * can arrive through this path. And when the worker fails to load, the
+ * event carries no message, filename, or error at all, so the report was
+ * just "sim worker error" / "sim.worker" with nothing to go on; the user
+ * agent, beach id, and whether the worker had ever started at least say
+ * which clients hit it and whether it died at load or mid-run. No client
+ * session id exists yet (there is nothing to attach), so none is invented
+ * here.
  */
 export function workerErrorReport(ev: WorkerErrorEvent, ctx?: WorkerErrorContext): WorkerErrorReport {
   const thrown = ev.error;
