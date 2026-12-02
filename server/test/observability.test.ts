@@ -119,6 +119,29 @@ describe('parseClientEvent', () => {
     expect(parseClientEvent({ kind: 'event', name: 'app_boot', platform: 'ios', version: '1.0.0', meta: { tier: 'low', touch: true } }).ok).toBe(true);
   });
 
+  it('accepts the enriched sim-worker error report (ua, beach, ready)', () => {
+    // The worker error report carries a (truncated) user agent, the beach
+    // id, and whether the worker had started; the server must not drop it.
+    const parsed = parseClientEvent({
+      kind: 'error',
+      category: 'worker',
+      message: 'sim worker error',
+      source: 'sim.worker',
+      path: '/',
+      platform: 'ios',
+      version: '1.0.0',
+      meta: { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)', beach: 'manhattan', ready: false },
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok && parsed.event.kind === 'error') {
+      expect(parsed.event.meta).toEqual({
+        ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)',
+        beach: 'manhattan',
+        ready: false,
+      });
+    }
+  });
+
   it('rejects bad kinds, invalid platforms/meta, missing fields and impossible timings', () => {
     expect(parseClientEvent({ kind: 'nope' }).ok).toBe(false);
     expect(parseClientEvent({ kind: 'error' }).ok).toBe(false);

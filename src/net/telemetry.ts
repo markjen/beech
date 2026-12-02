@@ -14,8 +14,10 @@ import { APP_BUILD } from '../platform/version';
 //
 // Privacy: no user ids, no emails, no tokens, no query strings — only the
 // pathname, platform/version/build, sanitized error message/stack, and flat
-// low-cardinality metadata. The server validates, caps and rate-limits
-// everything; see server/src/observability.ts.
+// low-cardinality metadata. Worker error reports also carry the (truncated)
+// user agent, the beach id, and whether the worker had started, so a bare
+// "sim worker error" is diagnosable. The server validates, caps and
+// rate-limits everything; see server/src/observability.ts.
 
 export type ClientPlatform = 'web' | 'android' | 'ios';
 export type ClientMeta = Record<string, string | number | boolean>;
@@ -114,6 +116,59 @@ export function sanitizeMeta(meta: Record<string, unknown> | undefined): ClientM
     }
   }
   return count > 0 ? out : undefined;
+}
+
+/** What a sim-worker `error` event carries (subset of ErrorEvent). */
+export interface WorkerErrorEvent {
+  message?: string;
+  filename?: string;
+  lineno?: number;
+  colno?: number;
+  /** The thrown value, when the browser attaches one. */
+  error?: unknown;
+}
+
+/** Context available on the main thread when a worker error fires. */
+export interface WorkerErrorContext {
+  ua?: string;
+  beach?: string;
+  /** Whether the worker ever sent its `ready` message. */
+  ready?: boolean;
+}
+
+export interface WorkerErrorReport {
+  error: unknown;
+  source: string;
+  meta?: ClientMeta;
+}
+
+/**
+ * Build the reportError inputs for a sim-worker `error`/`messageerror`
+ * event. Pure: testable in node.
+ *
+ * The old handler passed only `e.message`, which loses two things. When
+ * the worker throws, browsers attach the thrown Error (with message and
+ * stack) as `e.error` — passing the Error through is what surfaces it.
+ * And when the worker fails to load, the event carries no message,
+ * filename, or error at all, so the report was just "sim worker error" /
+ * "sim.worker" with nothing to go on; the user agent, beach id, and
+ * whether the worker had ever started at least say which clients hit it
+ * and whether it died at load or mid-run. No client session id exists yet
+ * (there is nothing to attach), so none is invented here.
+ */
+export function workerErrorReport(ev: WorkerErrorEvent, ctx?: WorkerErrorContext): WorkerErrorReport {
+  const thrown = ev.error;
+  const error: unknown =
+    thrown instanceof Error || typeof thrown === 'string' ? thrown : ev.message || 'sim worker error';
+  const file = ev.filename ? ev.filename.split('?')[0] : '';
+  const loc = [ev.lineno, ev.colno].filter((n) => typeof n === 'number' && n > 0).join(':');
+  const source = file ? (loc ? `${file}:${loc}` : file) : 'sim.worker';
+  const meta = sanitizeMeta({
+    ...(ctx?.ua ? { ua: ctx.ua } : {}),
+    ...(ctx?.beach ? { beach: ctx.beach } : {}),
+    ...(ctx?.ready !== undefined ? { ready: ctx.ready } : {}),
+  });
+  return { error, source, ...(meta ? { meta } : {}) };
 }
 
 /** Build an error payload. Pure: testable in node. */
