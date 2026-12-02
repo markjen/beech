@@ -77,7 +77,7 @@ import { ownBeachLabel } from './ui/shoreConnect';
 import type { Leaderboard } from './ui/leaderboard';
 import { NeighborView } from './render/neighbors';
 import { loadSettings, saveSettings, type Settings, type WaveStrength } from './ui/settingsStore';
-import { initTelemetry, reportError, reportEvent, workerErrorReport } from './net/telemetry';
+import { initTelemetry, reportError, reportEvent, workerErrorMessageReport, workerErrorReport } from './net/telemetry';
 import { loadChunk } from './net/chunkLoad';
 import { APP_VERSION, watchForNewVersion } from './platform/version';
 import { isSteam, steamBridge, usesHostedClient } from './platform/runtime';
@@ -582,6 +582,18 @@ async function boot() {
   };
   worker.onmessage = (ev: MessageEvent<FromWorker>) => {
     const m = ev.data;
+    if (m.type === 'worker-error') {
+      // A stack the main-thread `error` event can never deliver (it
+      // carries `error: null`): the worker reported it from its own error
+      // handler, where the thrown Error is available. Reporting only — the
+      // sim has halted (an uncaught error in the worker's loop schedules
+      // no next tick) and nothing here restarts it. A worker-error sent
+      // before `ready` is dropped by the ready-wait handler above; the
+      // `error` event listener still catches those.
+      const r = workerErrorMessageReport(m, { ua: navigator.userAgent, beach: workerBeachId, ready: workerReady });
+      reportError('worker', r.error, { source: r.source, meta: r.meta });
+      return;
+    }
     if (m.type === 'regrid') {
       // the beach the worker has now is deeper or shallower (sand rows inland).
       // While it loads (and catches up), the live renderer still draws the
