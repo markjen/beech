@@ -37,9 +37,13 @@ function post(msg: FromWorker, transfer: Transferable[] = []) {
 // rather than `self.onerror = …`: this repo's worker lib types declare no
 // `onerror` property on DedicatedWorkerGlobalScope.) Reporting only: an
 // uncaught error in loop() still halts the sim — no next setTimeout is
-// scheduled — and nothing here restarts it. Not returning true, so the
-// main thread's `error` event listener still fires too (it catches the
-// errors this message can't reach, e.g. one thrown before `ready`).
+// scheduled — and nothing here restarts it. This listener never calls
+// `preventDefault()`, so the main thread's `error` event listener still
+// fires too (it catches the errors this message can't reach, e.g. one
+// thrown before `ready`). The `postMessage` above goes out during the
+// worker-side error dispatch, before the Worker-object error event is
+// queued, so the with-stack report normally arrives first and the
+// stack-less duplicate is deduped away by `reportError`'s 10s window.
 self.addEventListener('error', (ev) => {
   try {
     post({
