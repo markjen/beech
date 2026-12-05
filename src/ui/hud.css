@@ -2563,6 +2563,18 @@
   opacity: 0.7;
 }
 
+/* a guide row's note where the step can't be done here (notifications off, or not on this device) */
+.guide-note {
+  flex: none;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+/* the guide's skip: the lighter choice next to the step's own button */
+.board-row .guide-skip {
+  opacity: 0.55;
+}
+
 .guide-row.next,
 /* the inbox: the top of the rail (docs/INBOX_NOTIFICATIONS.md) */
 .inbox-btn {

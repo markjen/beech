@@ -5,7 +5,7 @@
 
 import type { IconName } from '../ui/hud';
 
-export type GuideStepId = 'dig' | 'pile' | 'undo' | 'place' | 'chair' | 'clear' | 'calm' | 'claw' | 'vending' | 'visit' | 'star' | 'checkpoint' | 'invite' | 'discord';
+export type GuideStepId = 'dig' | 'pile' | 'undo' | 'place' | 'chair' | 'clear' | 'calm' | 'claw' | 'vending' | 'visit' | 'star' | 'checkpoint' | 'invite' | 'notify' | 'discord';
 
 export interface GuideStep {
   id: GuideStepId;
@@ -32,6 +32,9 @@ export const GUIDE: GuideStep[] = [
   { id: 'star', icon: 'starfish', title: 'Star a beach you like', needsAccount: true, gift: 'conch' },
   { id: 'checkpoint', icon: 'flag', title: 'Save a checkpoint', needsAccount: true, gift: 'sanddollar' },
   { id: 'invite', icon: 'gift', title: 'Invite a friend', needsAccount: true, gift: null },
+  // notifications: not a mechanic either — offered, with a skip, after the
+  // invite; it doesn't count toward the Starfish bonus (server/src/referrals.ts)
+  { id: 'notify', icon: 'bell', title: 'Turn on notifications', needsAccount: true, gift: 'conch' },
   // last: the community, not a mechanic — joining needs no account, and it
   // doesn't count toward the Starfish bonus (server/src/referrals.ts)
   { id: 'discord', icon: 'mail', title: 'Join the Discord', needsAccount: false, gift: 'conch' },

@@ -28,13 +28,21 @@ describe('the beach guide', () => {
   it('needs an account exactly for the steps the server checks, plus visiting', () => {
     for (const s of GUIDE_STEPS) if (s.serverChecked) expect(GUIDE.find((g) => g.id === s.id)!.needsAccount).toBe(true);
     expect(guideSteps(false).map((s) => s.id)).toEqual(['dig', 'pile', 'undo', 'place', 'chair', 'clear', 'calm', 'discord']);
-    expect(guideSteps(true)).toHaveLength(14);
+    expect(guideSteps(true)).toHaveLength(15);
   });
 
   it('counts only the game steps toward the Starfish bonus, not the social ones', () => {
     expect(BONUS_STEPS).toHaveLength(12);
     expect(BONUS_STEPS).not.toContain('invite');
+    expect(BONUS_STEPS).not.toContain('notify');
     expect(BONUS_STEPS).not.toContain('discord');
+  });
+
+  it('offers notifications between the invite and the Discord, last', () => {
+    const ids = GUIDE.map((s) => s.id);
+    expect(ids.indexOf('notify')).toBe(ids.indexOf('invite') + 1);
+    expect(ids[ids.length - 1]).toBe('discord');
+    expect(GUIDE.find((s) => s.id === 'notify')!.needsAccount).toBe(true);
   });
 
   it('points at the first step not done, and counts progress', () => {
@@ -47,7 +55,7 @@ describe('the beach guide', () => {
     local.add('discord');
     expect(nextStep(local, false)).toBeNull();
     expect(nextStep(local, true)?.id).toBe('claw');
-    expect(progress(local, true)).toEqual({ done: 8, total: 14 });
+    expect(progress(local, true)).toEqual({ done: 8, total: 15 });
     expect(progress(new Set(['claw', 'nonsense']), false)).toEqual({ done: 0, total: 8 });
   });
 });
