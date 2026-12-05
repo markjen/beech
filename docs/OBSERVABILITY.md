@@ -249,3 +249,18 @@ room to spare:
   static assets. If volume ever matters, the knob is sampling in
   `httpLogger` (e.g. log every Nth 2xx) — not done now because the
   volume is far below the free tier.
+- **"A latency incident stays open for days":** the p95 alert is evaluated
+  per log stream, and the server writes error requests to stderr
+  (`observability.ts`), so the stderr series is a handful of slow error
+  lines with no further points to clear it — one 8s `/api/weather` 503
+  did this in Dec 2026. The alert policy filters to the stdout series
+  (`metric.label.log="run.googleapis.com/stdout"`); an open incident from
+  before that filter auto-closes 7 days after it opened. Slow errors are
+  covered by the 5xx alert.
+- **"The client-errors alert fires on one player":** a single client can
+  trip it when a retry loop reports the same error every 10s (the
+  telemetry dedupe window) up to the 20-per-load cap — Dec 2026 it was
+  a signed-out player whose network blocks Google, re-attempting the
+  Google sign-in button on every panel re-render. Fix the loop at the
+  call site (attempt once per page load, report once); don't raise the
+  threshold for one client's retry loop.

@@ -82,6 +82,8 @@ export class AccountPanel {
   private selectedNeighbors = new Map<string, Neighbors | null>();
   private loadingNeighborsFor = new Set<string>();
   private lastSignedIn: boolean | null = null;
+  /** Google Identity Services failed to load once this page load (the player's network blocks Google). */
+  private gisFailed = false;
   /** opens the invite panel (set by main once it exists) */
   invite?: () => void;
   /** said above the sign-in buttons instead of "sign in to keep your beach" (an invite) */
@@ -900,11 +902,28 @@ export class AccountPanel {
           const gis = document.createElement('div');
           gis.className = 'gis';
           buttons.appendChild(gis);
-          renderGoogleButton(gis, (credential) => void this.signIn(() => this.account.signInWithGoogle(credential), 'web_google')).catch((e) => {
-            reportError('auth', e, { source: 'web_google:gis_load' });
-            this.error = 'Google sign-in could not load. Check your connection.';
-            this.render();
-          });
+          // Don't re-attempt the Google button after it fails once this page
+          // load: loadGis() caches the rejection, so every re-render failed
+          // instantly and re-reported the same client error (one per 10s
+          // dedupe window, up to the 20-per-load cap) — enough on its own
+          // to trip the client-errors alert — and the catch's render() kept
+          // the panel re-rendering in a loop. A reload retries.
+          if (!this.gisFailed) {
+            renderGoogleButton(gis, (credential) => void this.signIn(() => this.account.signInWithGoogle(credential), 'web_google')).catch((e) => {
+              this.gisFailed = true;
+              reportError('auth', e, { source: 'web_google:gis_load' });
+              this.error = 'Google sign-in could not load. Check your connection.';
+              this.render();
+            });
+          } else {
+            // The button stays unattempted, so say why it is missing — the
+            // error banner may have been cleared since (e.g. after signing
+            // in with Apple and back out).
+            const fail = document.createElement('div');
+            fail.className = 'status';
+            fail.textContent = 'Google sign-in could not load. Check your connection.';
+            buttons.appendChild(fail);
+          }
         }
         if (appleSignInAvailable()) {
           const appleBtn = document.createElement('button');
@@ -1165,17 +1184,27 @@ export class AccountPanel {
         const gis = document.createElement('div');
         gis.className = 'gis';
         wrap.appendChild(gis);
-        renderGoogleButton(gis, (credential) =>
-          void this.guard(async () => {
-            await this.account.attachIdentity('google', credential);
-            await refresh();
-          }),
-        ).catch(() => {
+        // As on the sign-in screen, don't re-attempt after a failed load
+        // this page load (loadGis() caches the rejection).
+        const showGisFailed = () => {
           const fail = document.createElement('div');
           fail.className = 'status';
           fail.textContent = 'Google sign-in could not load. Check your connection.';
           wrap.appendChild(fail);
-        });
+        };
+        if (this.gisFailed) {
+          showGisFailed();
+        } else {
+          renderGoogleButton(gis, (credential) =>
+            void this.guard(async () => {
+              await this.account.attachIdentity('google', credential);
+              await refresh();
+            }),
+          ).catch(() => {
+            this.gisFailed = true;
+            showGisFailed();
+          });
+        }
       }
       if (!offered && !googleOffered && linked.length > 0) {
         // nothing left to offer on this device
