@@ -907,8 +907,7 @@ export class AccountPanel {
           // instantly and re-reported the same client error (one per 10s
           // dedupe window, up to the 20-per-load cap) — enough on its own
           // to trip the client-errors alert — and the catch's render() kept
-          // the panel re-rendering in a loop. The error banner above still
-          // tells the player, and a reload retries.
+          // the panel re-rendering in a loop. A reload retries.
           if (!this.gisFailed) {
             renderGoogleButton(gis, (credential) => void this.signIn(() => this.account.signInWithGoogle(credential), 'web_google')).catch((e) => {
               this.gisFailed = true;
@@ -916,6 +915,14 @@ export class AccountPanel {
               this.error = 'Google sign-in could not load. Check your connection.';
               this.render();
             });
+          } else {
+            // The button stays unattempted, so say why it is missing — the
+            // error banner may have been cleared since (e.g. after signing
+            // in with Apple and back out).
+            const fail = document.createElement('div');
+            fail.className = 'status';
+            fail.textContent = 'Google sign-in could not load. Check your connection.';
+            buttons.appendChild(fail);
           }
         }
         if (appleSignInAvailable()) {
@@ -1177,17 +1184,27 @@ export class AccountPanel {
         const gis = document.createElement('div');
         gis.className = 'gis';
         wrap.appendChild(gis);
-        renderGoogleButton(gis, (credential) =>
-          void this.guard(async () => {
-            await this.account.attachIdentity('google', credential);
-            await refresh();
-          }),
-        ).catch(() => {
+        // As on the sign-in screen, don't re-attempt after a failed load
+        // this page load (loadGis() caches the rejection).
+        const showGisFailed = () => {
           const fail = document.createElement('div');
           fail.className = 'status';
           fail.textContent = 'Google sign-in could not load. Check your connection.';
           wrap.appendChild(fail);
-        });
+        };
+        if (this.gisFailed) {
+          showGisFailed();
+        } else {
+          renderGoogleButton(gis, (credential) =>
+            void this.guard(async () => {
+              await this.account.attachIdentity('google', credential);
+              await refresh();
+            }),
+          ).catch(() => {
+            this.gisFailed = true;
+            showGisFailed();
+          });
+        }
       }
       if (!offered && !googleOffered && linked.length > 0) {
         // nothing left to offer on this device
