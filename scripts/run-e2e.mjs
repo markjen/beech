@@ -22,6 +22,7 @@ const ALL = [
   'live-e2e',
   'copy-e2e',
   'push-e2e',
+  'guide-notify-e2e',
   'piers-e2e',
   'sections-e2e',
   'sand-rows-e2e',
