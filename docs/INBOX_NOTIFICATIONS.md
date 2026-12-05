@@ -314,8 +314,8 @@ PROJECT=beech-prod; REGION=us-central1
 RUN_SA=beech-run@$PROJECT.iam.gserviceaccount.com
 ```
 
-**A. Web push — live 2026-12-05** (secret `beech-vapid-private-key` in
-beech-prod, readable by `beech-run`; variables `VAPID_PUBLIC_KEY` and
+**A. Web push — wired 2026-12-05** (takes effect on the next deploy — this
+merge triggers it; secret `beech-vapid-private-key` in beech-prod, readable by
 `VAPID_SUBJECT=mailto:hello@beech.games`; the once-a-minute tick from
 step 4 was already running). Mobile web players can subscribe from the
 onboarding guide's `notify` step; on iPhone this needs the site on the
