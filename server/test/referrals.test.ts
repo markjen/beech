@@ -129,6 +129,29 @@ describe('the beach guide', () => {
     const gifts = GUIDE_STEPS.map((s) => s.gift).filter((g): g is string => !!g);
     expect((await rewards(a.user.id)).sort()).toEqual([...gifts, GUIDE_BONUS].sort());
   });
+
+  it('does not count the Discord step toward the bonus', async () => {
+    const a = await signIn();
+    const b = await signIn();
+    // the server-checked game steps need their setup first, as in the test above
+    await req('/pulls/daily', { method: 'POST' }, a.token);
+    await req(`/favorites/${b.code}`, { method: 'PUT' }, a.token);
+    await req('/pulls/vending', { method: 'POST' }, a.token);
+    await checkpoint(a.user.id, 'named');
+    // joining the Discord first must not stand in for a game step:
+    // discord + 11 game steps is still one short of the bonus
+    const d = await step(a.token, 'discord');
+    expect(d.status).toBe(200);
+    for (const id of BONUS_STEPS.slice(0, -1)) {
+      const r = (await (await step(a.token, id)).json()) as { bonus: string | null };
+      expect(r.bonus).toBeNull();
+    }
+    // the last game step completes the set and earns the bonus
+    const last = (await (await step(a.token, BONUS_STEPS[BONUS_STEPS.length - 1])).json()) as {
+      bonus: string | null;
+    };
+    expect(last.bonus).toBe(GUIDE_BONUS);
+  });
 });
 
 describe('invites', () => {

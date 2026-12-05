@@ -47,7 +47,7 @@ export const GUIDE_BONUS = 'starfish';
 /** the steps the bonus needs: the ones that teach the game, not the social ones */
 export const BONUS_STEPS = GUIDE_STEPS.filter((s) => s.id !== 'invite' && s.id !== 'discord').map((s) => s.id);
 
-/** guide steps (not counting `invite`) a friend must do to count as settled in */
+/** guide steps (not counting `invite` or `discord`) a friend must do to count as settled in */
 export const SETTLE_STEPS = 3;
 /** what a friend gets the moment they join through an invite (kept for old app versions' start screen) */
 export const WELCOME_GIFT = 'parasol';
