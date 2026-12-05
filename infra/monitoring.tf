@@ -664,13 +664,13 @@ resource "google_monitoring_alert_policy" "latency" {
   combiner              = "OR"
   notification_channels = [google_monitoring_notification_channel.email.id]
   documentation {
-    content   = "p95 request latency is over 1s for 5 minutes. Check the dashboard's latency chart by route, then Cloud SQL CPU — slow queries show up as jsonPayload.event=\"db_slow_query\" in the logs."
+    content   = "p95 request latency is over 1s for 5 minutes, over the stdout request logs. The filter pins metric.label.log to stdout: the server writes error requests (5xx) to stderr, so the stderr series holds only a handful of slow error lines — one 8s /api/weather 503 left its p95 incident open for days, with no further stderr points to clear it. Slow error responses are covered by the 5xx alert instead. Check the dashboard's latency chart by route, then Cloud SQL CPU — slow queries show up as jsonPayload.event=\"db_slow_query\" in the logs."
     mime_type = "text/markdown"
   }
   conditions {
     display_name = "p95 latency over 1s for 5 minutes"
     condition_threshold {
-      filter          = "metric.type=\"logging.googleapis.com/user/beech_http_latency\" AND resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"beech\""
+      filter          = "metric.type=\"logging.googleapis.com/user/beech_http_latency\" AND resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"beech\" AND metric.label.log=\"run.googleapis.com/stdout\""
       duration        = "300s"
       comparison      = "COMPARISON_GT"
       threshold_value = 1000
