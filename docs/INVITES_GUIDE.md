@@ -2,6 +2,12 @@
 
 Status: **built** (2026-11-23; updated 2026-11-24, 2026-11-26, 2026-12-05). Viral sharing that also teaches the game.
 
+**Updated 2026-12-05:** the guide also asks about notifications — "Turn on
+notifications" sits between the invite and Discord steps, with a "turn on"
+and a "skip"; either marks it done, and it doesn't count toward the
+Starfish bonus or settling in. The guide's first step shows for signed-out
+players too, with a sign-in button on the steps that need an account.
+
 **Updated 2026-11-26 (owner): invites give beech bucks, and live on
 beechshore.** A friend who makes an account through your link gets **bb 50**
 at once, and you get **bb 50** too, at the same moment, for your first 10
@@ -27,7 +33,7 @@ Two features that feed each other:
 
 1. **The beach guide**: a short checklist that teaches each mechanic by
    doing it once (dig, build, undo, put something down, sit on the beach,
-   the claw machine, visit, star, invite, join the Discord). Each step gives a small gift.
+   the claw machine, visit, star, invite, turn on notifications, join the Discord). Each step gives a small gift.
 2. **Invites**: your own invite link. A friend who joins through it gets a
    welcome gift at once; you get a reward once they've **settled in** (done
    three steps of the guide). Rewards climb a ladder, with an extra beach at
@@ -36,9 +42,12 @@ Two features that feed each other:
 The guide's last steps walk you to other players: "invite a friend" shares
 your link, and "Join the Discord" brings you to the community — the last
 step, after the invite, so everyone who learns the game is walked to the
-invite at the moment they like it most, and then to the Discord. Joining
-needs no account (the app marks it when you tap the link), and it doesn't
-count toward the Starfish bonus or toward settling in: those are for
+invite at the moment they like it most, and then to the Discord. Between
+them, "Turn on notifications" offers to tell you when someone leaves you
+something, with a "skip" if you'd rather not — skipping is a real choice,
+not a dead end: the step is done either way. Joining needs no account (the
+app marks it when you tap the link), and neither notifications nor Discord
+counts toward the Starfish bonus or toward settling in: those are for
 learning the game. And every invited friend is walked through the guide, which is what earns the inviter's reward.
 
 ## Why items, not store credit (until 2026-11-26)
@@ -70,9 +79,10 @@ placed, gifted and kept like anything else.
 | `star` | stars | Tap ☆ on a beach you like. | Conch | **server** (a star exists) |
 | `checkpoint` | checkpoints | Manage → Beaches → save a checkpoint. | Sand dollar | **server** (a named checkpoint of your own beach or an import; not a copy, an automatic one or "Before the tide") |
 | `invite` | invites | Share your invite link. You each get a gift. | (the invite ladder) | **server** (a friend joined) |
+| `notify` | notifications | Tap “turn on” in the guide, or “skip” to leave them off. | Conch | app |
 | `discord` | the Discord | Join the beech Discord to talk with other players and the beech team. | Conch | app |
 
-Finishing all but `invite` and `discord` (twelve steps) earns a **Starfish** as well.
+Finishing all but `invite`, `notify` and `discord` (twelve steps) earns a **Starfish** as well.
 
 - Steps are done **once per account**. `POST /api/guide/:step` inserts a
   row (`guide_steps`, primary key `(user_id, step)`) and grants the gift in
@@ -84,7 +94,7 @@ Finishing all but `invite` and `discord` (twelve steps) earns a **Starfish** as 
   the eight app-checked steps that don't need a server, no gifts, progress in
   `localStorage`. With accounts, steps done before signing in are kept on
   the device and sent after sign-in, so they still earn their gifts.
-- The guide button (a compass) shows progress (`3/14`), and a small coach
+- The guide button (a compass) shows progress (`3/15`), and a small coach
   chip above the tools shows the next step with its hint. The chip can be
   dismissed ("hide the tips"); the button stays. `?nointro` and `?smoke`
   (the test scripts) leave the coach card out, like the start screen, so it
@@ -92,7 +102,14 @@ Finishing all but `invite` and `discord` (twelve steps) earns a **Starfish** as 
   sits above the start screen (hud.css), so a player who shows up signed
   out sees the first step at once, before the title card is dismissed; the
   steps that need an account show a **sign in** button in the guide instead
-  of a note, which opens the sign-in.
+  of a note, which opens the sign-in. The notifications step shows
+  **turn on** and **skip** instead: turning them on marks it done, and so
+  does skipping, so a player who doesn't want notifications is never stuck
+  on it; where this device can't be reached at all, or notifications are
+  off in the device's settings, the row says so and only offers the skip.
+  Notifications already on (Settings, or the inbox's one-time question) mark
+  the step done on their own, the next time the guide opens or the player
+  signs in.
 
 ## Invites
 

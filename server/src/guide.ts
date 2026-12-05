@@ -397,7 +397,7 @@ ${catalogSection(now, foundBy)}
 <table><thead><tr><th>Step</th><th>How</th><th>Gift</th></tr></thead><tbody>
 ${GUIDE_STEPS.map((st) => `<tr><td>${esc(st.title)}</td><td>${esc(st.how)}</td><td>${st.gift ? esc(displayName(st.gift)) : st.id === 'claw' ? 'the claw’s own prize' : st.id === 'invite' ? 'see <a href="#invites">invites</a>' : ''}</td></tr>`).join('')}
 </tbody></table>
-<p>Do the first ${BONUS_STEPS.length} — the ones that teach the game — and you also get ${aName(GUIDE_BONUS)}. Without signing in, the steps that need an account (the machines, visiting, stars and invites) wait, and steps you do before signing in still count, with their gifts, once you sign in.</p>
+<p>Do the first ${BONUS_STEPS.length} — the ones that teach the game — and you also get ${aName(GUIDE_BONUS)}. Without signing in, the steps that need an account (the machines, visiting, stars, invites and notifications) wait, and steps you do before signing in still count, with their gifts, once you sign in.</p>
 
 <h2 id="invites">Invites</h2>
 <p>Your invite link is on <a href="https://beechshore.com/account#invite">your account page on beechshore</a>: Manage → <b>Beaches</b> → “invite friends”, or the last step of the beach guide, opens it. Share or copy it from there. A link to your beach (from “share”) works as an invite too.</p>

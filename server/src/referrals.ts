@@ -37,17 +37,18 @@ export const GUIDE_STEPS: GuideStepDef[] = [
   { id: 'star', title: 'Star a beach you like', how: 'Tap ☆ on someone’s beach to star it.', gift: 'conch', serverChecked: true },
   { id: 'checkpoint', title: 'Save a checkpoint', how: 'Open Manage → Beaches, pick a beach and save a checkpoint of it. It keeps a copy you can go back to.', gift: 'sanddollar', serverChecked: true },
   { id: 'invite', title: 'Invite a friend', how: 'Share your invite link from your account page on beechshore. When your friend makes an account, you both get 50 beech bucks.', gift: null, serverChecked: true }, // the invite ladder is the reward
+  { id: 'notify', title: 'Turn on notifications', how: 'In the beach guide, tap “turn on” to hear when someone leaves you something — or “skip” to leave notifications off. You can turn them on later under Manage → Settings.', gift: 'conch', serverChecked: false }, // offered, with a skip; the app marks it when you turn them on or skip
   { id: 'discord', title: 'Join the Discord', how: 'Join the beech Discord to talk with other players and the beech team — feedback, bug reports and ideas are welcome there.', gift: 'conch', serverChecked: false }, // joining needs no account; the app marks it when you tap the link
 ];
 
 export const guideStep = (id: string): GuideStepDef | undefined => GUIDE_STEPS.find((s) => s.id === id);
 
-/** finishing every step but `invite` and `discord` also gives this */
+/** finishing every step but `invite`, `notify` and `discord` also gives this */
 export const GUIDE_BONUS = 'starfish';
 /** the steps the bonus needs: the ones that teach the game, not the social ones */
-export const BONUS_STEPS = GUIDE_STEPS.filter((s) => s.id !== 'invite' && s.id !== 'discord').map((s) => s.id);
+export const BONUS_STEPS = GUIDE_STEPS.filter((s) => s.id !== 'invite' && s.id !== 'discord' && s.id !== 'notify').map((s) => s.id);
 
-/** guide steps (not counting `invite` or `discord`) a friend must do to count as settled in */
+/** guide steps (not counting `invite`, `notify` or `discord`) a friend must do to count as settled in */
 export const SETTLE_STEPS = 3;
 /** what a friend gets the moment they join through an invite (kept for old app versions' start screen) */
 export const WELCOME_GIFT = 'parasol';

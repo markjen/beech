@@ -4213,6 +4213,15 @@ async function boot() {
       };
       const notifier = new Notifier(acct, openInbox);
       const notifyRows = new NotifySettings(notifier, () => !!acct.user);
+      // the beach guide offers notifications as a step (docs/INVITES_GUIDE.md):
+      // turn them on there, or skip — and a step already on marks itself done
+      guideHost.notifications = {
+        channel: () => notifier.channel(),
+        on: () => notifier.on,
+        blocked: () => notifier.blocked(),
+        enable: () => notifier.enable(),
+      };
+      void guide.refreshNotify();
       sheet.accountSlot.after(notifyRows.el);
       steamBridge()?.onNotifyClick?.(openInbox);
       navigator.serviceWorker?.addEventListener('message', (e: MessageEvent) => {
@@ -4226,7 +4235,10 @@ async function boot() {
         if (!notifier.shouldAsk() || !(await notifier.channel())) return;
         notifier.markAsked();
         setTimeout(
-          () => showActionToast(uiRoot, 'Want to know when someone leaves you something?', 'yes', () => void notifier.enable().then(() => notifyRows.render()), 15000),
+          () => showActionToast(uiRoot, 'Want to know when someone leaves you something?', 'yes', () => void notifier.enable().then(() => {
+            notifyRows.render();
+            void guide.refreshNotify();
+          }), 15000),
           ANNOUNCE_MS + 500,
         );
       };

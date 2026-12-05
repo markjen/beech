@@ -11,6 +11,7 @@
 
 import type { GuideStepResult } from '../net/account';
 import { registerNavLayer } from '../input/focusNav';
+import type { NotifyChannel } from '../platform/notify';
 import { steamBridge } from '../platform/runtime';
 import { DISCORD_INVITE_URL } from '../../server/src/community';
 import { guideStepById, guideSteps, nextStep, progress, type GuideStep, type GuideStepId } from '../world/guide';
@@ -28,6 +29,17 @@ export interface GuideHost {
   /** tell the server a step is done (throws when it can't see it yet) */
   complete(step: GuideStepId): Promise<GuideStepResult>;
   openInvite(): void;
+  /** notifications on this device (absent: the sandbox, or the account layer hasn't loaded them yet) */
+  notifications?: {
+    /** how this device can be reached, or null when it can't */
+    channel(): Promise<NotifyChannel | null>;
+    /** this device's switch */
+    on(): boolean;
+    /** the OS said no: the switch can't turn it on (the device's settings can) */
+    blocked(): Promise<boolean>;
+    /** turn this device on: false when it didn't happen */
+    enable(): Promise<boolean>;
+  };
   /** a short note over the beach */
   toast(text: string): void;
   /** the bag changed (a gift arrived) */
@@ -78,6 +90,7 @@ const DONE_LINE: Record<GuideStepId, string> = {
   checkpoint: 'Checkpoint saved.',
   invite: 'A friend joined!',
   discord: 'Joined the Discord!',
+  notify: 'Notifications on!',
 };
 
 const article = (name: string) => (/^[aeiou]/i.test(name) ? 'An' : 'A');
@@ -96,6 +109,9 @@ export class BeachGuide {
   private sending = new Set<string>();
   private justDone: string | null = null;
   private justTimer = 0;
+  /** notifications on this device: unknown until checked (on open, or sign-in) */
+  private notifyState: 'unknown' | 'on' | 'off' | 'blocked' | 'unavailable' = 'unknown';
+  private notifyChecking = false;
 
   constructor(
     parent: HTMLElement,
@@ -214,20 +230,62 @@ export class BeachGuide {
       this.host.toast(`Your guide steps are saved: ${gifts === 1 ? 'a gift is' : `${gifts} gifts are`} in your bag.`);
     }
     this.render();
+    void this.refreshNotify();
   }
 
   /** Signed out: forget the server's list (this device's own steps stay). */
   signedOut(): void {
     this.server.clear();
+    this.notifyState = 'unknown';
     this.render();
   }
 
-  private async send(step: GuideStep): Promise<void> {
+  /**
+   * Whether this device can do notifications, and mark the step done when
+   * they're already on (Settings, or the inbox ask): the player has done
+   * the step, just not from the guide. Runs on open and sign-in; the
+   * guide's own buttons re-check after a tap.
+   */
+  async refreshNotify(): Promise<void> {
+    const n = this.host.notifications;
+    if (!n || this.notifyChecking || !this.host.signedIn()) return;
+    if (this.done.has('notify')) {
+      this.notifyState = 'on';
+      return;
+    }
+    this.notifyChecking = true;
+    try {
+      if (n.on()) {
+        this.notifyState = 'on';
+        this.mark('notify');
+        return;
+      }
+      const ch = await n.channel();
+      if (!ch) this.notifyState = 'unavailable';
+      else if (await n.blocked()) this.notifyState = 'blocked';
+      else this.notifyState = 'off';
+    } catch {
+      this.notifyState = 'unavailable';
+    } finally {
+      this.notifyChecking = false;
+      this.render();
+    }
+  }
+
+  /** Skip a step that offers it: done, without doing it (the small gift stands, like the Discord tap). */
+  skip(id: GuideStepId, line: string): void {
+    if (this.done.has(id) || this.sending.has(id)) return;
+    const step = guideStepById(id);
+    if (!step || !this.host.signedIn()) return;
+    void this.send(step, line);
+  }
+
+  private async send(step: GuideStep, line?: string): Promise<void> {
     this.sending.add(step.id);
     try {
       const r = await this.host.complete(step.id);
       this.server.add(step.id);
-      if (r.new) this.celebrate(step, r.gift, r.bonus);
+      if (r.new) this.celebrate(step, r.gift, r.bonus, line);
       if (r.gift || r.bonus) this.host.gifted();
     } catch {
       // a server-checked step the server can't see yet, or offline: an
@@ -235,7 +293,7 @@ export class BeachGuide {
       if (!SERVER_CHECKED.has(step.id) && !this.stored.local.includes(step.id)) {
         this.stored.local.push(step.id);
         save(this.stored);
-        this.celebrate(step, null, null);
+        this.celebrate(step, null, null, line);
       }
     } finally {
       this.sending.delete(step.id);
@@ -243,8 +301,8 @@ export class BeachGuide {
     }
   }
 
-  private celebrate(step: GuideStep, gift: string | null, bonus: string | null): void {
-    let text = DONE_LINE[step.id];
+  private celebrate(step: GuideStep, gift: string | null, bonus: string | null, line: string = DONE_LINE[step.id]): void {
+    let text = line;
     if (gift) text += ` ${article(prizeName(gift))} ${prizeName(gift).toLowerCase()} is in your bag.`;
     if (bonus) text += ` You finished the guide: ${article(prizeName(bonus)).toLowerCase()} ${prizeName(bonus).toLowerCase()} too!`;
     this.justDone = text;
@@ -254,6 +312,32 @@ export class BeachGuide {
       this.renderCoach();
     }, 3500);
     this.render();
+  }
+
+  /** The skip button for a step that offers one: the lighter choice next to the step's own button. */
+  private skipButton(): HTMLButtonElement {
+    const skip = document.createElement('button');
+    skip.type = 'button';
+    skip.className = 'action board-visit guide-skip';
+    skip.dataset.act = 'notify-skip';
+    skip.textContent = 'skip';
+    skip.addEventListener('click', () => this.skip('notify', 'Skipped — turn notifications on later in Settings.'));
+    return skip;
+  }
+
+  /** Turn notifications on from the guide: the step is done when it works. */
+  private async enableNotify(button: HTMLButtonElement): Promise<void> {
+    const n = this.host.notifications;
+    if (!n) return;
+    button.disabled = true;
+    const ok = await n.enable();
+    if (ok) {
+      this.mark('notify');
+    } else {
+      this.host.toast('Couldn’t turn notifications on — try again, or skip this step.');
+      await this.refreshNotify();
+      this.render(); // refreshNotify renders too, unless a check was already in flight
+    }
   }
 
   setHidden(hidden: boolean): void {
@@ -331,6 +415,29 @@ export class BeachGuide {
         signIn.textContent = 'sign in';
         signIn.addEventListener('click', () => this.host.signIn());
         li.appendChild(signIn);
+      } else if (s.id === 'notify') {
+        // turn them on, or skip — skipping is a real choice, not a dead
+        // end, and the step is done either way. Where this device can't
+        // be reached at all, or the OS said no, the button would be a
+        // dead end, so the row says so and only offers the skip.
+        const n = this.host.notifications;
+        if (!n || this.notifyState === 'unavailable' || this.notifyState === 'blocked') {
+          const note = document.createElement('small');
+          note.className = 'guide-note';
+          note.textContent = this.notifyState === 'blocked' ? 'off in this device’s settings' : 'not on this device';
+          li.appendChild(note);
+          li.appendChild(this.skipButton());
+        } else if (!n.on()) {
+          const go = document.createElement('button');
+          go.type = 'button';
+          go.className = 'action board-visit';
+          go.dataset.act = 'notify-on';
+          go.textContent = 'turn on';
+          go.addEventListener('click', () => void this.enableNotify(go));
+          li.appendChild(go);
+          li.appendChild(this.skipButton());
+        }
+        // already on: the step marks itself done on open, so nothing to tap
       } else if (gift && !isDone) {
         const note = document.createElement('small');
         note.className = 'guide-gift';

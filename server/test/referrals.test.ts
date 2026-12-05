@@ -106,7 +106,7 @@ describe('the beach guide', () => {
     expect(((await cp.json()) as { gift: string }).gift).toBe('sanddollar');
   });
 
-  it('gives the bonus once every game step is done (invite and discord aside)', async () => {
+  it('gives the bonus once every game step is done (invite, notify and discord aside)', async () => {
     const a = await signIn();
     const b = await signIn();
     await req('/pulls/daily', { method: 'POST' }, a.token);
@@ -124,6 +124,10 @@ describe('the beach guide', () => {
     const d = await step(a.token, 'discord');
     expect(d.status).toBe(200);
     expect(await d.json()).toEqual({ step: 'discord', new: true, gift: 'conch', bonus: null });
+    // turning notifications on (or skipping) after the bonus: its own gift, no second bonus
+    const n = await step(a.token, 'notify');
+    expect(n.status).toBe(200);
+    expect(await n.json()).toEqual({ step: 'notify', new: true, gift: 'conch', bonus: null });
     // again: no second bonus
     expect(((await (await step(a.token, 'dig')).json()) as { bonus: string | null }).bonus).toBeNull();
     const gifts = GUIDE_STEPS.map((s) => s.gift).filter((g): g is string => !!g);
