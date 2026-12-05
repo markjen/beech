@@ -314,7 +314,12 @@ PROJECT=beech-prod; REGION=us-central1
 RUN_SA=beech-run@$PROJECT.iam.gserviceaccount.com
 ```
 
-**A. Web push**
+**A. Web push — live 2026-12-05** (secret `beech-vapid-private-key` in
+beech-prod, readable by `beech-run`; variables `VAPID_PUBLIC_KEY` and
+`VAPID_SUBJECT=mailto:hello@beech.games`; the once-a-minute tick from
+step 4 was already running). Mobile web players can subscribe from the
+onboarding guide's `notify` step; on iPhone this needs the site on the
+Home Screen (iOS 16.4 and later).
 
 1. Make the key pair (on your machine, not in the repo):
    ```bash
@@ -352,9 +357,6 @@ RUN_SA=beech-run@$PROJECT.iam.gserviceaccount.com
    Then the variables `PUSH_TICK_SERVICE_ACCOUNT` = `$SCHED_SA` and
    `PUSH_TICK_AUDIENCE` = `$URL/api/push/tick`. Until the next deploy the
    job gets 404s; that's fine.
-
-Note: on iPhone, web push only works once the site is **added to the Home
-Screen** (iOS 16.4 and later). The store apps use native push (B, C).
 
 **B. iOS app (APNs, no Firebase)**
 
