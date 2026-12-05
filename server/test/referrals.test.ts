@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { type Db } from '../src/db.js';
-import { CLAIM_WINDOW_MS, GUIDE_BONUS, GUIDE_STEPS, INVITE_BONUS, REWARD_CAP, SETTLE_STEPS, ladderReward } from '../src/referrals.js';
+import { BONUS_STEPS, CLAIM_WINDOW_MS, GUIDE_BONUS, GUIDE_STEPS, INVITE_BONUS, REWARD_CAP, SETTLE_STEPS, ladderReward } from '../src/referrals.js';
 import { openTestDb } from './testDb.js';
 
 let db: Db;
@@ -106,25 +106,51 @@ describe('the beach guide', () => {
     expect(((await cp.json()) as { gift: string }).gift).toBe('sanddollar');
   });
 
-  it('gives the bonus once every step but invite is done', async () => {
+  it('gives the bonus once every game step is done (invite and discord aside)', async () => {
     const a = await signIn();
     const b = await signIn();
     await req('/pulls/daily', { method: 'POST' }, a.token);
     await req(`/favorites/${b.code}`, { method: 'PUT' }, a.token);
     await req('/pulls/vending', { method: 'POST' }, a.token);
     await checkpoint(a.user.id, 'named');
-    const order = GUIDE_STEPS.filter((s) => s.id !== 'invite').map((s) => s.id);
     let bonus: string | null = null;
-    for (const [i, id] of order.entries()) {
+    for (const [i, id] of BONUS_STEPS.entries()) {
       const r = (await (await step(a.token, id)).json()) as { bonus: string | null };
-      if (i < order.length - 1) expect(r.bonus).toBeNull();
+      if (i < BONUS_STEPS.length - 1) expect(r.bonus).toBeNull();
       else bonus = r.bonus;
     }
     expect(bonus).toBe(GUIDE_BONUS);
+    // joining the Discord after the bonus: its own gift, no second bonus
+    const d = await step(a.token, 'discord');
+    expect(d.status).toBe(200);
+    expect(await d.json()).toEqual({ step: 'discord', new: true, gift: 'conch', bonus: null });
     // again: no second bonus
     expect(((await (await step(a.token, 'dig')).json()) as { bonus: string | null }).bonus).toBeNull();
     const gifts = GUIDE_STEPS.map((s) => s.gift).filter((g): g is string => !!g);
     expect((await rewards(a.user.id)).sort()).toEqual([...gifts, GUIDE_BONUS].sort());
+  });
+
+  it('does not count the Discord step toward the bonus', async () => {
+    const a = await signIn();
+    const b = await signIn();
+    // the server-checked game steps need their setup first, as in the test above
+    await req('/pulls/daily', { method: 'POST' }, a.token);
+    await req(`/favorites/${b.code}`, { method: 'PUT' }, a.token);
+    await req('/pulls/vending', { method: 'POST' }, a.token);
+    await checkpoint(a.user.id, 'named');
+    // joining the Discord first must not stand in for a game step:
+    // discord + 11 game steps is still one short of the bonus
+    const d = await step(a.token, 'discord');
+    expect(d.status).toBe(200);
+    for (const id of BONUS_STEPS.slice(0, -1)) {
+      const r = (await (await step(a.token, id)).json()) as { bonus: string | null };
+      expect(r.bonus).toBeNull();
+    }
+    // the last game step completes the set and earns the bonus
+    const last = (await (await step(a.token, BONUS_STEPS[BONUS_STEPS.length - 1])).json()) as {
+      bonus: string | null;
+    };
+    expect(last.bonus).toBe(GUIDE_BONUS);
   });
 });
 

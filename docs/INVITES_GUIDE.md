@@ -1,6 +1,6 @@
 # Invites and the beach guide
 
-Status: **built** (2026-11-23; updated 2026-11-24, 2026-11-26). Viral sharing that also teaches the game.
+Status: **built** (2026-11-23; updated 2026-11-24, 2026-11-26, 2026-12-05). Viral sharing that also teaches the game.
 
 **Updated 2026-11-26 (owner): invites give beech bucks, and live on
 beechshore.** A friend who makes an account through your link gets **bb 50**
@@ -27,15 +27,19 @@ Two features that feed each other:
 
 1. **The beach guide**: a short checklist that teaches each mechanic by
    doing it once (dig, build, undo, put something down, sit on the beach,
-   the claw machine, visit, star, invite). Each step gives a small gift.
+   the claw machine, visit, star, invite, join the Discord). Each step gives a small gift.
 2. **Invites**: your own invite link. A friend who joins through it gets a
    welcome gift at once; you get a reward once they've **settled in** (done
    three steps of the guide). Rewards climb a ladder, with an extra beach at
    three friends.
 
-The guide's last step is "invite a friend", so everyone who learns the game
-is walked to the invite at the moment they like it most. And every invited
-friend is walked through the guide, which is what earns the inviter's reward.
+The guide's last steps walk you to other players: "invite a friend" shares
+your link, and "Join the Discord" brings you to the community — the last
+step, after the invite, so everyone who learns the game is walked to the
+invite at the moment they like it most, and then to the Discord. Joining
+needs no account (the app marks it when you tap the link), and it doesn't
+count toward the Starfish bonus or toward settling in: those are for
+learning the game. And every invited friend is walked through the guide, which is what earns the inviter's reward.
 
 ## Why items, not store credit (until 2026-11-26)
 
@@ -66,8 +70,9 @@ placed, gifted and kept like anything else.
 | `star` | stars | Tap ☆ on a beach you like. | Conch | **server** (a star exists) |
 | `checkpoint` | checkpoints | Manage → Beaches → save a checkpoint. | Sand dollar | **server** (a named checkpoint of your own beach or an import; not a copy, an automatic one or "Before the tide") |
 | `invite` | invites | Share your invite link. You each get a gift. | (the invite ladder) | **server** (a friend joined) |
+| `discord` | the Discord | Join the beech Discord to talk with other players and the beech team. | Conch | app |
 
-Finishing all but `invite` (twelve steps) earns a **Starfish** as well.
+Finishing all but `invite` and `discord` (twelve steps) earns a **Starfish** as well.
 
 - Steps are done **once per account**. `POST /api/guide/:step` inserts a
   row (`guide_steps`, primary key `(user_id, step)`) and grants the gift in
@@ -76,14 +81,18 @@ Finishing all but `invite` (twelve steps) earns a **Starfish** as well.
 - App-checked steps trust the app. That's fine: the gifts are commons, each
   is once per account, and an account needs a Google or Apple sign-in.
 - The **sandbox build** (no accounts) runs the guide locally for teaching:
-  the seven app-checked steps that don't need a server, no gifts, progress in
+  the eight app-checked steps that don't need a server, no gifts, progress in
   `localStorage`. With accounts, steps done before signing in are kept on
   the device and sent after sign-in, so they still earn their gifts.
-- The guide button (a compass) shows progress (`3/13`), and a small coach
+- The guide button (a compass) shows progress (`3/14`), and a small coach
   chip above the tools shows the next step with its hint. The chip can be
   dismissed ("hide the tips"); the button stays. `?nointro` and `?smoke`
   (the test scripts) leave the coach card out, like the start screen, so it
-  can't sit under a scripted tap; the guide still records steps.
+  can't sit under a scripted tap; the guide still records steps. The chip
+  sits above the start screen (hud.css), so a player who shows up signed
+  out sees the first step at once, before the title card is dismissed; the
+  steps that need an account show a **sign in** button in the guide instead
+  of a note, which opens the sign-in.
 
 ## Invites
 
