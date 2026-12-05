@@ -40,7 +40,7 @@ export const GUIDE: GuideStep[] = [
   { id: 'discord', icon: 'mail', title: 'Join the Discord', needsAccount: false, gift: 'conch' },
 ];
 
-/** finishing every step but `invite` and `discord` also gives this */
+/** finishing every step but `invite`, `notify` and `discord` also gives this */
 export const GUIDE_BONUS = 'starfish';
 
 export const guideStepById = (id: string): GuideStep | undefined => GUIDE.find((s) => s.id === id);
