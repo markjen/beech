@@ -24,7 +24,7 @@ import { CHECKPOINTS_PER_BEACH, FREE_ITEMS } from './checkpoints.js';
 import { DIG_METER_PER_FIND_M } from './digFinds.js';
 import { COOLDOWN_MAX_MS, COOLDOWN_MIN_MS, GRAB_CHANCE, POOLS, type Rarity } from './pulls.js';
 import { NOTE_MAX, NOTES_PER_BEACH_DAY, NOTES_PER_HOUR, QUICK_NOTES, RATING_SHOWN_AT, SCREEN_NAME_MAX } from './inbox.js';
-import { CLAIM_WINDOW_MS, GUIDE_BONUS, GUIDE_STEPS, INVITE_BONUS, REWARD_CAP, SETTLE_STEPS, ladder } from './referrals.js';
+import { BONUS_STEPS, CLAIM_WINDOW_MS, GUIDE_BONUS, GUIDE_STEPS, INVITE_BONUS, REWARD_CAP, SETTLE_STEPS, ladder } from './referrals.js';
 import { RELEASE_NOTES } from './releaseNotes.js';
 import { behaviourOfKind, displayName, itemGlows, itemKind, itemRarity, type ItemBehaviour } from './prizeNames.js';
 import { PRODUCTS } from './products.js';
@@ -397,7 +397,7 @@ ${catalogSection(now, foundBy)}
 <table><thead><tr><th>Step</th><th>How</th><th>Gift</th></tr></thead><tbody>
 ${GUIDE_STEPS.map((st) => `<tr><td>${esc(st.title)}</td><td>${esc(st.how)}</td><td>${st.gift ? esc(displayName(st.gift)) : st.id === 'claw' ? 'the claw’s own prize' : st.id === 'invite' ? 'see <a href="#invites">invites</a>' : ''}</td></tr>`).join('')}
 </tbody></table>
-<p>Do the first ${GUIDE_STEPS.length - 1} and you also get ${aName(GUIDE_BONUS)}. Without signing in, the steps that need an account (the machines, visiting, stars and invites) wait, and steps you do before signing in still count, with their gifts, once you sign in.</p>
+<p>Do the first ${BONUS_STEPS.length} — the ones that teach the game — and you also get ${aName(GUIDE_BONUS)}. Without signing in, the steps that need an account (the machines, visiting, stars and invites) wait, and steps you do before signing in still count, with their gifts, once you sign in.</p>
 
 <h2 id="invites">Invites</h2>
 <p>Your invite link is on <a href="https://beechshore.com/account#invite">your account page on beechshore</a>: Manage → <b>Beaches</b> → “invite friends”, or the last step of the beach guide, opens it. Share or copy it from there. A link to your beach (from “share”) works as an invite too.</p>

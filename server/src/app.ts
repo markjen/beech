@@ -4479,8 +4479,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // Each step is done once: the row and its gift go in one statement, so a
   // retry or a second device can't double a gift. Steps the server can see
   // for itself (a claw go, a star, a friend who joined) are checked here.
-  /** the steps that count toward the bonus and settling in (not `invite`, not the bonus marker) */
-  const COUNTED = `step NOT IN ('invite', 'bonus')`;
+  /** the steps that count toward the bonus and settling in (not `invite`, not `discord`, not the bonus marker) */
+  const COUNTED = `step NOT IN ('invite', 'discord', 'bonus')`;
   const serverCheck: Record<string, (user: string) => Promise<boolean>> = {
     claw: async (u) => (await db.query(`SELECT 1 FROM pulls WHERE user_id = $1 AND pool = 'daily' LIMIT 1`, [u])).length > 0,
     vending: async (u) => (await db.query(`SELECT 1 FROM pulls WHERE user_id = $1 AND pool = 'vending' LIMIT 1`, [u])).length > 0,

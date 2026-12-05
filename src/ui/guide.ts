@@ -11,6 +11,8 @@
 
 import type { GuideStepResult } from '../net/account';
 import { registerNavLayer } from '../input/focusNav';
+import { steamBridge } from '../platform/runtime';
+import { DISCORD_INVITE_URL } from '../../server/src/community';
 import { guideStepById, guideSteps, nextStep, progress, type GuideStep, type GuideStepId } from '../world/guide';
 import { prizeName } from '../world/items';
 import { GUIDE_URL } from '../config';
@@ -75,6 +77,7 @@ const DONE_LINE: Record<GuideStepId, string> = {
   star: 'Starred.',
   checkpoint: 'Checkpoint saved.',
   invite: 'A friend joined!',
+  discord: 'Joined the Discord!',
 };
 
 const article = (name: string) => (/^[aeiou]/i.test(name) ? 'An' : 'A');
@@ -299,11 +302,35 @@ export class BeachGuide {
           else this.host.signIn();
         });
         li.appendChild(go);
+      } else if (s.id === 'discord') {
+        // joining needs no account: the link is the step, and tapping it marks it done
+        const go = document.createElement('a');
+        go.className = 'action board-visit';
+        go.dataset.act = 'discord';
+        go.href = DISCORD_INVITE_URL;
+        go.target = '_blank';
+        go.rel = 'noopener';
+        go.textContent = 'join';
+        go.addEventListener('click', (e) => {
+          const steam = steamBridge();
+          if (steam) {
+            e.preventDefault();
+            steam.openExternal(DISCORD_INVITE_URL);
+          }
+          this.close();
+          this.mark('discord');
+        });
+        li.appendChild(go);
       } else if (s.needsAccount && !signedIn) {
-        const note = document.createElement('small');
-        note.className = 'guide-gift';
-        note.textContent = 'sign in';
-        li.appendChild(note);
+        // a link to log in, on the step that needs it — the guide is where a
+        // signed-out player meets the account steps
+        const signIn = document.createElement('button');
+        signIn.type = 'button';
+        signIn.className = 'action board-visit';
+        signIn.dataset.act = 'guide-sign-in';
+        signIn.textContent = 'sign in';
+        signIn.addEventListener('click', () => this.host.signIn());
+        li.appendChild(signIn);
       } else if (gift && !isDone) {
         const note = document.createElement('small');
         note.className = 'guide-gift';

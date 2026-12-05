@@ -5,6 +5,11 @@
   pointer-events: none;
   --pad: 18px;
   --sign-in-space: 0px;
+  /* Above the start screen (z-index 5) so the guide coach — step 1 of the
+     onboarding guide — is visible and tappable on arrival, even signed out
+     (a z-index on the coach alone does not work: its stacking is scoped
+     inside .hud). Still below the boards and sheets (20). */
+  z-index: 6;
 }
 
 .hud.has-sign-in {

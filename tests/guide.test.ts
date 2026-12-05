@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GUIDE_BONUS as SERVER_BONUS, GUIDE_STEPS, WELCOME_GIFT, ladder, ladderReward, REWARD_CAP } from '../server/src/referrals';
+import { BONUS_STEPS, GUIDE_BONUS as SERVER_BONUS, GUIDE_STEPS, WELCOME_GIFT, ladder, ladderReward, REWARD_CAP } from '../server/src/referrals';
 import { GUIDE, GUIDE_BONUS, guideSteps, nextStep, progress } from '../src/world/guide';
 import { extraById, itemById } from '../src/world/items';
 
@@ -27,8 +27,14 @@ describe('the beach guide', () => {
 
   it('needs an account exactly for the steps the server checks, plus visiting', () => {
     for (const s of GUIDE_STEPS) if (s.serverChecked) expect(GUIDE.find((g) => g.id === s.id)!.needsAccount).toBe(true);
-    expect(guideSteps(false).map((s) => s.id)).toEqual(['dig', 'pile', 'undo', 'place', 'chair', 'clear', 'calm']);
-    expect(guideSteps(true)).toHaveLength(13);
+    expect(guideSteps(false).map((s) => s.id)).toEqual(['dig', 'pile', 'undo', 'place', 'chair', 'clear', 'calm', 'discord']);
+    expect(guideSteps(true)).toHaveLength(14);
+  });
+
+  it('counts only the game steps toward the Starfish bonus, not the social ones', () => {
+    expect(BONUS_STEPS).toHaveLength(12);
+    expect(BONUS_STEPS).not.toContain('invite');
+    expect(BONUS_STEPS).not.toContain('discord');
   });
 
   it('points at the first step not done, and counts progress', () => {
@@ -37,10 +43,12 @@ describe('the beach guide', () => {
     const local = new Set(['dig', 'pile', 'undo', 'place', 'chair']);
     expect(nextStep(local, false)?.id).toBe('clear');
     local.add('clear').add('calm');
+    expect(nextStep(local, false)?.id).toBe('discord');
+    local.add('discord');
     expect(nextStep(local, false)).toBeNull();
     expect(nextStep(local, true)?.id).toBe('claw');
-    expect(progress(local, true)).toEqual({ done: 7, total: 13 });
-    expect(progress(new Set(['claw', 'nonsense']), false)).toEqual({ done: 0, total: 7 });
+    expect(progress(local, true)).toEqual({ done: 8, total: 14 });
+    expect(progress(new Set(['claw', 'nonsense']), false)).toEqual({ done: 0, total: 8 });
   });
 });
 
