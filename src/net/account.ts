@@ -615,7 +615,7 @@ export class Account {
     items: Record<string, number> = {},
     /** the epoch the sand was loaded at: a restore since then refuses the save (409) */
     epoch?: number,
-  ): Promise<{ updatedAt: number; largeEdit?: boolean; largeEditCheckpoint?: boolean }> {
+  ): Promise<{ updatedAt: number; version?: number; epoch?: number; largeEdit?: boolean; largeEditCheckpoint?: boolean }> {
     const res = await this.call(this.sandPath(beachId), {
       method: 'PUT',
       headers: {
@@ -661,7 +661,7 @@ export class Account {
       }
       throw new ApiError(res.status, 'could not save your beach');
     }
-    return (await res.json()) as { updatedAt: number; largeEdit?: boolean; largeEditCheckpoint?: boolean };
+    return (await res.json()) as { updatedAt: number; version?: number; epoch?: number; largeEdit?: boolean; largeEditCheckpoint?: boolean };
   }
 }
 

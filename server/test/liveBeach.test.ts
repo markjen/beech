@@ -147,6 +147,34 @@ describe('catch-up on read', () => {
     expect(castleTop(b.bytes)).toBe(500);
   });
 
+  it('a save bumps the version, never the epoch', async () => {
+    // A plain save is not the beach moving on: the epoch only moves on a
+    // catch-up, a restore or a clear (server/src/app.ts,
+    // server/src/liveBeach.ts). The app records the version and epoch its
+    // save returns (src/net/beachStore.ts), and the heartbeat reloads only
+    // on a newer epoch — so your own save can never look like the beach
+    // moved on. (PR #301 first claimed every save bumped the epoch, and
+    // its regression test mocked that; this pins the real server.)
+    const { token } = await signIn('Cleo');
+    const first = await save(token, beach([]));
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as { version: number; epoch: number };
+    expect(firstBody.version).toBe(1);
+    expect(firstBody.epoch).toBe(0);
+    const loaded = await load(token);
+    expect(loaded.version).toBe(firstBody.version);
+    expect(loaded.epoch).toBe(0);
+    t += 5 * 60000;
+    const second = await save(token, beach([]), {}, loaded.epoch);
+    expect(second.status).toBe(200);
+    const secondBody = (await second.json()) as { version: number; epoch: number };
+    expect(secondBody.version).toBe(firstBody.version + 1);
+    expect(secondBody.epoch).toBe(0);
+    const reloaded = await load(token);
+    expect(reloaded.version).toBe(secondBody.version);
+    expect(reloaded.epoch).toBe(0);
+  });
+
   it('two days later: the sea has worn the castle down, taken the owned starfish and washed things up', async () => {
     const { token, user } = await signIn('Ben');
     await req(app, '/dev/grant', json('POST', { item: 'starfish' }), token);
