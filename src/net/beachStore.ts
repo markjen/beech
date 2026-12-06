@@ -105,6 +105,8 @@ export interface BeachState {
   /** what to draw: sand minus rest with the rock cover baked in */
   display: Float32Array;
   epoch?: number;
+  /** the bytes of the last save this device completed: the server's copy until something else writes it */
+  savedBytes?: Uint8Array;
   updatedAt: number | null;
   version?: number;
   /** nothing was saved on the server when it was loaded */
@@ -139,6 +141,13 @@ export function countItems(objects: PlacedObject[]): Record<string, number> {
 }
 
 const statusOf = (e: unknown): number | undefined => (e as { status?: number } | null)?.status;
+
+/** byte-for-byte, so a reload can tell the server's copy is the one this device saved */
+const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let k = 0; k < a.byteLength; k++) if (a[k] !== b[k]) return false;
+  return true;
+};
 
 export class BeachStore {
   private readonly states = new Map<string, BeachState>();
@@ -421,6 +430,19 @@ export class BeachStore {
       const held = this.states.get(ref.id);
       // edited while it loaded: what's here wins (the save will say if the server moved on)
       if (held && !force && (this.isDirty(ref.id) || this.saving.has(ref.id))) return held;
+      // The server's copy is the bytes this device last saved: nothing new
+      // arrived (no catch-up change, no restore, no other device's save),
+      // so the beach on this device stays as it is — the worker's sand and
+      // its undo history, or an edit sim's. Writing the same sand back
+      // would clear the undo history for nothing: an edit made just before
+      // the save on the way out (a stamped castle) could no longer be
+      // undone and its imprint would stay in the sand (Discord #bugs,
+      // miso, 2026-12-05). The version and epoch below still update, and
+      // the fetch still happened, so a due catch-up still runs on the read
+      // and lands when it changed anything. A refit (a different depth)
+      // still writes: the sim's grid has to change.
+      const sameAsSaved =
+        !!held && !refit && !!saved && !!held.savedBytes && bytesEqual(saved.bytes, held.savedBytes);
       const st: BeachState = held ?? {
         id: ref.id,
         code: ref.code ?? null,
@@ -444,13 +466,17 @@ export class BeachStore {
       st.epoch = saved ? saved.epoch : ref.owned ? 0 : undefined;
       st.fresh = !saved;
       st.stale = false;
-      st.revision = st.savedRevision;
+      // nothing new arrived: unsaved edits stay unsaved, and the undo
+      // history (the worker's, or an edit sim's) stays with the sand
+      if (!sameAsSaved) st.revision = st.savedRevision;
       st.lastUsed = ++this.clock;
-      st.history = undefined;
-      this.applySand(st, sand);
-      if (st.sim) st.sim.loadDelta(sand.delta, sand.objects, sand.cover);
+      if (!sameAsSaved) st.history = undefined;
+      if (!sameAsSaved) {
+        this.applySand(st, sand);
+        if (st.sim) st.sim.loadDelta(sand.delta, sand.objects, sand.cover);
+      }
       this.states.set(ref.id, st);
-      if (held) for (const fn of this.listeners.reloaded) fn(ref.id);
+      if (held && !sameAsSaved) for (const fn of this.listeners.reloaded) fn(ref.id);
       // a kept save (or a refit) is newer than the server's copy: save it
       if ((refit || fromKept) && ref.owned) this.markDirty(ref.id);
       this.changed(ref.id);
@@ -665,13 +691,17 @@ export class BeachStore {
       void this.outdated.delete(id);
       st.savedRevision = Math.max(st.savedRevision, revision);
       st.updatedAt = r.updatedAt;
-      // the save bumped the server's version and epoch: record them, or
-      // the next heartbeat sees a "newer" epoch and reloads the beach —
-      // a reload writes the sand back without its undo history, so an
-      // edit made just before the save (a stamped castle) can no longer
-      // be undone and its imprint stays in the sand
+      // the save bumped the server's version (never its epoch: the epoch
+      // only moves on a catch-up, a restore or a clear — server/src/app.ts):
+      // record them, or the next heartbeat sees a "newer" epoch and
+      // reloads the beach — a reload writes the sand back without its undo
+      // history, so an edit made just before the save (a stamped castle)
+      // can no longer be undone and its imprint stays in the sand
       if (r.version !== undefined) st.version = r.version;
       if (r.epoch !== undefined) st.epoch = r.epoch;
+      // the server holds these bytes now: a reload that fetches the same
+      // bytes has nothing new, so it must not write the sand back
+      if (pending) st.savedBytes = pending.bytes;
       st.fresh = false;
       this.savedAt = r.updatedAt;
       // what was saved is what's held now, unless a sim still holds it
