@@ -21,6 +21,7 @@ import { ObjectView } from './render/objects';
 import { Horizon } from './render/horizon';
 import { Sky, type SkyDisc } from './render/sky';
 import { Precipitation } from './render/precip';
+import { lightningFlash } from './world/lightning';
 import type { XrViewer } from './vr/viewer';
 import { AnimalController, type AnimalEnv, type AnimalObstacle } from './world/animals';
 import { WaterlineFigureController } from './world/waterlineFigure';
@@ -274,6 +275,7 @@ async function boot() {
   const sky = new Sky(scene);
   // real weather: rain and snow over the scene, clouds drifting on the sky
   const precip = new Precipitation(document.body, document.getElementById('ui'));
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   let cloudDrift = 0;
   const fahrenheit = usesFahrenheit(navigator.language);
   const picker = new SandPicker(grid, ready.rest);
@@ -2706,7 +2708,9 @@ async function boot() {
         cam.aspect(),
       );
     }
-    precip.update(fixed ? { ...look, rain: 0 } : look, dt, sk.night, !settings.batterySaver);
+    // lightning in a storm; never with a chosen light or reduced motion
+    const flash = fixed || reducedMotion.matches ? 0 : lightningFlash(nowMs / 1000, look.storm);
+    precip.update(fixed ? { ...look, rain: 0 } : look, dt, sk.night, !settings.batterySaver, flash);
     clear.set(palette.fog[0], palette.fog[1], palette.fog[2], 1);
     scene.clearColor = clear;
 

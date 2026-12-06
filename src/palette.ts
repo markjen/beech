@@ -466,4 +466,6 @@ export const WEATHER_COLORS = {
   /** rain streaks and snowflakes */
   rain: hex('#dde6ee'),
   snow: hex('#ffffff'),
+  /** a lightning flash lighting the clouds */
+  lightning: hex('#e8eeff'),
 } as const;

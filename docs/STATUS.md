@@ -210,6 +210,15 @@ and vending prize cards can be closed while keeping the prize in the bag.
   but the first report, or a jump in time, shows at once. The look greys
   the sky, flattens the sunlight and greys the sea; fog closes in the
   horizon. A light picked in settings keeps a clear sky.
+- Lightning (2026-12-06): in a thunderstorm (WMO 95+, `look.storm`),
+  `src/world/lightning.ts` gives a flash brightness from the clock alone:
+  time is cut into `LIGHTNING.slotSeconds` slots, each holding a strike
+  with chance `LIGHTNING.chance × storm` unless the slot before had one
+  (about one every 17 s, never two within 4 s, and never a strobe), a
+  flash plus most times a weaker flicker. `Precipitation` lays it over the
+  view as one translucent fill (stronger at night), under the UI. Off with
+  a chosen light, `prefers-reduced-motion`, or battery saver. Screenshot
+  a flash with `?wx=95&speed=0.001&time=2026-12-06T04:30:38.44Z`.
 - The swell follows the measured offshore wave height:
   `0.35 + 0.45 √Hs`, blended 75 % with the beach's usual swell, plus up to
   0.12 for an onshore wind, clamped to 0.4..1.15 (the sim's tuned range,

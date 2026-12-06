@@ -16,6 +16,13 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    date: '2026-12-06',
+    title: 'Lightning in a thunderstorm',
+    changes: [
+      'When a real thunderstorm is over a beach, lightning now flashes across the sky now and then, brightest at night. It stays off if your device is set to reduce motion, or with battery saver on.',
+    ],
+  },
+  {
     date: '2026-12-01',
     title: 'Digging finds now come by the metre',
     changes: [

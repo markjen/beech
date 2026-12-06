@@ -1,11 +1,12 @@
-import { WEATHER } from '../config';
+import { LIGHTNING, WEATHER } from '../config';
 import { rgbToCss, WEATHER_COLORS } from '../palette';
 import type { WeatherLook } from '../world/weather';
 
 /**
  * Rain and snow over the scene: a plain 2D canvas laid over the 3D one
- * (under the UI), drawn only while something is falling. Cheap on purpose:
- * a few hundred short strokes, no textures, and nothing at all when dry.
+ * (under the UI), drawn only while something is falling or lightning
+ * flashes. Cheap on purpose: a few hundred short strokes, one fill for a
+ * flash, no textures, and nothing at all when dry and still.
  */
 export class Precipitation {
   readonly el: HTMLCanvasElement;
@@ -27,10 +28,14 @@ export class Precipitation {
     for (let i = 0; i < WEATHER.maxDrops; i++) this.drops.push({ x: rnd(), y: rnd(), z: 0.35 + rnd() * 0.65 });
   }
 
-  /** `look` from the view's weather; `dt` in seconds; `night` dims the streaks. */
-  update(look: WeatherLook, dt: number, night: number, enabled = true): void {
+  /**
+   * `look` from the view's weather; `dt` in seconds; `night` dims the streaks;
+   * `flash` (0..1) is lightning lighting the whole view.
+   */
+  update(look: WeatherLook, dt: number, night: number, enabled = true, flash = 0): void {
     const amount = enabled ? look.rain : 0;
-    if (amount < 0.02 || !this.ctx) {
+    const lit = enabled ? flash : 0;
+    if ((amount < 0.02 && lit < 0.01) || !this.ctx) {
       if (this.shown) {
         this.shown = false;
         this.el.hidden = true;
@@ -84,5 +89,11 @@ export class Precipitation {
     }
     if (snow) ctx.fill();
     else ctx.stroke();
+    if (lit >= 0.01) {
+      // brighter on a dark night, as the sky behind it is
+      const a = lit * (LIGHTNING.dayAlpha + (LIGHTNING.nightAlpha - LIGHTNING.dayAlpha) * night);
+      ctx.fillStyle = rgbToCss(WEATHER_COLORS.lightning, a);
+      ctx.fillRect(0, 0, w, h);
+    }
   }
 }

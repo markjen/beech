@@ -483,6 +483,29 @@ export const WEATHER = {
 };
 
 /**
+ * Lightning in a storm (src/world/lightning.ts): a soft flash over the whole
+ * view, never a strobe. Off with reduced motion and in battery saver.
+ */
+export const LIGHTNING = {
+  /** time is cut into slots this long (s); each may hold one strike */
+  slotSeconds: 4,
+  /**
+   * chance a slot holds a strike at full storm, unless the slot before did
+   * (so c × (1 − c) per slot: about one every 17 s, never closer than 4 s)
+   */
+  chance: 0.6,
+  /** room a strike needs at the end of its slot (s) */
+  strikeSeconds: 1,
+  /** how long one flash takes to fade (s) */
+  flashSeconds: 0.18,
+  /** the weaker flicker comes this long after the first flash (s) */
+  flickerAfter: 0.22,
+  /** the flash's opacity at full brightness, by day and at night */
+  dayAlpha: 0.22,
+  nightAlpha: 0.38,
+};
+
+/**
  * The pier (docs/PIERS.md): fixed position and size on the middle of three
  * of your beaches. Cross-shore distances are metres from the offshore edge
  * (the still-water shoreline is at PROFILE.shoreline, 16.5 m); heights are

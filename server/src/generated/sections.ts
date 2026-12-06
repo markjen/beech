@@ -422,7 +422,9 @@ var WEATHER_COLORS = {
   cloudShade: hex("#9aa1a8"),
   /** rain streaks and snowflakes */
   rain: hex("#dde6ee"),
-  snow: hex("#ffffff")
+  snow: hex("#ffffff"),
+  /** a lightning flash lighting the clouds */
+  lightning: hex("#e8eeff")
 };
 
 function rng(seed) {
