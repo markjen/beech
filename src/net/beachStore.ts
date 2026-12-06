@@ -65,7 +65,7 @@ export interface Saved {
 
 export interface SaveResult {
   updatedAt: number;
-  /** the beach's version and epoch after this save (the server bumps both) */
+  /** the beach's version and epoch after this save (the server bumps the version only) */
   version?: number;
   epoch?: number;
   largeEdit?: boolean;
@@ -401,6 +401,7 @@ export class BeachStore {
       let refit = false;
       let saved: Saved | null = null;
       let fromKept = false;
+      let fromServer = false;
       for (const candidate of candidates) {
         try {
           let d = resampleWidth(fitWorld(await decodeSand(candidate.bytes)), this.grid.nx);
@@ -414,6 +415,7 @@ export class BeachStore {
           sand = { delta: d.delta, objects: d.objects, ...(d.cover ? { cover: d.cover } : {}) };
           saved = candidate;
           fromKept = candidate === keptSaved;
+          fromServer = candidate === serverSaved;
           break;
         } catch {
           // an unreadable candidate falls through to the next one
@@ -472,6 +474,13 @@ export class BeachStore {
       st.lastUsed = ++this.clock;
       if (!sameAsSaved) st.history = undefined;
       if (!sameAsSaved) {
+        // the bytes just written came from the server: remember them, or
+        // the next return reload would rewrite the same sand and clear
+        // the undo history again. Only for a beach already held: on a
+        // first load there is nothing to refresh, and a restore after it
+        // must still reload (its bytes may match, but the event stands).
+        // A kept save never refreshes this: the server's copy is not those bytes.
+        if (held && fromServer && saved) st.savedBytes = saved.bytes;
         this.applySand(st, sand);
         if (st.sim) st.sim.loadDelta(sand.delta, sand.objects, sand.cover);
       }

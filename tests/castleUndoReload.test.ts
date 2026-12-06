@@ -243,6 +243,62 @@ describe('a stamped castle survives its own save', () => {
     expect(store.peek('b1')?.epoch).toBe(1);
   });
 
+  it('a genuine reload refreshes what counts as saved, so the next return does not wipe an unsaved edit', async () => {
+    const { store, sync, sim, writes } = await setup();
+    stamp(sim);
+    const savedBytes: { current: Uint8Array | null } = { current: null };
+    const flat = await encodeSand(new Float32Array(16 * 16), 16, 16, []);
+    handler = (url, init) => {
+      if (url.endsWith(SAND) && init.method === 'PUT') {
+        savedBytes.current = init.body as Uint8Array;
+        return jsonRes(200, { version: 2, updatedAt: 123, epoch: 0 });
+      }
+      if (url.endsWith(SAND) && (init.method ?? 'GET') === 'GET') {
+        // the sea worked while away (a catch-up): flat sand, new version, new epoch
+        return new Response(flat as unknown as BodyInit, {
+          status: 200,
+          headers: {
+            'X-Beach-Location': 'santa-monica',
+            'X-Beach-Nx': '16',
+            'X-Beach-Ny': '16',
+            'X-Beach-Updated': '123',
+            'X-Beach-Version': '3',
+            'X-Beach-Epoch': '1',
+          },
+        });
+      }
+      if (url.endsWith(HERE)) return jsonRes(200, { epoch: 1, watched: false });
+      return jsonRes(404, { error: 'no handler' });
+    };
+    sync.markDirty(1e9);
+    await sync.flush();
+    expect(store.peek('b1')?.epoch).toBe(0);
+
+    // away for 11 minutes: the server's sand moved on, so the return
+    // reloads for real — the flat sand lands and the castle undo goes
+    hide(1_000_000);
+    show(1_000_000 + 11 * MIN);
+    await settle();
+    expect(sim.undo.undoCount).toBe(0);
+    expect(store.peek('b1')?.epoch).toBe(1);
+
+    // a new castle, stamped after that reload and never saved (the save
+    // on the way out never made it): the next return fetches the same
+    // flat sand the reload already landed, so it must not write the sand
+    // back and wipe this castle's undo
+    const before = stamp(sim);
+    const putsBefore = calls.filter((c) => c.method === 'PUT' && c.url.endsWith(SAND)).length;
+    const writesBefore = writes();
+    hide(2_000_000);
+    show(2_000_000 + 11 * MIN);
+    await settle();
+    expect(calls.filter((c) => c.method === 'PUT' && c.url.endsWith(SAND)).length).toBe(putsBefore);
+    expect(writes()).toBe(writesBefore);
+    expect(sim.undo.undoCount).toBe(1);
+    expect(sim.undoStroke(false)).toBe(true);
+    for (let k = 0; k < sim.n; k++) expect(sim.sand[k]).toBeCloseTo(before[k], 6);
+  });
+
   it('a genuinely newer epoch still reloads the beach on heartbeat', async () => {
     const { store, sync, sim } = await setup();
     stamp(sim);
