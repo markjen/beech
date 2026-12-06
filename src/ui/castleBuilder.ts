@@ -442,11 +442,18 @@ export class CastleBuilder {
 
   /** Space adds a tower at the plot centre; [ and ] move the selection between towers; arrow keys nudge the selected tower, Delete takes it away */
   private onPlotKey(e: KeyboardEvent): void {
+    // A closed builder must not eat keys: the plot keeps focus when the
+    // builder closes under Escape (it only fades out), so without this
+    // the arrows would stop panning the camera after the builder closed.
+    if (!this.isOpen) return;
     if (e.key === ' ') {
       // Space, not Enter: the D-pad navigator takes Enter to activate the
-      // focused control, so it never reaches the plot
-      if (e.repeat) return;
+      // focused control, so it never reaches the plot. Space belongs to
+      // the plot even on repeat (no second tower): the repeat must not
+      // leak to the camera's Space-pan either.
       e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
       this.addTowerAtCentre();
       return;
     }
@@ -454,18 +461,29 @@ export class CastleBuilder {
       // [ and ] are not arrows or Enter, so the D-pad navigator leaves
       // them alone — they reach the plot like Space does
       e.preventDefault();
+      e.stopPropagation();
       this.cycleSelection(e.key === '[' ? 'prev' : 'next');
       return;
     }
-    if (this.selected === null) return;
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      // preventDefault alone does not stop propagation: without
+      // stopPropagation the key keeps bubbling to the window-level camera
+      // handler, so nudging a tower also pans the beach behind the
+      // builder. With no tower selected there is nothing to nudge, but
+      // the key is still swallowed — the plot has focus, so the camera
+      // must not move.
       e.preventDefault();
+      e.stopPropagation();
+      if (this.selected === null) return;
       const dir: CastleNudgeDir =
         e.key === 'ArrowLeft' ? 'left' : e.key === 'ArrowRight' ? 'right' : e.key === 'ArrowUp' ? 'up' : 'down';
       this.working = nudgeCastleTower(this.working, this.selected, dir);
       this.changed();
-    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+      return;
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault();
+      e.stopPropagation();
       this.removeSelected();
     }
   }
