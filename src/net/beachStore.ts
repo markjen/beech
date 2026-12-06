@@ -65,6 +65,9 @@ export interface Saved {
 
 export interface SaveResult {
   updatedAt: number;
+  /** the beach's version and epoch after this save (the server bumps both) */
+  version?: number;
+  epoch?: number;
   largeEdit?: boolean;
   largeEditCheckpoint?: boolean;
 }
@@ -662,6 +665,13 @@ export class BeachStore {
       void this.outdated.delete(id);
       st.savedRevision = Math.max(st.savedRevision, revision);
       st.updatedAt = r.updatedAt;
+      // the save bumped the server's version and epoch: record them, or
+      // the next heartbeat sees a "newer" epoch and reloads the beach —
+      // a reload writes the sand back without its undo history, so an
+      // edit made just before the save (a stamped castle) can no longer
+      // be undone and its imprint stays in the sand
+      if (r.version !== undefined) st.version = r.version;
+      if (r.epoch !== undefined) st.epoch = r.epoch;
       st.fresh = false;
       this.savedAt = r.updatedAt;
       // what was saved is what's held now, unless a sim still holds it
