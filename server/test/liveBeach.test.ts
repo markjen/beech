@@ -434,7 +434,31 @@ describe('live viewers (L5)', () => {
     t += 20000;
     here = (await (await req(app, '/beach/here', { method: 'POST' }, owner)).json()) as { watched: boolean };
     expect(here.watched).toBe(false);
-    // the owner's own beach isn't "watched" by its owner
-    expect((await req(app, `/beaches/${code}/live`, {}, owner)).status).toBe(400);
+    // the owner's own beach answers the poll too (a fenced second device
+    // polls it to take the lease back when the holder goes quiet)
+    const own = (await (await req(app, `/beaches/${code}/live`, {}, owner)).json()) as { version: number; live: boolean };
+    expect(own.version).toBe(2);
+    expect(own.live).toBe(true);
+  });
+
+  it("your own beach answers the live poll, live and quiet, so a fenced device can take the lease back", async () => {
+    // The viewer test (tests/beachSync.test.ts) mocks this endpoint
+    // returning {version: 1, live: false}; this pins the real server, the
+    // same class of error PR #301's first regression test had.
+    const { token: owner } = await signIn('Nia');
+    await save(owner, beach([]));
+    const code = ((await (await req(app, '/neighbors', {}, owner)).json()) as { code: string }).code;
+    // the owner's app has it open: live, version 1
+    await req(app, '/beach/here', { method: 'POST' }, owner);
+    const st = (await (await req(app, `/beaches/${code}/live`, {}, owner)).json()) as { version: number; live: boolean };
+    expect(st.version).toBe(1);
+    expect(st.live).toBe(true);
+    // the holder goes quiet: past HERE_MS with no beat, the poll still
+    // answers, now with live false — the signal pollViewer needs to take
+    // the lease back and edit again (src/net/beachSync.ts)
+    t += 60000;
+    const quiet = (await (await req(app, `/beaches/${code}/live`, {}, owner)).json()) as { version: number; live: boolean };
+    expect(quiet.version).toBe(1);
+    expect(quiet.live).toBe(false);
   });
 });

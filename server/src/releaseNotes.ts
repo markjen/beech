@@ -16,6 +16,13 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    date: '2026-12-06',
+    title: 'A second device picks up editing again on its own',
+    changes: [
+      'With beech open on two devices, the one that was only watching now starts editing again by itself once the other device goes quiet — before, it stayed in viewing mode until you took over by hand.',
+    ],
+  },
+  {
     date: '2026-12-01',
     title: 'Digging finds now come by the metre',
     changes: [
