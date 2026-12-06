@@ -4377,10 +4377,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (who.owner_id !== c.get('user').id) await live.viewed(who.id);
     return sendBeach(c, who.id);
   });
+  // A viewer's poll (docs/LIVE_SIM.md): the beach's version, and whether
+  // its owner is on it right now. The owner may poll their own beach too:
+  // a device fenced by another device holding the lease polls it to take
+  // the lease back when the holder goes quiet (src/net/beachSync.ts), and
+  // refusing the owner here left it stuck in viewer mode.
   app.get('/beaches/:code/live', requireUser, async (c) => {
     const who = await byCode(c.req.param('code') ?? '');
     if (!who) return c.json({ error: 'no beach with that code' }, 404);
-    if (who.owner_id === c.get('user').id) return c.json({ error: 'your own beach' }, 400);
     const st = await live.status(who.id);
     return st ? c.json(st) : c.json({ error: 'no saved beach yet' }, 404);
   });
