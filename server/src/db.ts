@@ -44,6 +44,95 @@ export interface PgConfig {
   allowExitOnIdle?: boolean;
 }
 
+/** The pg error fields safe to log: code + severity enum, never the message
+    (it can carry the socket path / connection details). A dropped connection
+    ("Connection terminated unexpectedly") has no SQLSTATE, so code is
+    'unknown' for exactly the prod case; severity (e.g. FATAL) still helps. */
+function pgErrorFields(e: unknown): { code: string; pg_severity: string | null } {
+  const err = e as { code?: unknown; severity?: unknown } | null;
+  return {
+    code: String(err?.code ?? 'unknown'),
+    pg_severity: typeof err?.severity === 'string' ? err.severity : null,
+  };
+}
+
+export interface PoolErrorSource {
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+}
+
+/**
+ * An idle pooled client whose connection drops (Cloud SQL restart, idle
+ * timeout, network blip) makes pg emit 'error' on the pool. With no
+ * listener Node treats that as an unhandled 'error' event and exits the
+ * process — that crashed the prod container on 2026-12-09 (12:16 PST,
+ * "Connection terminated unexpectedly", exit(1)). Absorb it instead:
+ * pg-pool has already evicted the dead client, and the next query opens a
+ * fresh connection. WARNING, not ERROR: nothing failed for a player, and
+ * a real outage still surfaces as db_error on the queries themselves.
+ * Exported (rather than inlined in createPgDb) so the regression test can
+ * drive it with a fake emitter — mocking the pg module does not survive
+ * the server suite's isolate:false module registry.
+ */
+export function absorbPoolIdleErrors(pool: PoolErrorSource): void {
+  pool.on('error', (e) => {
+    logEvent(
+      'db_pool_idle_error',
+      {
+        ...pgErrorFields(e),
+        pool_total: pool.totalCount,
+        pool_idle: pool.idleCount,
+        pool_waiting: pool.waitingCount,
+      },
+      'WARNING',
+    );
+  });
+}
+
+export interface CheckedOutClient {
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  removeListener(event: 'error', listener: (err: Error) => void): unknown;
+  release(err?: Error): void;
+}
+
+/**
+ * The same crash, narrower window: pg-pool removes its idle 'error'
+ * listener on checkout, so a checked-out client (withTransaction /
+ * withLock) that loses its connection while no query is in flight emits
+ * 'error' on the client, unlistened. Guard it for the checkout's lifetime.
+ * release() removes the guard (synchronously, immediately before release()
+ * reattaches pg-pool's idle listener, so no error can slip between) and
+ * releases with the error when one occurred, so pg-pool destroys the dead
+ * client instead of pooling it; it is idempotent (pg-pool throws on
+ * double-release). failure() reports whether the connection died during
+ * the checkout — withLock needs it, because a dead lock client means the
+ * advisory lock is gone even though fn's own queries (other pool clients)
+ * still work.
+ */
+export function guardCheckedOutClient(client: CheckedOutClient): {
+  release: () => void;
+  failure: () => Error | undefined;
+} {
+  let failure: Error | undefined;
+  let released = false;
+  const onError = (e: Error) => {
+    failure ??= e;
+    logEvent('db_client_error', pgErrorFields(e), 'WARNING');
+  };
+  client.on('error', onError);
+  return {
+    release: () => {
+      if (released) return;
+      released = true;
+      client.removeListener('error', onError);
+      client.release(failure);
+    },
+    failure: () => failure,
+  };
+}
+
 export function createPgDb(cfg: PgConfig): Db {
   if (cfg.schema && !/^[a-z_][a-z0-9_]*$/i.test(cfg.schema)) {
     throw new Error(`invalid Postgres schema name: ${cfg.schema}`);
@@ -66,6 +155,7 @@ export function createPgDb(cfg: PgConfig): Db {
     const p = stats.pool();
     return { pool_total: p?.total ?? null, pool_idle: p?.idle ?? null, pool_waiting: p?.waiting ?? null };
   };
+  absorbPoolIdleErrors(pool);
   return {
     async query(sql, params = [], operation = 'db.query') {
       // Timed for the db_summary log and the slow-query / error lines.
@@ -87,16 +177,27 @@ export function createPgDb(cfg: PgConfig): Db {
     },
     async withLock(key, fn) {
       const client = await pool.connect();
+      const guard = guardCheckedOutClient(client);
+      let result: Awaited<ReturnType<typeof fn>>;
       try {
         await client.query('SELECT pg_advisory_lock($1)', [key]);
-        return await fn();
+        // A lock client that died before fn starts holds no lock: fail
+        // closed instead of running fn (migrations) unlocked.
+        if (guard.failure()) throw guard.failure();
+        result = await fn();
       } finally {
         await client.query('SELECT pg_advisory_unlock($1)', [key]).catch(() => {});
-        client.release();
+        guard.release();
       }
+      // Died mid-fn: the lock was lost partway through, so fn may have run
+      // unlocked against a concurrent holder. Surface it rather than
+      // reporting success; the caller decides whether to retry.
+      if (guard.failure()) throw guard.failure();
+      return result;
     },
     async withTransaction(fn) {
       const client = await pool.connect();
+      const guard = guardCheckedOutClient(client);
       try {
         await client.query('BEGIN');
         const tx: Db = {
@@ -137,7 +238,7 @@ export function createPgDb(cfg: PgConfig): Db {
         await client.query('ROLLBACK').catch(() => {});
         throw e;
       } finally {
-        client.release();
+        guard.release();
       }
     },
     close: () => pool.end(),
