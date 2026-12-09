@@ -2130,3 +2130,16 @@ Players can choose a screen name instead of using their real name from Google/Ap
 - The fix (src/net/beachStore.ts) keeps the return reload — the fetch still happens, so a due catch-up still runs on the read and lands when it changed anything — but a reload whose bytes are the bytes this device last saved leaves the beach alone: no `loadDelta`, no history clear, no `onReloaded` write into the worker, and unsaved edits stay unsaved. The server stores the PUT bytes verbatim, so the comparison is exact. A genuinely changed beach (catch-up, restore, another device's save) still reloads and still clears the undo, which is correct when the sand genuinely changed. The save protocol is unchanged (saves still don't bump the epoch), so no TLA+ model change was needed: specs/tla/BeachEditing.tla already models saves as leaving the epoch unchanged.
 - Tests: tests/castleUndoReload.test.ts now drives the real server behavior (save returns the same epoch, version + 1) and the real return path (background 11 minutes, then back): no worker write, the undo takes the whole castle back; plus a short absence (no reload), a genuinely changed beach (still reloads), and a newer epoch on heartbeat (still reloads). server/test/liveBeach.test.ts pins the server side: two saves leave the epoch at 0 while the version goes 1 → 2.
 - Found while fixing this: a fenced device never resumes editing on its own — `beachLive` 400s for your own beach, so the viewer poll that should take the lease back does nothing (see BACKLOG.md, "Up next"). Fixed the same day (PR #320): the signed-in live route now runs `live.status` for the caller's own beach too, so the viewer poll takes the lease back when the holder goes quiet and editing resumes there; the new server test drives the real server (live, then quiet past HERE_MS) and fails against the old 400. No TLA+ model change: a pure read, no new stored state.
+
+## A dropped idle Postgres connection no longer crashes the server (2026-12-09)
+
+- Prod, 2026-12-09 12:16 PST (revision beech-00308-s9r): an idle pooled
+  client's Cloud SQL connection dropped, pg emitted 'error' on the pool,
+  and with no listener Node exited the container (`exit(1)`); Cloud Run
+  restarted it in seconds and no 5xx was recorded. `createPgDb`
+  (server/src/db.ts) now attaches a `pool.on('error')` handler that logs
+  `db_pool_idle_error` at WARNING (pg error code + pool counts only, never
+  the message) and lets pg-pool evict the dead client; the next query
+  reconnects. A real outage still surfaces as `db_error` on queries.
+  Regression test: server/test/dbPoolError.test.ts (mocked pool; throws
+  before the fix). No TLA+ model change: no shared state involved.

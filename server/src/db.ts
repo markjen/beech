@@ -66,6 +66,23 @@ export function createPgDb(cfg: PgConfig): Db {
     const p = stats.pool();
     return { pool_total: p?.total ?? null, pool_idle: p?.idle ?? null, pool_waiting: p?.waiting ?? null };
   };
+  // An idle pooled client whose connection drops (Cloud SQL restart, idle
+  // timeout, network blip) makes pg emit 'error' on the pool. With no
+  // listener Node treats that as an unhandled 'error' event and exits the
+  // process — that crashed the prod container on 2026-12-09 (12:16 PST,
+  // "Connection terminated unexpectedly", exit(1)). Absorb it instead:
+  // pg-pool has already evicted the dead client, and the next query opens a
+  // fresh connection. WARNING, not ERROR: nothing failed for a player, and
+  // a real outage still surfaces as db_error on the queries themselves.
+  // Only the pg error code is logged, never the message (it can carry the
+  // socket path / connection details).
+  pool.on('error', (e) => {
+    logEvent(
+      'db_pool_idle_error',
+      { code: String((e as { code?: unknown })?.code ?? 'unknown'), ...poolFields() },
+      'WARNING',
+    );
+  });
   return {
     async query(sql, params = [], operation = 'db.query') {
       // Timed for the db_summary log and the slow-query / error lines.
