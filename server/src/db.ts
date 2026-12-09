@@ -101,22 +101,35 @@ export interface CheckedOutClient {
  * The same crash, narrower window: pg-pool removes its idle 'error'
  * listener on checkout, so a checked-out client (withTransaction /
  * withLock) that loses its connection while no query is in flight emits
- * 'error' on the client, unlistened. Guard it for the checkout's lifetime
- * and return the release function: it removes the guard (synchronously,
- * immediately before release() reattaches pg-pool's idle listener, so no
- * error can slip between) and releases with the error when one occurred,
- * so pg-pool destroys the dead client instead of pooling it.
+ * 'error' on the client, unlistened. Guard it for the checkout's lifetime.
+ * release() removes the guard (synchronously, immediately before release()
+ * reattaches pg-pool's idle listener, so no error can slip between) and
+ * releases with the error when one occurred, so pg-pool destroys the dead
+ * client instead of pooling it; it is idempotent (pg-pool throws on
+ * double-release). failure() reports whether the connection died during
+ * the checkout — withLock needs it, because a dead lock client means the
+ * advisory lock is gone even though fn's own queries (other pool clients)
+ * still work.
  */
-export function guardCheckedOutClient(client: CheckedOutClient): () => void {
+export function guardCheckedOutClient(client: CheckedOutClient): {
+  release: () => void;
+  failure: () => Error | undefined;
+} {
   let failure: Error | undefined;
+  let released = false;
   const onError = (e: Error) => {
     failure ??= e;
     logEvent('db_client_error', pgErrorFields(e), 'WARNING');
   };
   client.on('error', onError);
-  return () => {
-    client.removeListener('error', onError);
-    client.release(failure);
+  return {
+    release: () => {
+      if (released) return;
+      released = true;
+      client.removeListener('error', onError);
+      client.release(failure);
+    },
+    failure: () => failure,
   };
 }
 
@@ -164,18 +177,27 @@ export function createPgDb(cfg: PgConfig): Db {
     },
     async withLock(key, fn) {
       const client = await pool.connect();
-      const release = guardCheckedOutClient(client);
+      const guard = guardCheckedOutClient(client);
+      let result: Awaited<ReturnType<typeof fn>>;
       try {
         await client.query('SELECT pg_advisory_lock($1)', [key]);
-        return await fn();
+        // A lock client that died before fn starts holds no lock: fail
+        // closed instead of running fn (migrations) unlocked.
+        if (guard.failure()) throw guard.failure();
+        result = await fn();
       } finally {
         await client.query('SELECT pg_advisory_unlock($1)', [key]).catch(() => {});
-        release();
+        guard.release();
       }
+      // Died mid-fn: the lock was lost partway through, so fn may have run
+      // unlocked against a concurrent holder. Surface it rather than
+      // reporting success; the caller decides whether to retry.
+      if (guard.failure()) throw guard.failure();
+      return result;
     },
     async withTransaction(fn) {
       const client = await pool.connect();
-      const release = guardCheckedOutClient(client);
+      const guard = guardCheckedOutClient(client);
       try {
         await client.query('BEGIN');
         const tx: Db = {
@@ -216,7 +238,7 @@ export function createPgDb(cfg: PgConfig): Db {
         await client.query('ROLLBACK').catch(() => {});
         throw e;
       } finally {
-        release();
+        guard.release();
       }
     },
     close: () => pool.end(),

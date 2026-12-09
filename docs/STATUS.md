@@ -2138,7 +2138,7 @@ Players can choose a screen name instead of using their real name from Google/Ap
   and with no listener Node exited the container (`exit(1)`); Cloud Run
   restarted it in seconds and no 5xx was recorded. `createPgDb`
   (server/src/db.ts) now attaches a `pool.on('error')` handler that logs
-  `db_pool_idle_error` at WARNING (pg error code + pool counts only, never
+  `db_pool_idle_error` at WARNING (pg error code/severity + pool counts only, never
   the message) and lets pg-pool evict the dead client; the next query
   reconnects. A real outage still surfaces as `db_error` on queries.
   Checked-out clients (withTransaction/withLock) get the same guard for

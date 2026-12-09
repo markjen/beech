@@ -72,14 +72,16 @@ describe('guardCheckedOutClient', () => {
     const client = Object.assign(new EventEmitter(), {
       release: (err?: Error) => released.push(err),
     });
-    const release = guardCheckedOutClient(client);
+    const guard = guardCheckedOutClient(client);
     const err = new Error('Connection terminated unexpectedly');
     let lines: Record<string, unknown>[] = [];
     expect(() => {
       lines = captureLogs(() => client.emit('error', err));
     }).not.toThrow();
     expect(lines.find((l) => l.event === 'db_client_error')).toMatchObject({ severity: 'WARNING', code: 'unknown' });
-    release();
+    expect(guard.failure()).toBe(err);
+    guard.release();
+    guard.release(); // idempotent: pg-pool throws on double-release
     expect(released).toEqual([err]);
     // Guard removed on release: pg-pool's idle listener owns the client now.
     expect(client.listenerCount('error')).toBe(0);
@@ -90,8 +92,10 @@ describe('guardCheckedOutClient', () => {
     const client = Object.assign(new EventEmitter(), {
       release: (err?: Error) => released.push(err),
     });
-    const release = guardCheckedOutClient(client);
-    release();
+    const guard = guardCheckedOutClient(client);
+    expect(guard.failure()).toBeUndefined();
+    guard.release();
+    guard.release();
     expect(released).toEqual([undefined]);
     expect(client.listenerCount('error')).toBe(0);
   });
