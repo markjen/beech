@@ -2141,5 +2141,8 @@ Players can choose a screen name instead of using their real name from Google/Ap
   `db_pool_idle_error` at WARNING (pg error code + pool counts only, never
   the message) and lets pg-pool evict the dead client; the next query
   reconnects. A real outage still surfaces as `db_error` on queries.
-  Regression test: server/test/dbPoolError.test.ts (mocked pool; throws
-  before the fix). No TLA+ model change: no shared state involved.
+  Checked-out clients (withTransaction/withLock) get the same guard for
+  the checkout's lifetime and are released with the error so pg-pool
+  destroys the dead client. Regression tests:
+  server/test/dbPoolError.test.ts (fake emitters driving the exported
+  handlers). No TLA+ model change: no shared state involved.
