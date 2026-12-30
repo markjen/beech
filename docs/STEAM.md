@@ -1,6 +1,6 @@
 # Steam desktop release (Windows + Linux / Steam Deck)
 
-Status: **S1–S4 engineering complete (runtime abstraction, `desktop/` shell, SteamPipe CI, Steam Auth + cross-platform linking, `ISteamMicroTxn` + refund sync, Achievements, Rich Presence, Gamepad API, privacy policy). S5 (clean-machine Windows & Steam Deck beta testing) still to do; S6 (Steamworks Partner setup, store assets, Coming Soon, Valve review) remains.**
+Status: **S1–S4 engineering complete (runtime abstraction, `desktop/` shell, SteamPipe CI, Steam Auth + cross-platform linking, `ISteamMicroTxn` + refund sync, Achievements, Rich Presence, Gamepad API, privacy policy). Steamworks onboarding completed Dec 30, 2026 (identity + tax verified; $100 Steam Direct fee paid Nov 25, 2026) and the app exists: App ID `6041480`, free-to-play, depots `6041481` (Windows) / `6041482` (Linux), developer/publisher display name Jenerator Labs. Store page, content survey, achievements, Rich Presence, launch options (`beech.exe` / `beech-desktop`), EULA (no custom EULA) and VC++ redistributable are done and app data published; Coming Soon display is January 2027. Remaining: graphical assets/screenshots/trailer, build upload + set live, Publisher Web API key → server config → sandbox test purchase, Valve store/build review, Coming Soon ≥ 2 weeks, then launch. S5 (clean-machine Windows & Steam Deck beta testing) still to do.**
 
 The Steam release bundles the Vite web build (`dist/`) in an **Electron + `steamworks.js`** shell under `desktop/`. It connects to the Cloud Run backend (`https://play.beech.games`), adds zero-friction Steam sign-in with cross-platform account linking, and routes in-game shop purchases through Steam Wallet (`ISteamMicroTxn`).
 
@@ -62,7 +62,7 @@ Linking used to refuse any account that already had saved data (409). It now mer
   (`bucks_10` … `bucks_200`, `$0.99`–`$19.99`) from `server/src/products.ts`
   sold via Steam Wallet (`ISteamMicroTxn`). All prices clear Valve's ~$0.49
   minimum transaction threshold. Valve takes 30%. The old item products
-  are off sale for real money and must not be created as Steam items.
+  are off sale for real money and must never be sold on Steam.
 - **Claw & vending machines:** Remain 100% free (no paid random draws).
 - **Flow:**
   1. `POST /api/store/steam/init { productId }` creates a `steam_orders` row (`BIGSERIAL` numeric `order_id`, migration 19) and calls `ISteamMicroTxn/InitTxn/v3` (or `ISteamMicroTxnSandbox/InitTxn/v3` when `STEAM_SANDBOX=1`).
@@ -82,7 +82,7 @@ Linking used to refuse any account that already had saved data (409). It now mer
 - `electron-builder` builds **unpacked directories** (`target: "dir"`) for **Windows x64** and **Linux x64 (SteamOS)** (macOS Universal deferred until Apple Developer ID notarization is set up). SteamPipe handles compression and delta patching.
 - `scripts/set-version.mjs` also updates `desktop/package.json`.
 - `.github/workflows/release-steam.yml` (manual `workflow_dispatch`) builds both platforms and uploads depots to the `staging` Steam branch using a restricted Steam Build Account (`STEAM_BUILD_USERNAME`, `STEAM_BUILD_PASSWORD`, `STEAM_CONFIG_VDF`). Never auto-promotes to `default`.
-- Cloud Run secrets (Secret Manager, never in git): `beech-steam-web-api-key` (`STEAM_WEB_API_KEY`) plus env vars `STEAM_APP_ID` and (while testing) `STEAM_SANDBOX=1`.
+- Cloud Run config is wired into `.github/workflows/deploy-gcp.yml` but **gated off**: nothing Steam reaches production until GitHub var `STEAM_ENABLED=1` is set. When enabled, the deploy adds env `STEAM_APP_ID` (from vars; `6041480`, already set), `STEAM_SANDBOX` (only if the var is non-empty; `1` while testing, remove/`0` for live purchases), and secret `STEAM_WEB_API_KEY` from Secret Manager `beech-steam-web-api-key`. Enable only after creating the Publisher Web API key in Steamworks and storing it in Secret Manager — the gate exists so a deploy never names a secret that doesn't exist yet. Staging deliberately has no Steam config (the desktop build points at production; the secret lives in the production project).
 
 ## Store assets & release timeline (S6)
 
@@ -102,18 +102,15 @@ Required 2024+ Steam graphical asset sizes (older dimensions are rejected):
 | App Icon | `184 × 184` JPG + `.ico` / `.png` |
 
 **Compliance & lead times:**
-- Pay `$100` Steam Direct fee + tax/banking verification (Day 0; 30-day minimum wait before release).
-- Publish "Coming Soon" store page (3–5 day Valve review; must stay up ≥ 14 days before launch).
-- Update `public/privacy.html` to mention SteamID and Steam persona name.
-- Disclose UGC (beaches, first names, and beach names on the global shore and leaderboard; no chat; moderated via `beech-admin`) and in-app purchases. Keep Apple/Google/Xsolla links out of the Steam listing and client.
-- Submit final build for Valve Build Review (3–5 days), disable `STEAM_SANDBOX`, promote `staging` → `default`, and launch.
+- `$100` Steam Direct fee paid Nov 25, 2026; identity + tax verified Dec 30, 2026 (the 21-days-since-app-credit gate is already satisfied).
+- Store page review (Valve estimates 2–3 business days), then publish "Coming Soon" — it must be visible ≥ 14 days before launch. Build review can take up to 14 business days.
+- `public/privacy.html` already mentions SteamID and Steam persona name.
+- UGC (beaches, first names, and beach names on the global shore and leaderboard; no chat; moderated via `beech-admin`) and in-app purchases are disclosed on the store page (content survey rated ESRB Everyone / PEGI 3 with In-Game Purchases and Users Interact descriptors; generative-AI disclosure answered Yes for pre-generated art/marketing, no live AI). Keep Apple/Google/Xsolla links out of the Steam listing and client.
+- Before launch: disable `STEAM_SANDBOX` and release the reviewed build already set live on `default` for review (price stays Free).
 
-**Steamworks Partner portal — owner steps (Mark; cannot be done from the repo):**
-- Create the `ISteamMicroTxn` item definitions for the packs only, with
-  prices matching the `usd` column exactly (Steam rejects a purchase whose
-  price doesn't match the definition). The old item definitions
-  (`steamItemId` 1001–1018: founder's pack, beaches, items, snacks, pet
-  crab) are retired — do not create them:
+**Steamworks state (Dec 30, 2026):**
+- Done: app `6041480` (free-to-play), depots `6041481`/`6041482`, store page (Jenerator Labs, January 2027 Coming Soon display), content survey, the 10 achievements with icons (`FIRST_DIG`, `BURIED_FIND`, `CHAIR_VIEW`, `NIGHT_BEACH`, `WALK_SHORE`, `FIRST_NEIGHBOR`, `CLAW_WIN`, `VENDING_PULL`, `CHECKPOINT_SAVED`, `FIVE_BEACHES`), Rich Presence localization, launch options, icons, EULA/redistributable settings, app data published.
+- **No `ISteamMicroTxn` item definitions to create:** Steamworks has no UI for pre-defining microtransaction items — item ID, description, amount and currency are supplied by the server in each `InitTxn` call. The packs are defined server-side in `server/src/products.ts` only:
 
   | `steamItemId` | Product | Price (USD) |
   |---:|---|---:|
@@ -123,8 +120,8 @@ Required 2024+ Steam graphical asset sizes (older dimensions are rejected):
   | 1104 | 130 beech bucks | 9.99 |
   | 1105 | 280 beech bucks | 19.99 |
 
-- Create the 10 achievement definitions (IDs in `src/platform/steamFeatures.ts`, S4): `FIRST_DIG`, `BURIED_FIND`, `CHAIR_VIEW`, `NIGHT_BEACH`, `WALK_SHORE`, `FIRST_NEIGHBOR`, `CLAW_WIN`, `VENDING_PULL`, `CHECKPOINT_SAVED`, `FIVE_BEACHES`.
-- Create the Rich Presence `#Status_*` display tokens matching the presence strings in S4.
+  The old item IDs 1001–1018 are retired — never sell them for real money.
+- Remaining, in order: graphical assets/screenshots/trailer (Steamworks graphical assets are drag-and-drop; assets prepared outside the repo) → upload Windows/Linux builds to the depots and set a build live on `default` → create the Publisher Web API key (Users & Permissions → Manage Groups → Everyone → Create WebAPI Key), store it in Secret Manager as `beech-steam-web-api-key`, set GitHub vars `STEAM_ENABLED=1` + `STEAM_SANDBOX=1`, deploy → sandbox test purchase end to end (plus played-through-Steam 5 minutes) → submit store page and build for Valve review → publish Coming Soon after approval and wait ≥ 2 weeks → remove `STEAM_SANDBOX` for live purchases → launch.
 
 ## Milestones
 

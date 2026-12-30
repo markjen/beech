@@ -45,7 +45,11 @@ name: Deploy staging (Google Cloud Run)
 #   vars.APPLE_CLIENT_IDS          optional: accepted Apple client IDs, comma-separated
 #   vars.ADMIN_EMAILS              Google accounts allowed into the admin console
 # Staging deliberately has NO Stripe, NO Xsolla, NO merch, NO push
-# (VAPID/APNs/FCM) and NO Cloud Scheduler ticks. The game runs with
+# (VAPID/APNs/FCM), NO Steam (the desktop build points at production;
+# Steam config is production-only in deploy-gcp.yml, gated on
+# vars.STEAM_ENABLED — the beech-steam-web-api-key secret lives in
+# the production project, so enabling it must never name it here)
+# and NO Cloud Scheduler ticks. The game runs with
 # web checkout off and gift cards working against staging-only
 # secrets (beech-gift-code-pepper, beech-admin-token). See
 # docs/STAGING.md for the enablement steps if any of those are ever
