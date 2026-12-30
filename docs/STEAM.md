@@ -62,7 +62,7 @@ Linking used to refuse any account that already had saved data (409). It now mer
   (`bucks_10` … `bucks_200`, `$0.99`–`$19.99`) from `server/src/products.ts`
   sold via Steam Wallet (`ISteamMicroTxn`). All prices clear Valve's ~$0.49
   minimum transaction threshold. Valve takes 30%. The old item products
-  are off sale for real money and must not be created as Steam items.
+  are off sale for real money and must never be sold on Steam.
 - **Claw & vending machines:** Remain 100% free (no paid random draws).
 - **Flow:**
   1. `POST /api/store/steam/init { productId }` creates a `steam_orders` row (`BIGSERIAL` numeric `order_id`, migration 19) and calls `ISteamMicroTxn/InitTxn/v3` (or `ISteamMicroTxnSandbox/InitTxn/v3` when `STEAM_SANDBOX=1`).
@@ -106,7 +106,7 @@ Required 2024+ Steam graphical asset sizes (older dimensions are rejected):
 - Store page review (Valve estimates 2–3 business days), then publish "Coming Soon" — it must be visible ≥ 14 days before launch. Build review can take up to 14 business days.
 - `public/privacy.html` already mentions SteamID and Steam persona name.
 - UGC (beaches, first names, and beach names on the global shore and leaderboard; no chat; moderated via `beech-admin`) and in-app purchases are disclosed on the store page (content survey rated ESRB Everyone / PEGI 3 with In-Game Purchases and Users Interact descriptors; generative-AI disclosure answered Yes for pre-generated art/marketing, no live AI). Keep Apple/Google/Xsolla links out of the Steam listing and client.
-- Before launch: disable `STEAM_SANDBOX`, promote the reviewed build to `default`, and release (price stays Free).
+- Before launch: disable `STEAM_SANDBOX` and release the reviewed build already set live on `default` for review (price stays Free).
 
 **Steamworks state (Dec 30, 2026):**
 - Done: app `6041480` (free-to-play), depots `6041481`/`6041482`, store page (Jenerator Labs, January 2027 Coming Soon display), content survey, the 10 achievements with icons (`FIRST_DIG`, `BURIED_FIND`, `CHAIR_VIEW`, `NIGHT_BEACH`, `WALK_SHORE`, `FIRST_NEIGHBOR`, `CLAW_WIN`, `VENDING_PULL`, `CHECKPOINT_SAVED`, `FIVE_BEACHES`), Rich Presence localization, launch options, icons, EULA/redistributable settings, app data published.
