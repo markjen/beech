@@ -63,6 +63,23 @@ name: Deploy production (Google Cloud Run)
 #   beech-stripe-webhook-secret (the game endpoint's signing secret —
 #   not the merch endpoint's beech-stripe-merch-webhook-secret); both
 #   hold live keys as Version 2 (Version 1 was the test keys).
+# Steam (docs/STEAM.md), only once vars.STEAM_ENABLED=1:
+#   vars.STEAM_APP_ID               the Steam App ID (6041480; already set —
+#                                   it alone does NOT enable Steam config,
+#                                   so a deploy never names the secret below
+#                                   before it exists)
+#   vars.STEAM_SANDBOX              optional: 1 routes microtransactions to
+#                                   ISteamMicroTxnSandbox (test purchases);
+#                                   remove it (or set 0) for live purchases
+#   secret beech-steam-web-api-key  the Publisher Web API key from
+#                                   Steamworks (Users & Permissions →
+#                                   Manage Groups → Everyone → Create
+#                                   WebAPI Key)
+#   Enable only after that key exists in Steamworks AND is stored in
+#   Secret Manager as beech-steam-web-api-key; then set
+#   vars.STEAM_ENABLED=1 (with vars.STEAM_SANDBOX=1 for sandbox
+#   testing) and redeploy. Until then the game service deploys with
+#   no Steam env at all and Steam sign-in/IAP stay off server-side.
 # No keys are stored in GitHub: authentication is Workload Identity Federation,
 # and the database password lives in Secret Manager (beech-db-password).
 on:
@@ -172,6 +189,9 @@ jobs:
           PRINTFUL_STORE_ID: ${{ vars.PRINTFUL_STORE_ID }}
           MERCH_STRIPE_TAX: ${{ vars.MERCH_STRIPE_TAX }}
           PRINTFUL_DRAFTS_ONLY: ${{ vars.PRINTFUL_DRAFTS_ONLY }}
+          STEAM_ENABLED: ${{ vars.STEAM_ENABLED }}
+          STEAM_APP_ID: ${{ vars.STEAM_APP_ID }}
+          STEAM_SANDBOX: ${{ vars.STEAM_SANDBOX }}
         run: |
           PUSH_ENV=""
           PUSH_SECRETS=""
@@ -204,6 +224,17 @@ jobs:
             for v in MERCH_SUNGLASSES_VARIANT PRINTFUL_STORE_ID MERCH_STRIPE_TAX PRINTFUL_DRAFTS_ONLY; do
               if [ -n "${!v}" ]; then PUSH_ENV="$PUSH_ENV;$v=${!v}"; fi
             done
+          fi
+          # Steam sign-in + Wallet microtransactions (docs/STEAM.md).
+          # Gated on STEAM_ENABLED, not STEAM_APP_ID: the App ID var is
+          # already set, but the beech-steam-web-api-key secret does not
+          # exist until the Publisher Web API key is created in
+          # Steamworks and stored in Secret Manager — naming it earlier
+          # would break every deploy.
+          if [ "$STEAM_ENABLED" = "1" ]; then
+            PUSH_ENV="$PUSH_ENV;STEAM_APP_ID=$STEAM_APP_ID"
+            if [ -n "$STEAM_SANDBOX" ]; then PUSH_ENV="$PUSH_ENV;STEAM_SANDBOX=$STEAM_SANDBOX"; fi
+            PUSH_SECRETS="$PUSH_SECRETS,STEAM_WEB_API_KEY=beech-steam-web-api-key:latest"
           fi
           gcloud run deploy beech \
             --image "$IMAGE" \
