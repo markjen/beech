@@ -34,6 +34,9 @@ beforeAll(async () => {
   fs.writeFileSync(path.join(publicDir, 'hero-beach.jpg'), 'hero-beach-marker');
   fs.mkdirSync(path.join(publicDir, 'landing-assets'), { recursive: true });
   fs.writeFileSync(path.join(publicDir, 'landing-assets', 'hero-day.webp'), 'landing-asset-marker');
+  fs.mkdirSync(path.join(publicDir, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(publicDir, 'assets', 'app-abc123.js'), 'bundle-marker');
+  fs.writeFileSync(path.join(publicDir, 'empty.txt'), '');
   root = createRootApp(db, api, publicDir);
 });
 
@@ -307,5 +310,146 @@ describe('the landing page and host routing', () => {
     expect(html).toContain('Google Play');
     expect(lower).toContain('ios coming soon');
     expect(lower).not.toContain('apps.apple.com');
+  });
+});
+
+describe('static file Range requests', () => {
+  // hero-beach.jpg holds 'hero-beach-marker' (17 bytes). A crawler sent
+  // Range requests starting exactly at EOF on Dec 31, 2026; serve-static
+  // handed createReadStream start > end, threw ERR_OUT_OF_RANGE, and the
+  // 500s tripped the server-errors alert. Unsatisfiable ranges are 416.
+  const ranged = (range: string, p = '/hero-beach.jpg') =>
+    root.request(p, { headers: { Range: range } });
+
+  it('a range starting at or past EOF is 416, not a 500', async () => {
+    for (const range of ['bytes=17-', 'bytes=100-200', 'bytes=10-5']) {
+      const r = await ranged(range);
+      expect(r.status).toBe(416);
+      expect(r.headers.get('content-range')).toBe('bytes */17');
+    }
+  });
+
+  it('a satisfiable range serves just those bytes', async () => {
+    const r = await ranged('bytes=0-4');
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe('bytes 0-4/17');
+    expect(r.headers.get('content-length')).toBe('5');
+    expect(r.headers.get('content-type')).toContain('image/jpeg');
+    expect(r.headers.get('cache-control')).toBe('no-cache');
+    expect(await r.text()).toBe('hero-');
+  });
+
+  it('an end past EOF clamps to the last byte', async () => {
+    const r = await ranged('bytes=14-999');
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe('bytes 14-16/17');
+    expect(r.headers.get('content-length')).toBe('3');
+    expect(await r.text()).toBe('ker');
+  });
+
+  it('a suffix range serves the tail', async () => {
+    const r = await ranged('bytes=-6');
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe('bytes 11-16/17');
+    expect(await r.text()).toBe('marker');
+  });
+
+  it('multi-range and malformed ranges ignore the Range and serve the full file, never a 500', async () => {
+    for (const range of ['bytes=100-200,0-1', 'bytes=100-,0-1', 'bytes=+100-', 'bytes=100-xyz', 'bytes= 100-']) {
+      const r = await ranged(range);
+      expect(r.status).toBe(200);
+      expect(r.headers.get('content-length')).toBe('17');
+      expect(await r.text()).toBe('hero-beach-marker');
+    }
+  });
+
+  it('a non-GET range past EOF is answered, not handed to serveStatic', async () => {
+    const r = await root.request('/hero-beach.jpg', { method: 'POST', headers: { Range: 'bytes=17-' } });
+    expect(r.status).toBe(416);
+    expect(r.headers.get('content-range')).toBe('bytes */17');
+  });
+
+  it('HEAD with a range mirrors the GET headers with no body', async () => {
+    const r = await root.request('/hero-beach.jpg', { method: 'HEAD', headers: { Range: 'bytes=0-4' } });
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe('bytes 0-4/17');
+    expect(r.headers.get('content-length')).toBe('5');
+    expect(await r.text()).toBe('');
+    const past = await root.request('/hero-beach.jpg', { method: 'HEAD', headers: { Range: 'bytes=17-' } });
+    expect(past.status).toBe(416);
+  });
+
+  it('the range unit is case-insensitive', async () => {
+    const r = await ranged('BYTES=17-');
+    expect(r.status).toBe(416);
+  });
+
+  it('open-ended, oversized-suffix, and zero-suffix ranges', async () => {
+    const open = await ranged('bytes=14-');
+    expect(open.status).toBe(206);
+    expect(open.headers.get('content-range')).toBe('bytes 14-16/17');
+    expect(await open.text()).toBe('ker');
+    const bigSuffix = await ranged('bytes=-999');
+    expect(bigSuffix.status).toBe(206);
+    expect(bigSuffix.headers.get('content-range')).toBe('bytes 0-16/17');
+    expect(await bigSuffix.text()).toBe('hero-beach-marker');
+    expect((await ranged('bytes=-0')).status).toBe(416);
+  });
+
+  it('If-Range ignores the Range (no validators are emitted to match)', async () => {
+    const r = await root.request('/hero-beach.jpg', {
+      headers: { Range: 'bytes=0-4', 'If-Range': '"stale-etag"' },
+    });
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe('hero-beach-marker');
+  });
+
+  it('OPTIONS with a range gets serveStatic\'s plain 200, and plain 200s advertise ranges', async () => {
+    const r = await root.request('/hero-beach.jpg', { method: 'OPTIONS', headers: { Range: 'bytes=17-' } });
+    expect(r.status).toBe(200);
+    expect(r.headers.get('content-length')).toBe('17');
+    const plain = await root.request('/hero-beach.jpg');
+    expect(plain.status).toBe(200);
+    expect(plain.headers.get('accept-ranges')).toBe('bytes');
+  });
+
+  it('cache rules hold on ranged responses: bundles immutable, landing art a day', async () => {
+    const bundle = await ranged('bytes=0-5', '/assets/app-abc123.js');
+    expect(bundle.status).toBe(206);
+    expect(bundle.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(await bundle.text()).toBe('bundle');
+    const art = await ranged('bytes=0-6', '/landing-assets/hero-day.webp');
+    expect(art.status).toBe(206);
+    expect(art.headers.get('cache-control')).toBe('public, max-age=86400');
+  });
+
+  it('a range on an empty file is 416', async () => {
+    const r = await ranged('bytes=0-', '/empty.txt');
+    expect(r.status).toBe(416);
+    expect(r.headers.get('content-range')).toBe('bytes */0');
+  });
+
+  it('HEAD 416 mirrors the GET headers', async () => {
+    const r = await root.request('/hero-beach.jpg', { method: 'HEAD', headers: { Range: 'bytes=17-' } });
+    expect(r.status).toBe(416);
+    expect(r.headers.get('content-type')).toContain('text/plain');
+    expect(r.headers.get('content-length')).toBe(String('Range Not Satisfiable'.length));
+    expect(await r.text()).toBe('');
+  });
+
+  it('a range on a landing-host allowlisted asset is answered there too', async () => {
+    const r = await root.request('/hero-beach.jpg', { headers: { host: 'beech.games', Range: 'bytes=17-' } });
+    expect(r.status).toBe(416);
+    const ok = await root.request('/landing-assets/hero-day.webp', {
+      headers: { host: 'beech.games', Range: 'bytes=0-6' },
+    });
+    expect(ok.status).toBe(206);
+    expect(await ok.text()).toBe('landing');
+  });
+
+  it('a range on a missing file still falls through to the SPA', async () => {
+    const r = await ranged('bytes=0-4', '/no-such-file.png');
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain('beech-spa-marker');
   });
 });

@@ -8,8 +8,10 @@
 
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono, type Context } from 'hono';
+import { getMimeType } from 'hono/utils/mime';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { guideHtml, releaseNotesHtml, uniqueFinders } from './guide.js';
 import { storyHtml } from './story.js';
@@ -229,20 +231,112 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
   // the link shows a preview where it's pasted; everything else passes through
   const indexHtml = path.join(publicDir, 'index.html');
   root.get('/', createSharePageHandler(db, indexHtml));
+  // hashed bundles never change; landing artwork caches for a day; the page and service worker must revalidate
+  const staticCacheControl = (p: string) =>
+    p.includes('/assets/')
+      ? 'public, max-age=31536000, immutable'
+      : p.includes('/landing-assets/')
+        ? 'public, max-age=86400'
+        : 'no-cache';
+  // Range requests on static files are answered here, never by
+  // serveStatic: its range handling throws ERR_OUT_OF_RANGE (a 500, and a
+  // server-errors alert on Dec 31, 2026) when the range starts at or past
+  // EOF, serves the head of the file for a suffix range, and can promise
+  // a Content-Length longer than the body when the end overshoots EOF.
+  // So when a Range header targets an existing file, this middleware
+  // always answers: a single well-formed byte range gets 206/416, and
+  // anything else (multi-range, malformed, If-Range — we emit no
+  // validators it could match) ignores the Range and serves the full
+  // file, which RFC 9110 allows. Only a missing file falls through to
+  // serveStatic / the SPA below.
+  root.use('/*', async (c, next) => {
+    const range = c.req.header('range');
+    if (!range && c.req.method !== 'GET' && c.req.method !== 'HEAD' && c.req.method !== 'OPTIONS') return next();
+    // decode the way serveStatic does (partial decode on malformed
+    // escapes), so a file it would find is a file we answer for
+    let filename: string;
+    try {
+      filename = decodeURI(c.req.path);
+    } catch {
+      filename = c.req.path.replace(/(?:%[0-9A-Fa-f]{2})+/g, (match) => {
+        try {
+          return decodeURI(match);
+        } catch {
+          return match;
+        }
+      });
+    }
+    if (/(?:^|[/\\])\.{1,2}(?:$|[/\\])|[/\\]{2,}|\\/.test(filename)) return next();
+    let filePath = path.join(publicDir, filename);
+    let stats: fs.Stats | undefined;
+    try {
+      stats = fs.statSync(filePath);
+      if (stats.isDirectory()) {
+        filePath = path.join(filePath, 'index.html');
+        stats = fs.statSync(filePath);
+      }
+    } catch {
+      return next();
+    }
+    // exists but is not a regular file (a directory index that is itself
+    // a directory, a FIFO, ...): serveStatic would still range over it
+    if (!stats.isFile()) {
+      return range && c.req.method !== 'OPTIONS' ? c.text('404 Not Found', 404) : next();
+    }
+    // advertise ranges and set the cache rule up front: serveStatic's
+    // onFound runs after it builds the response, so headers set there
+    // are not reliably merged into it
+    c.header('Accept-Ranges', 'bytes');
+    c.header('Cache-Control', staticCacheControl('/' + path.relative(publicDir, filePath)));
+    if (!range || c.req.method === 'OPTIONS') return next();
+    const size = stats.size;
+    const headOnly = c.req.method === 'HEAD';
+    const serveFull = () => {
+      c.header('Content-Type', getMimeType(filePath) || 'application/octet-stream');
+      c.header('Accept-Ranges', 'bytes');
+      c.header('Content-Length', String(size));
+      c.header('Cache-Control', staticCacheControl('/' + path.relative(publicDir, filePath)));
+      if (headOnly) return c.body(null, 200);
+      return c.body(Readable.toWeb(fs.createReadStream(filePath)) as ReadableStream, 200);
+    };
+    if (c.req.header('if-range')) return serveFull();
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+    if (!m || (m[1] === '' && m[2] === '')) return serveFull();
+    const notSatisfiable = () => {
+      c.header('Content-Range', `bytes */${size}`);
+      c.header('Accept-Ranges', 'bytes');
+      c.header('Content-Type', 'text/plain; charset=utf-8');
+      c.header('Content-Length', String('Range Not Satisfiable'.length));
+      return headOnly ? c.body(null, 416) : c.text('Range Not Satisfiable', 416);
+    };
+    let start: number;
+    let end: number;
+    if (m[1] === '') {
+      // suffix range: the last N bytes
+      const suffix = parseInt(m[2], 10);
+      if (suffix === 0 || size === 0) return notSatisfiable();
+      start = Math.max(size - suffix, 0);
+      end = size - 1;
+    } else {
+      start = parseInt(m[1], 10);
+      end = m[2] === '' ? size - 1 : Math.min(parseInt(m[2], 10), size - 1);
+      if (start >= size || end < start) return notSatisfiable();
+    }
+    c.header('Content-Type', getMimeType(filePath) || 'application/octet-stream');
+    c.header('Accept-Ranges', 'bytes');
+    c.header('Content-Range', `bytes ${start}-${end}/${size}`);
+    c.header('Content-Length', String(end - start + 1));
+    c.header('Cache-Control', staticCacheControl('/' + path.relative(publicDir, filePath)));
+    if (headOnly) return c.body(null, 206);
+    return c.body(Readable.toWeb(fs.createReadStream(filePath, { start, end })) as ReadableStream, 206);
+  });
   root.use(
     '/*',
     serveStatic({
       root: path.relative(process.cwd(), publicDir) || '.',
       onFound: (p, c) => {
-        // hashed bundles never change; landing artwork caches for a day; the page and service worker must revalidate
-        c.header(
-          'Cache-Control',
-          p.includes('/assets/')
-            ? 'public, max-age=31536000, immutable'
-            : p.includes('/landing-assets/')
-              ? 'public, max-age=86400'
-              : 'no-cache',
-        );
+        c.header('Cache-Control', staticCacheControl(p));
+        c.header('Accept-Ranges', 'bytes');
       },
     }),
   );
