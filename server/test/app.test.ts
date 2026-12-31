@@ -87,6 +87,25 @@ describe('accounts', () => {
     expect((await req('/me', {}, 'nonsense')).status).toBe(401);
   });
 
+  it('session expiry is judged on the server clock, not the wall clock', async () => {
+    // createSession stamps expiry from cfg.now; requireUser must check it
+    // against the same clock. When it used Date.now(), a fixed-clock app
+    // (liveBeach.test.ts, Nov 1 2026) started 401ing every session once
+    // real time passed Nov 1 + SESSION_DAYS (Dec 31, 2026).
+    const fixed = createApp(db, {
+      googleClientIds: [],
+      appleClientIds: [],
+      allowedOrigins: [],
+      devAuth: true,
+      now: () => Date.UTC(2026, 10, 1, 6),
+    });
+    const r = await fixed.request('/auth/dev', json('POST', { name: 'fixed-clock' }));
+    expect(r.status).toBe(200);
+    const { token } = (await r.json()) as { token: string };
+    const me = await fixed.request('/me', { headers: { Authorization: `Bearer ${token}` } });
+    expect(me.status).toBe(200);
+  });
+
   it('google sign-in goes through the verifier', async () => {
     expect((await req('/auth/google', json('POST', { credential: 'forged' }))).status).toBe(401);
     const r = await req('/auth/google', json('POST', { credential: 'good-google-token' }));
