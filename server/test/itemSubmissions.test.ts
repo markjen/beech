@@ -391,3 +391,37 @@ it('a gifted community item carries its royalty: trading the gift in takes it ba
   expect(await credit(creator.token)).toBe(0);
   expect(await db.query('SELECT id FROM creator_royalties WHERE submission_id = $1 AND refunded_at IS NULL', [id])).toHaveLength(0);
 });
+
+it('submission/shore tokens mint and verify on the server clock, not the wall clock', async () => {
+  // createSession stamps sessions.expires_at from cfg.now; the scoped
+  // token's mint and verify must judge expiry on the same clock. When
+  // they used Date.now(), a fixed-clock app (Nov 1, 2026) could not mint
+  // once real time passed Nov 1 + SESSION_DAYS (Dec 31, 2026) — the
+  // session looked expired to the wall clock. See PR #327 for requireUser.
+  const fixedNow = () => Date.UTC(2026, 10, 1, 6);
+  const api = createApp(db, {
+    googleClientIds: [], appleClientIds: [], allowedOrigins: [], devAuth: true, now: fixedNow,
+  });
+  const fixedRoot = createRootApp(db, api, '/no-static-files-needed', { now: fixedNow });
+  const signIn = await fixedRoot.request('/api/auth/dev', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'fixed-clock-submitter' }),
+  });
+  expect(signIn.status).toBe(200);
+  const { token } = await signIn.json() as { token: string };
+  const connected = await fixedRoot.request('/api/item-submissions/connect', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  expect(connected.status, await connected.clone().text()).toBe(200);
+  const { token: scoped } = await connected.json() as { token: string };
+  // the shore verify (requireSubmissionSession) accepts it on the same clock
+  const items = await fixedRoot.request(shore + '/submit/items', {
+    headers: { Host: 'beechshore.com', Authorization: `Bearer ${scoped}` },
+  });
+  expect(items.status, await items.clone().text()).toBe(200);
+  expect(await items.json()).toMatchObject({ user: { name: 'fixed-clock-submitter' }, submissions: [] });
+  // and the game API's shore-account verify (requireShoreAccount) too
+  const summary = await fixedRoot.request('/api/shore-account/summary', {
+    headers: { Authorization: `Bearer ${scoped}` },
+  });
+  expect(summary.status, await summary.clone().text()).toBe(200);
+});

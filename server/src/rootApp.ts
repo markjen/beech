@@ -81,6 +81,8 @@ export const DEFAULT_STORE: StoreOptions = {
 export interface RootAppOptions {
   /** the sea's catch-up (docs/LIVE_SIM.md), shared with the game API when given; tests pass their own */
   live?: Pick<LiveBeaches, 'ensure'>;
+  /** the server clock, shared with the game API (cfg.now); unset: wall clock */
+  now?: () => number;
   shore?: ShoreOptions;
   landing?: LandingOptions;
   store?: StoreOptions;
@@ -108,9 +110,9 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
   // up with the sea since its last save (docs/LIVE_SIM.md)
   const live = opts.live ?? createLiveBeaches(db, Date.now, liveConfig(), (e) => logEvent(String(e.event), e));
   const catchUp = (id: string) => live.ensure(id);
-  const shoreHere = createShoreSite(db, { base: '', gameUrl: shore.gameUrl, publicUrl: shore.url, imageLimiter, publicDir, api, googleClientId: shore.googleClientId, appleClientId: shore.appleClientId, catchUp });
+  const shoreHere = createShoreSite(db, { base: '', gameUrl: shore.gameUrl, publicUrl: shore.url, imageLimiter, publicDir, api, googleClientId: shore.googleClientId, appleClientId: shore.appleClientId, catchUp, now: opts.now });
   const shoreUnder = createShoreSite(db, {
-    base: '/shore', gameUrl: shore.gameUrl, imageLimiter, canonicalOrigin: new URL(shore.url).origin, publicDir, api, googleClientId: shore.googleClientId, appleClientId: shore.appleClientId, catchUp,
+    base: '/shore', gameUrl: shore.gameUrl, imageLimiter, canonicalOrigin: new URL(shore.url).origin, publicDir, api, googleClientId: shore.googleClientId, appleClientId: shore.appleClientId, catchUp, now: opts.now,
   });
   // Universal Links / App Links (server/src/appLinks.ts): the association
   // files live on the hosts the links use, with no redirect — so these
