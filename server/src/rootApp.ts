@@ -8,8 +8,10 @@
 
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono, type Context } from 'hono';
+import { getMimeType } from 'hono/utils/mime';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { guideHtml, releaseNotesHtml, uniqueFinders } from './guide.js';
 import { storyHtml } from './story.js';
@@ -229,20 +231,79 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
   // the link shows a preview where it's pasted; everything else passes through
   const indexHtml = path.join(publicDir, 'index.html');
   root.get('/', createSharePageHandler(db, indexHtml));
+  // hashed bundles never change; landing artwork caches for a day; the page and service worker must revalidate
+  const staticCacheControl = (p: string) =>
+    p.includes('/assets/')
+      ? 'public, max-age=31536000, immutable'
+      : p.includes('/landing-assets/')
+        ? 'public, max-age=86400'
+        : 'no-cache';
+  // Range requests on static files are answered here, not by serveStatic:
+  // its range handling throws ERR_OUT_OF_RANGE (a 500, and a server-errors
+  // alert on Dec 31, 2026) when the range starts at or past EOF, serves
+  // the head of the file for a suffix range, and can promise a
+  // Content-Length longer than the body when the end overshoots EOF.
+  // Anything that is not a single well-formed byte range on an existing
+  // file falls through to serveStatic / the SPA below.
+  root.use('/*', async (c, next) => {
+    const range = c.req.header('range');
+    if (!range || c.req.method !== 'GET') return next();
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (!m || (m[1] === '' && m[2] === '')) return next();
+    let filename: string;
+    try {
+      filename = decodeURI(c.req.path);
+      if (/(?:^|[/\\])\.{1,2}(?:$|[/\\])|[/\\]{2,}|\\/.test(filename)) throw new Error();
+    } catch {
+      return next();
+    }
+    let filePath = path.join(publicDir, filename);
+    let stats: fs.Stats | undefined;
+    try {
+      stats = fs.statSync(filePath);
+      if (stats.isDirectory()) {
+        filePath = path.join(filePath, 'index.html');
+        stats = fs.statSync(filePath);
+      }
+    } catch {
+      return next();
+    }
+    if (!stats.isFile()) return next();
+    const size = stats.size;
+    let start: number;
+    let end: number;
+    if (m[1] === '') {
+      // suffix range: the last N bytes
+      const suffix = parseInt(m[2], 10);
+      if (suffix === 0 || size === 0) {
+        c.header('Content-Range', `bytes */${size}`);
+        c.header('Accept-Ranges', 'bytes');
+        return c.text('Range Not Satisfiable', 416);
+      }
+      start = Math.max(size - suffix, 0);
+      end = size - 1;
+    } else {
+      start = parseInt(m[1], 10);
+      end = m[2] === '' ? size - 1 : Math.min(parseInt(m[2], 10), size - 1);
+      if (start >= size || end < start) {
+        c.header('Content-Range', `bytes */${size}`);
+        c.header('Accept-Ranges', 'bytes');
+        return c.text('Range Not Satisfiable', 416);
+      }
+    }
+    c.header('Content-Type', getMimeType(filePath) || 'application/octet-stream');
+    c.header('Accept-Ranges', 'bytes');
+    c.header('Content-Range', `bytes ${start}-${end}/${size}`);
+    c.header('Content-Length', String(end - start + 1));
+    c.header('Cache-Control', staticCacheControl(filePath));
+    return c.body(Readable.toWeb(fs.createReadStream(filePath, { start, end })) as ReadableStream, 206);
+  });
   root.use(
     '/*',
     serveStatic({
       root: path.relative(process.cwd(), publicDir) || '.',
       onFound: (p, c) => {
-        // hashed bundles never change; landing artwork caches for a day; the page and service worker must revalidate
-        c.header(
-          'Cache-Control',
-          p.includes('/assets/')
-            ? 'public, max-age=31536000, immutable'
-            : p.includes('/landing-assets/')
-              ? 'public, max-age=86400'
-              : 'no-cache',
-        );
+        c.header('Cache-Control', staticCacheControl(p));
       },
     }),
   );

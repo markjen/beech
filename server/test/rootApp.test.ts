@@ -309,3 +309,51 @@ describe('the landing page and host routing', () => {
     expect(lower).not.toContain('apps.apple.com');
   });
 });
+
+describe('static file Range requests', () => {
+  // hero-beach.jpg holds 'hero-beach-marker' (17 bytes). A crawler sent
+  // Range requests starting exactly at EOF on Dec 31, 2026; serve-static
+  // handed createReadStream start > end, threw ERR_OUT_OF_RANGE, and the
+  // 500s tripped the server-errors alert. Unsatisfiable ranges are 416.
+  const ranged = (range: string, p = '/hero-beach.jpg') =>
+    root.request(p, { headers: { Range: range } });
+
+  it('a range starting at or past EOF is 416, not a 500', async () => {
+    for (const range of ['bytes=17-', 'bytes=100-200', 'bytes=10-5']) {
+      const r = await ranged(range);
+      expect(r.status).toBe(416);
+      expect(r.headers.get('content-range')).toBe('bytes */17');
+    }
+  });
+
+  it('a satisfiable range serves just those bytes', async () => {
+    const r = await ranged('bytes=0-4');
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe('bytes 0-4/17');
+    expect(r.headers.get('content-length')).toBe('5');
+    expect(r.headers.get('content-type')).toContain('image/jpeg');
+    expect(r.headers.get('cache-control')).toBe('no-cache');
+    expect(await r.text()).toBe('hero-');
+  });
+
+  it('an end past EOF clamps to the last byte', async () => {
+    const r = await ranged('bytes=14-999');
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe('bytes 14-16/17');
+    expect(r.headers.get('content-length')).toBe('3');
+    expect(await r.text()).toBe('ker');
+  });
+
+  it('a suffix range serves the tail', async () => {
+    const r = await ranged('bytes=-6');
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe('bytes 11-16/17');
+    expect(await r.text()).toBe('marker');
+  });
+
+  it('a range on a missing file still falls through to the SPA', async () => {
+    const r = await ranged('bytes=0-4', '/no-such-file.png');
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain('beech-spa-marker');
+  });
+});
