@@ -351,6 +351,56 @@ describe('static file Range requests', () => {
     expect(await r.text()).toBe('marker');
   });
 
+  it('multi-range and malformed ranges ignore the Range and serve the full file, never a 500', async () => {
+    for (const range of ['bytes=100-200,0-1', 'bytes=100-,0-1', 'bytes=+100-', 'bytes=100-xyz', 'bytes= 100-']) {
+      const r = await ranged(range);
+      expect(r.status).toBe(200);
+      expect(r.headers.get('content-length')).toBe('17');
+      expect(await r.text()).toBe('hero-beach-marker');
+    }
+  });
+
+  it('a non-GET range past EOF is answered, not handed to serveStatic', async () => {
+    const r = await root.request('/hero-beach.jpg', { method: 'POST', headers: { Range: 'bytes=17-' } });
+    expect(r.status).toBe(416);
+    expect(r.headers.get('content-range')).toBe('bytes */17');
+  });
+
+  it('HEAD with a range mirrors the GET headers with no body', async () => {
+    const r = await root.request('/hero-beach.jpg', { method: 'HEAD', headers: { Range: 'bytes=0-4' } });
+    expect(r.status).toBe(206);
+    expect(r.headers.get('content-range')).toBe('bytes 0-4/17');
+    expect(r.headers.get('content-length')).toBe('5');
+    expect(await r.text()).toBe('');
+    const past = await root.request('/hero-beach.jpg', { method: 'HEAD', headers: { Range: 'bytes=17-' } });
+    expect(past.status).toBe(416);
+  });
+
+  it('the range unit is case-insensitive', async () => {
+    const r = await ranged('BYTES=17-');
+    expect(r.status).toBe(416);
+  });
+
+  it('open-ended, oversized-suffix, and zero-suffix ranges', async () => {
+    const open = await ranged('bytes=14-');
+    expect(open.status).toBe(206);
+    expect(open.headers.get('content-range')).toBe('bytes 14-16/17');
+    expect(await open.text()).toBe('ker');
+    const bigSuffix = await ranged('bytes=-999');
+    expect(bigSuffix.status).toBe(206);
+    expect(bigSuffix.headers.get('content-range')).toBe('bytes 0-16/17');
+    expect(await bigSuffix.text()).toBe('hero-beach-marker');
+    expect((await ranged('bytes=-0')).status).toBe(416);
+  });
+
+  it('If-Range ignores the Range (no validators are emitted to match)', async () => {
+    const r = await root.request('/hero-beach.jpg', {
+      headers: { Range: 'bytes=0-4', 'If-Range': '"stale-etag"' },
+    });
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe('hero-beach-marker');
+  });
+
   it('a range on a missing file still falls through to the SPA', async () => {
     const r = await ranged('bytes=0-4', '/no-such-file.png');
     expect(r.status).toBe(200);
