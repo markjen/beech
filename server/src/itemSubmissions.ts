@@ -114,9 +114,8 @@ export async function createItemSubmission(db: Db, userId: string, form: FormDat
   return id;
 }
 
-export async function issueSubmissionSession(db: Db, sessionHash: string) {
+export async function issueSubmissionSession(db: Db, sessionHash: string, now: number) {
   const token = newSessionToken();
-  const now = Date.now();
   await db.query('DELETE FROM item_submission_sessions WHERE expires_at <= $1', [now]);
   const issued = await db.query(
     `INSERT INTO item_submission_sessions (token_hash, session_hash, expires_at)
@@ -128,7 +127,7 @@ export async function issueSubmissionSession(db: Db, sessionHash: string) {
   return token;
 }
 
-export const requireSubmissionSession = (db: Db) => createMiddleware<{ Variables: { submitter: { id: string; name: string } } }>(
+export const requireSubmissionSession = (db: Db, now: () => number) => createMiddleware<{ Variables: { submitter: { id: string; name: string } } }>(
   async (c, next) => {
     c.header('Cache-Control', 'no-store');
     const token = /^Bearer (\S+)$/.exec(c.req.header('Authorization') ?? '')?.[1] ?? '';
@@ -136,7 +135,7 @@ export const requireSubmissionSession = (db: Db) => createMiddleware<{ Variables
     const [submitter] = await db.query<{ id: string; name: string }>(
       `SELECT u.id, u.name FROM item_submission_sessions i JOIN sessions s ON s.token_hash = i.session_hash
        JOIN users u ON u.id = s.user_id WHERE i.token_hash = $1 AND i.expires_at > $2 AND s.expires_at > $2`,
-      [await hashToken(token), Date.now()],
+      [await hashToken(token), now()],
     );
     if (!submitter) return c.json({ error: 'Connect your Beech account again.' }, 401);
     c.set('submitter', submitter);

@@ -608,7 +608,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   ) => {
     const { tokenHash, user } = await createSession(who);
     if (onSignedIn) await onSignedIn(who);
-    return c.json({ token: await issueSubmissionSession(db, tokenHash), user });
+    return c.json({ token: await issueSubmissionSession(db, tokenHash, (cfg.now ?? Date.now)()), user });
   };
   app.post('/shore-auth/google', async (c) => {
     const { credential } = await body<{ credential?: string }>(c);
@@ -643,7 +643,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const submissionConnections = createRateLimiter(10);
   app.post('/item-submissions/connect', requireUser, async (c) => {
     if (!submissionConnections(c.get('user').id)) return c.json({ error: 'slow down' }, 429);
-    return c.json({ token: await issueSubmissionSession(db, c.get('tokenHash')) });
+    return c.json({ token: await issueSubmissionSession(db, c.get('tokenHash'), (cfg.now ?? Date.now)()) });
   });
 
   app.post('/auth/steam', async (c) => {

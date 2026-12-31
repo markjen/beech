@@ -143,7 +143,7 @@ The single list of what's left to do, for the owner and for agents.
 - [ ] **iOS release build fails: "Beech App Store" provisioning profile lacks Associated Domains** (2026-11-29): Release to stores run 46314399922 (0cd8493) failed at "Archive and upload to App Store Connect" with `Provisioning profile "Beech App Store" doesn't include the Associated Domains capability` / `doesn't include the com.apple.developer.associated-domains entitlement` (exit code 65, ** ARCHIVE FAILED **). The app has required the entitlement since PR #240 (058ab5d, 2026-11-29 08:45 PST) added `com.apple.developer.associated-domains` to `ios/App/App/App.entitlements` (applinks: play.beech.games, beech.markjen.com, beechshore.com) for Universal Links, but the stored App Store provisioning profile was never regenerated with that capability. Consequence: no new iOS build after the 2026-11-29 prod deploy, so no build newer than 50 exists for TestFlight. **Owner portal step: in the Apple Developer portal, enable Associated Domains on the Beech App ID, regenerate the "Beech App Store" provisioning profile, and update the stored profile used by the Release to stores workflow.** (Do not drop the entitlement to work around it — Universal Links for invite/visit links depend on it.)
 
 
-- [ ] **Thread the server clock through item-submission/shore tokens**
+- [x] **Thread the server clock through item-submission/shore tokens**
   (2026-12-31, found in PR #327 review): `server/src/itemSubmissions.ts`
   issues and verifies its 1-hour token on wall-clock `Date.now()`, but
   issuance gates on and caps by `sessions.expires_at`, which is stamped
@@ -154,7 +154,11 @@ The single list of what's left to do, for the owner and for agents.
   judge expiry on `cfg.now` (PR #327). Fix: pass the clock into
   `issueSubmissionSession`/`requireSubmissionSession` like merch's
   `MerchDeps.now`, and add a fixed-clock mint test. Test-clock only; no
-  prod impact.
+  prod impact. **Resolved 2026-12-31: both take the clock from their
+  callers (`cfg.now` in app.ts, shoreSite's `now`, threaded through
+  `createRootApp` opts so the shore verify shares it); fixed-clock
+  mint + shore/shore-account verify test in
+  server/test/itemSubmissions.test.ts.**
 
 - [x] **Apple sign-in on the web** (2026-11-26): added Apple JS SDK popup sign-in (`webAppleSignIn` in `src/net/account.ts`) to the web sign-in screen and Settings → connected sign-ins when `VITE_APPLE_CLIENT_ID` is set (`Dockerfile`, `deploy-gcp.yml`). Owner setup: create a Sign in with Apple Services ID for `play.beech.games` and set `vars.APPLE_CLIENT_ID` + include it in `vars.APPLE_CLIENT_IDS`.
 
