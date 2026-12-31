@@ -467,7 +467,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       [tokenHash],
     );
     const row = rows[0];
-    if (!row || Number(row.expires_at) < Date.now()) fail(401, 'session expired, sign in again');
+    if (!row || Number(row.expires_at) < (cfg.now ?? Date.now)()) fail(401, 'session expired, sign in again');
     c.set('user', { id: row!.id, name: row!.name });
     c.set('tokenHash', tokenHash);
     await next();
@@ -4688,7 +4688,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     c.header('Cache-Control', 'no-store');
     const m = /^Bearer\s+(\S+)$/.exec(c.req.header('Authorization') ?? '');
     if (!m) fail(401, 'Connect your Beech account.');
-    const now = Date.now();
+    const now = (cfg.now ?? Date.now)();
     const [row] = await db.query<User>(
       `SELECT u.id, u.name FROM item_submission_sessions i JOIN sessions s ON s.token_hash = i.session_hash
          JOIN users u ON u.id = s.user_id WHERE i.token_hash = $1 AND i.expires_at > $2 AND s.expires_at > $2`,
