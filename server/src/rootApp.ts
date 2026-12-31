@@ -251,14 +251,22 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
   // serveStatic / the SPA below.
   root.use('/*', async (c, next) => {
     const range = c.req.header('range');
-    if (!range || c.req.method === 'OPTIONS') return next();
+    if (!range && c.req.method !== 'GET' && c.req.method !== 'HEAD' && c.req.method !== 'OPTIONS') return next();
+    // decode the way serveStatic does (partial decode on malformed
+    // escapes), so a file it would find is a file we answer for
     let filename: string;
     try {
       filename = decodeURI(c.req.path);
-      if (/(?:^|[/\\])\.{1,2}(?:$|[/\\])|[/\\]{2,}|\\/.test(filename)) throw new Error();
     } catch {
-      return next();
+      filename = c.req.path.replace(/(?:%[0-9A-Fa-f]{2})+/g, (match) => {
+        try {
+          return decodeURI(match);
+        } catch {
+          return match;
+        }
+      });
     }
+    if (/(?:^|[/\\])\.{1,2}(?:$|[/\\])|[/\\]{2,}|\\/.test(filename)) return next();
     let filePath = path.join(publicDir, filename);
     let stats: fs.Stats | undefined;
     try {
@@ -270,14 +278,24 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
     } catch {
       return next();
     }
-    if (!stats.isFile()) return next();
+    // exists but is not a regular file (a directory index that is itself
+    // a directory, a FIFO, ...): serveStatic would still range over it
+    if (!stats.isFile()) {
+      return range && c.req.method !== 'OPTIONS' ? c.text('404 Not Found', 404) : next();
+    }
+    // advertise ranges and set the cache rule up front: serveStatic's
+    // onFound runs after it builds the response, so headers set there
+    // are not reliably merged into it
+    c.header('Accept-Ranges', 'bytes');
+    c.header('Cache-Control', staticCacheControl('/' + path.relative(publicDir, filePath)));
+    if (!range || c.req.method === 'OPTIONS') return next();
     const size = stats.size;
     const headOnly = c.req.method === 'HEAD';
     const serveFull = () => {
       c.header('Content-Type', getMimeType(filePath) || 'application/octet-stream');
       c.header('Accept-Ranges', 'bytes');
       c.header('Content-Length', String(size));
-      c.header('Cache-Control', staticCacheControl(filePath));
+      c.header('Cache-Control', staticCacheControl('/' + path.relative(publicDir, filePath)));
       if (headOnly) return c.body(null, 200);
       return c.body(Readable.toWeb(fs.createReadStream(filePath)) as ReadableStream, 200);
     };
@@ -287,6 +305,8 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
     const notSatisfiable = () => {
       c.header('Content-Range', `bytes */${size}`);
       c.header('Accept-Ranges', 'bytes');
+      c.header('Content-Type', 'text/plain; charset=utf-8');
+      c.header('Content-Length', String('Range Not Satisfiable'.length));
       return headOnly ? c.body(null, 416) : c.text('Range Not Satisfiable', 416);
     };
     let start: number;
@@ -306,7 +326,7 @@ export function createRootApp(db: Db, api: Hono<any, any, any>, publicDir: strin
     c.header('Accept-Ranges', 'bytes');
     c.header('Content-Range', `bytes ${start}-${end}/${size}`);
     c.header('Content-Length', String(end - start + 1));
-    c.header('Cache-Control', staticCacheControl(filePath));
+    c.header('Cache-Control', staticCacheControl('/' + path.relative(publicDir, filePath)));
     if (headOnly) return c.body(null, 206);
     return c.body(Readable.toWeb(fs.createReadStream(filePath, { start, end })) as ReadableStream, 206);
   });
