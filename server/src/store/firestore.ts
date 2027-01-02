@@ -148,8 +148,7 @@ import { beachJson, normalizeCode, ratingShown, type NodeRow, type Side } from '
 import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { StoreError } from './types.js';
-import type { BeechStore, CommandContext, InboxEntry, InboxSummary, MyBeach, UnitOfWork } from './store.js';
-import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
+import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, MyBeach, UnitOfWork } from './store.js';
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 

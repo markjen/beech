@@ -46,8 +46,6 @@ class FakeQuery {
     // FieldPath.documentId() is the only FieldPath the exemplars use.
     const name = typeof field === 'string' ? field : '__name__';
     return new FakeQuery(this.db, this.path, [...this.orders, { field: name, dir }], this.max, this.cursorId, this.filters);
-  orderBy(field: string, dir: 'asc' | 'desc' = 'asc') {
-    return new FakeQuery(this.db, this.path, [...this.orders, { field, dir }], this.max, this.cursorId, this.filters);
   }
   where(field: string, op: string, value: unknown) {
     return new FakeQuery(this.db, this.path, this.orders, this.max, this.cursorId, [
@@ -109,18 +107,6 @@ class FakeQuery {
         if (!this.orders.some((o) => o.field === '__name__')) {
           const d = cmp(x.id, y.id);
           return this.orders[this.orders.length - 1].dir === 'desc' ? -d : d;
-      // Fake-only divergence: a doc missing the orderBy field sorts as 0
-      // here, while real Firestore orderBy excludes such docs entirely.
-      // Don't write a test that relies on missing-field docs appearing.
-      // String fields compare as strings (commentId/id tie-breaks).
-      docs.sort((x, y) => {
-        for (const { field: f, dir } of this.orders) {
-          const xv = x.data()?.[f];
-          const yv = y.data()?.[f];
-          const d = typeof xv === 'string' || typeof yv === 'string'
-            ? String(xv ?? '').localeCompare(String(yv ?? ''))
-            : Number(xv ?? 0) - Number(yv ?? 0);
-          if (d) return dir === 'desc' ? -d : d;
         }
         return 0;
       });
@@ -779,6 +765,7 @@ describe('Firestore BeechStore exemplars', () => {
       { userId: 'u-nits', token: 'edit-nits', touch: true },
     );
     expect(fake.docs.get('users/u-nits/private/editSession')).toMatchObject({ lastSeenAt: ctx.now + 9000 });
+  });
 
   it('catalog comments: add/list newest-first, deleted author drops, author-only delete', async () => {
     const { fake, store } = seeded();
@@ -938,6 +925,8 @@ describe('Firestore BeechStore exemplars', () => {
       .toEqual({ count: 4, average: 4.3, mine: 5 });
     expect(await store.readModels.beachRating(ctx, { beachId: 'gone' }))
       .toEqual({ count: 0, average: null, mine: null });
+  });
+
   it('catalog: creatorForItem falls through a deleted top creator (PG JOIN parity)', async () => {
     const { fake, store } = seeded();
     fake.docs.set('users/runnerup', { name: 'Runner Up' });
