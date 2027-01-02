@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import { createDbStats, createRateLimiter, httpLogger, parseClientEvent } from '../src/observability.js';
+import { createDbStats, createRateLimiter, httpLogger, parseClientEvent, sanitizeTxLabel, txThresholdsFromEnv, type TxSample } from '../src/observability.js';
 
 /** Capture the JSON lines the logger writes via console.log / console.error. */
 function captureLogs() {
@@ -207,6 +207,106 @@ describe('createDbStats', () => {
     expect(slow[1]).toMatchObject({ operation: 'db.query', duration_ms: 600 });
     expect(JSON.stringify(slow)).not.toContain('SELECT');
     vi.restoreAllMocks();
+  });
+});
+
+describe('transaction-size metrics', () => {
+  const sample = (over: Partial<TxSample> = {}): TxSample => ({
+    label: 'tradein.buy',
+    durationMs: 10,
+    statements: 5,
+    writeStatements: 2,
+    rowsAffected: 3,
+    rowsReturned: 4,
+    committed: true,
+    ...over,
+  });
+
+  it('defaults thresholds to 50 statements / 250ms / 500 writes, env overrides win', () => {
+    expect(txThresholdsFromEnv({})).toEqual({ statements: 50, durationMs: 250, writes: 500 });
+    expect(txThresholdsFromEnv({ DB_TX_LOG_STATEMENTS: '10', DB_TX_LOG_MS: '100', DB_TX_LOG_WRITES: '20' }))
+      .toEqual({ statements: 10, durationMs: 100, writes: 20 });
+    // Garbage / non-positive values fall back instead of disabling the log.
+    expect(txThresholdsFromEnv({ DB_TX_LOG_STATEMENTS: 'nope', DB_TX_LOG_MS: '0', DB_TX_LOG_WRITES: '-1' }))
+      .toEqual({ statements: 50, durationMs: 250, writes: 500 });
+    // Fractional values are config typos: fall back, don't accept.
+    expect(txThresholdsFromEnv({ DB_TX_LOG_STATEMENTS: '10.5', DB_TX_LOG_MS: '99.9', DB_TX_LOG_WRITES: '0.5' }))
+      .toEqual({ statements: 50, durationMs: 250, writes: 500 });
+  });
+
+  it('sanitizes labels to low-cardinality or unlabeled', () => {
+    expect(sanitizeTxLabel('tradein.buy')).toBe('tradein.buy');
+    expect(sanitizeTxLabel(undefined)).toBe('unlabeled');
+    expect(sanitizeTxLabel('user 12345')).toBe('unlabeled');
+    expect(sanitizeTxLabel('x'.repeat(65))).toBe('unlabeled');
+    // Reserved for the overflow bucket: a literal '__other__' label must
+    // not collide with it.
+    expect(sanitizeTxLabel('__other__')).toBe('unlabeled');
+  });
+
+  it('logs db_large_transaction only over a threshold', () => {
+    const lines = captureLogs();
+    const stats = createDbStats(() => ({ total: 5, idle: 5, waiting: 0 }));
+    stats.recordTx(sample()); // under every threshold: counters only
+    stats.recordTx(sample({ statements: 50, durationMs: 250, rowsAffected: 500 })); // at, not over
+    stats.recordTx(sample({ statements: 51 }));
+    stats.recordTx(sample({ durationMs: 251, committed: false }));
+    stats.recordTx(sample({ label: 'refund.apply', rowsAffected: 1000, writeStatements: 1 }));
+    const large = lines.filter((l) => l.event === 'db_large_transaction');
+    expect(large).toHaveLength(3);
+    expect(large[0]).toMatchObject({ label: 'tradein.buy', statements: 51, committed: true, pool_total: 5 });
+    expect(large[1]).toMatchObject({ duration_ms: 251, committed: false });
+    expect(large[2]).toMatchObject({ label: 'refund.apply', rows_affected: 1000, write_statements: 1 });
+    const snap = stats.snapshot();
+    expect(snap.tx_count).toBe(5);
+    expect(snap.tx_committed).toBe(4);
+    expect(snap.tx_rolled_back).toBe(1);
+    expect(snap.tx_large).toBe(3);
+    vi.restoreAllMocks();
+  });
+
+  it('aggregates percentiles, maxima and per-label stats for db_summary', () => {
+    const stats = createDbStats(undefined, { statements: 1000, durationMs: 100000, writes: 100000 });
+    for (let i = 1; i <= 100; i++) {
+      stats.recordTx(sample({ label: i % 2 ? 'a.one' : 'b.two', statements: i, rowsAffected: i * 2, durationMs: i }));
+    }
+    const snap = stats.snapshot();
+    expect(snap.tx_statements_p50).toBe(51);
+    expect(snap.tx_statements_p95).toBe(96);
+    expect(snap.tx_statements_p99).toBe(100);
+    expect(snap.tx_writes_p99).toBe(200);
+    expect(snap.tx_duration_p95_ms).toBe(96);
+    expect(snap.tx_max_statements).toBe(100);
+    expect(snap.tx_max_writes).toBe(200);
+    expect(snap.tx_by_label['a.one']).toEqual({ count: 50, large: 0, max_statements: 99, max_writes: 198 });
+    expect(snap.tx_by_label['b.two'].count).toBe(50);
+  });
+
+  it('caps distinct labels, bucketing overflow as __other__', () => {
+    const stats = createDbStats(undefined, { statements: 1000, durationMs: 100000, writes: 100000 });
+    for (let i = 0; i < 70; i++) stats.recordTx(sample({ label: `label.${i}` }));
+    const labels = stats.snapshot().tx_by_label;
+    expect(Object.keys(labels)).toHaveLength(65); // 64 + __other__
+    expect(labels['__other__'].count).toBe(6);
+  });
+
+  it("a literal '__other__' label lands in 'unlabeled', not the overflow bucket", () => {
+    const stats = createDbStats(undefined, { statements: 1000, durationMs: 100000, writes: 100000 });
+    stats.recordTx(sample({ label: '__other__' }));
+    const labels = stats.snapshot().tx_by_label;
+    expect(labels['__other__']).toBeUndefined();
+    expect(labels['unlabeled'].count).toBe(1);
+  });
+
+  it('snapshot copies per-label stats instead of sharing live objects', () => {
+    const stats = createDbStats(undefined, { statements: 1000, durationMs: 100000, writes: 100000 });
+    stats.recordTx(sample());
+    const snap = stats.snapshot();
+    snap.tx_by_label['tradein.buy'].count = 999; // consumer mutation
+    stats.recordTx(sample()); // aggregator keeps counting from its own state
+    const snap2 = stats.snapshot();
+    expect(snap2.tx_by_label['tradein.buy'].count).toBe(2);
+    expect(snap.tx_by_label['tradein.buy'].count).toBe(999); // first snapshot unchanged by later records
   });
 });
 

@@ -27,7 +27,7 @@ function borrowed(db: Db, onClose?: () => Promise<void>): Db {
     query: (sql, params) => db.query(sql, params),
     exec: (sql) => db.exec(sql),
     withLock: (key, fn) => db.withLock(key, fn),
-    withTransaction: (fn) => db.withTransaction(fn),
+    withTransaction: (fn, label) => db.withTransaction(fn, label),
     stats: db.stats ? () => db.stats!() : undefined,
     close: onClose ?? (() => Promise.resolve()),
   };
