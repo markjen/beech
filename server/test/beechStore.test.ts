@@ -1,7 +1,8 @@
-// BeechStore skeleton contract tests (Firestore migration #330): the three
-// implemented exemplars behave exactly as the code they were lifted from,
-// everything else is a tracked NotImplemented, DATA_BACKEND parsing fails
-// fast, and the raw-SQL ratchet holds its baseline.
+// BeechStore contract tests (Firestore migration #330): implemented
+// commands (Stage 1 exemplars + Stage 3 wave 1 reads) behave exactly as
+// the code they were lifted from, everything else is a tracked
+// NotImplemented, DATA_BACKEND parsing fails fast, and the raw-SQL
+// ratchet holds its baseline.
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -45,11 +46,57 @@ describe('BeechStore exemplars (Postgres)', () => {
     );
     const store = createPgStore(db);
     const viaStore = await store.beaches.byCode(ctx, { code: 'k7f 2qx' });
-    const viaShore = await shoreGraph(db).nodeByCode('k7f 2qx');
+    const viaShore = await shoreGraph(db, store.beaches).nodeByCode('k7f 2qx');
     expect(viaStore).toEqual(viaShore);
     expect(viaStore?.id).toBe(beachId);
     expect(await store.beaches.byCode(ctx, { code: 'short' })).toBeNull();
     expect(await store.beaches.byCode(ctx, { code: 'ZZZZZZ' })).toBeNull();
+    // byId: same projection, parity with the shoreGraph delegate.
+    expect(await store.beaches.byId(ctx, { beachId })).toEqual(viaStore);
+    expect(await shoreGraph(db, store.beaches).nodeById(beachId)).toEqual(viaStore);
+    expect(await store.beaches.byId(ctx, { beachId: randomUUID() })).toBeNull();
+  });
+
+  it('accounts.sessionUser matches the requireUser lookup, incl. expiry passthrough', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const expires = ctx.now + 86_400_000;
+    await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
+      'hash-wave1', user, ctx.now, expires,
+    ]);
+    expect(await store.accounts.sessionUser(ctx, { tokenHash: 'hash-wave1' })).toEqual({
+      id: user, name: 'Store Tester', expiresAt: expires,
+    });
+    expect(await store.accounts.sessionUser(ctx, { tokenHash: 'no-such-hash' })).toBeNull();
+    // Expired row: the command still returns it — expiry is the caller's
+    // call against its clock (requireUser rejects expiresAt < now), so
+    // the command must not filter it out or the caller can't tell an
+    // expired session from an unknown token.
+    const expiredAt = ctx.now - 1;
+    await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
+      'hash-expired', user, ctx.now - 86_400_000, expiredAt,
+    ]);
+    const expired = await store.accounts.sessionUser(ctx, { tokenHash: 'hash-expired' });
+    expect(expired).toEqual({ id: user, name: 'Store Tester', expiresAt: expiredAt });
+    expect(expired!.expiresAt < ctx.now).toBe(true); // caller decides: reject
+  });
+
+  it('readModels.voteCounts aggregates item_votes exactly as itemCatalog did', async () => {
+    const store = createPgStore(db);
+    const a = await seedUser();
+    const b = await seedUser();
+    await db.query(
+      'INSERT INTO item_votes (item_id, user_id, created_at) VALUES ($1, $2, $3), ($1, $4, $3), ($5, $2, $3)',
+      ['wave1-shell', a, ctx.now, b, 'wave1-star'],
+    );
+    const counts = await store.readModels.voteCounts(ctx);
+    expect(counts['wave1-shell']).toBe(2);
+    expect(counts['wave1-star']).toBe(1);
+    // Parity with the verbatim aggregate run directly.
+    const rows = await db.query<{ item_id: string; n: string }>('SELECT item_id, COUNT(*) AS n FROM item_votes GROUP BY item_id');
+    const direct: Record<string, number> = {};
+    for (const r of rows) direct[r.item_id] = Number(r.n);
+    expect(counts).toEqual(direct);
   });
 
   it('money.credit + money.balance: debt paid first, ledger written, parity with creditBalance', async () => {
@@ -108,9 +155,9 @@ describe('BeechStore exemplars (Postgres)', () => {
   it('every tracked command throws NotImplementedError; exemplars are not tracked', async () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
-    // in store.ts is either an implemented exemplar or tracked here, so a
-    // declared-but-untracked command fails this test. 77 declared - 3
-    // exemplars = 74 tracked; update the exact count as extraction lands.
+    // in store.ts is either implemented or tracked here, so a
+    // declared-but-untracked command fails this test. 77 declared - 6
+    // implemented = 71 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', ReadModels: 'readModels',
@@ -122,17 +169,21 @@ describe('BeechStore exemplars (Postgres)', () => {
       const block = src.match(new RegExp(`export interface ${iface} \\{([\\s\\S]*?)\\n\\}`))?.[1] ?? '';
       for (const m of block.matchAll(/^ {2}(\w+)\(/gm)) declared.push(`${area}.${m[1]}`);
     }
+    const implemented = [
+      'beaches.byCode', 'beaches.byId', 'money.balance', 'money.credit',
+      'accounts.sessionUser', 'readModels.voteCounts',
+    ];
     expect(declared.length).toBe(77);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(74);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(71);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
-      declared.filter((c) => !['beaches.byCode', 'money.balance', 'money.credit'].includes(c)).sort(),
+      declared.filter((c) => !implemented.includes(c)).sort(),
     );
     for (const cmd of NOT_IMPLEMENTED_COMMANDS) {
       const [area, name] = cmd.split('.');
       await expect(store[area][name](), cmd).rejects.toBeInstanceOf(NotImplementedError);
     }
-    for (const implemented of ['beaches.byCode', 'money.balance', 'money.credit']) {
-      expect(NOT_IMPLEMENTED_COMMANDS).not.toContain(implemented);
+    for (const cmd of implemented) {
+      expect(NOT_IMPLEMENTED_COMMANDS).not.toContain(cmd);
     }
   });
 });

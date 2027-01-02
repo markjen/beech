@@ -2,25 +2,35 @@
 // verbatim, executed on the same Db/tx the handler used — a pure refactor
 // when call sites migrate, behavior-identical by construction.
 //
-// Skeleton status: three exemplar commands are implemented, chosen because
-// each is self-contained today (one statement, no handler state) and together
-// they cover the shapes the rest must follow:
-// - beaches.byCode  — shore read; the NODE/BEACH projection shoreGraph uses.
-// - money.balance   — point read of credit + debt (never separable).
-// - money.credit    — the debt-first credit CTE from bucksDb.creditBalance,
-//                     balance+ledger in one statement (SandBucks CreditIn).
-// Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS is the
-// tracked list later PRs shrink. No call sites use this yet.
+// Implemented: the Stage 1 exemplars (beaches.byCode, money.balance,
+// money.credit — the debt-first credit CTE from bucksDb.creditBalance,
+// balance+ledger in one statement) plus Stage 3 wave 1 reads
+// (beaches.byId, accounts.sessionUser, readModels.voteCounts), whose call
+// sites are migrated. Everything else throws NotImplementedError;
+// NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
 
 import type { Db } from '../db.js';
 import { BEACH, NODE, normalizeCode, type NodeRow } from '../shore.js';
 import { stubArea } from './stubs.js';
-export { NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
+export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import type { BeechStore, UnitOfWork } from './store.js';
 
 export function createPgStore(db: Db): BeechStore {
   const store: BeechStore = {
-    accounts: stubArea('accounts') as unknown as BeechStore['accounts'],
+    accounts: {
+      ...stubArea('accounts'),
+      // Verbatim from requireUser (app.ts): session row joined to its user.
+      // Expiry is the caller's call against its clock, as today.
+      sessionUser: async (_ctx, { tokenHash }) => {
+        const rows = await db.query<{ id: string; name: string; expires_at: string }>(
+          'SELECT u.id, u.name, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1',
+          [tokenHash],
+          'accounts.sessionUser',
+        );
+        const row = rows[0];
+        return row ? { id: row.id, name: row.name, expiresAt: Number(row.expires_at) } : null;
+      },
+    } as BeechStore['accounts'],
     beaches: {
       ...stubArea('beaches'),
       // Verbatim from shoreGraph().nodeByCode (shore.ts), incl. code
@@ -30,6 +40,9 @@ export function createPgStore(db: Db): BeechStore {
         if (code.length !== 6) return null;
         return (await db.query<NodeRow>(`SELECT ${NODE} FROM ${BEACH} WHERE b.code = $1`, [code], 'shore.nodeByCode'))[0] ?? null;
       },
+      // Verbatim from shoreGraph().nodeById (shore.ts).
+      byId: async (_ctx, { beachId }) =>
+        (await db.query<NodeRow>(`SELECT ${NODE} FROM ${BEACH} WHERE b.id = $1`, [beachId], 'shore.nodeById'))[0] ?? null,
     } as BeechStore['beaches'],
     economy: stubArea('economy') as unknown as BeechStore['economy'],
     money: {
@@ -73,7 +86,20 @@ export function createPgStore(db: Db): BeechStore {
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],
     comms: stubArea('comms') as unknown as BeechStore['comms'],
-    readModels: stubArea('readModels') as unknown as BeechStore['readModels'],
+    readModels: {
+      ...stubArea('readModels'),
+      // Verbatim from itemCatalog.voteCounts.
+      voteCounts: async () => {
+        const rows = await db.query<{ item_id: string; n: string }>(
+          'SELECT item_id, COUNT(*) AS n FROM item_votes GROUP BY item_id',
+          [],
+          'readModels.voteCounts',
+        );
+        const out: Record<string, number> = {};
+        for (const r of rows) out[r.item_id] = Number(r.n);
+        return out;
+      },
+    } as unknown as BeechStore['readModels'],
     admin: stubArea('admin') as unknown as BeechStore['admin'],
     // One Postgres transaction; nested transact joins it (db.withTransaction
     // semantics). The callback still obeys the purity contract so the same

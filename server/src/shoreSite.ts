@@ -52,10 +52,10 @@ import {
   RARITY_LABEL,
   toggleVote,
   voteCount,
-  voteCounts,
 } from './itemCatalog.js';
 import { createRateLimiter, logEvent } from './observability.js';
 import { BEACH, NODE, imageVersion, isPublic, normalizeCode, shoreGraph, type NodeRow, type Step } from './shore.js';
+import { createPgStore } from './store/pg.js';
 import { createItemSubmission, creatorSubmissions, limitUpload, multipart, requireSubmissionSession } from './itemSubmissions.js';
 import { assetExample, assetSchema } from './submissionAssets.js';
 import { connectContent, specContent, submissionContent } from './submissionPage.js';
@@ -160,8 +160,9 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
   const base = cfg.base.replace(/\/$/, '');
   // routes below are relative to the base; fetch() is called with the full path
   const app = base ? new Hono().basePath(base) : new Hono();
-  const graph = shoreGraph(db);
   const now = () => cfg.now?.() ?? Date.now();
+  const store = createPgStore(db);
+  const graph = shoreGraph(db, store.beaches, now);
   const game = cfg.gameUrl.replace(/\/$/, '');
   const href = (p: string) => (p === '/' ? base || '/' : `${base}${p}`);
   /** absolute URL on this site, for sharing and previews */
@@ -883,7 +884,7 @@ ${
   const itemLinks = { href, img: (id: string) => href(`/items/img/${id}.png`) };
 
   app.get('/items', async (c) => {
-    const counts = await voteCounts(db);
+    const counts = await store.readModels.voteCounts({ now: now() });
     const url = abs(c, '/items');
     return html(
       c,

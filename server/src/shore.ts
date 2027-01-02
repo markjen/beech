@@ -10,6 +10,7 @@
 
 import type { Db } from './db.js';
 import { RATING_SHOWN_AT } from './inbox.js';
+import type { Beaches } from './store/store.js';
 
 export const SIDES = ['left', 'right'] as const;
 export type Side = (typeof SIDES)[number];
@@ -115,14 +116,12 @@ function rowsTag(sections: readonly string[] | string | null | undefined): strin
 /** Can anyone, signed in or not, see this beach (beechshore.com)? On the shore and saved. */
 export const isPublic = (r: Pick<NodeRow, 'on_shore' | 'saved'>): boolean => !!r.on_shore && !!r.saved;
 
-export function shoreGraph(db: Db) {
-  const nodeById = async (id: string): Promise<NodeRow | null> =>
-    (await db.query<NodeRow>(`SELECT ${NODE} FROM ${BEACH} WHERE b.id = $1`, [id], 'shore.nodeById'))[0] ?? null;
-  const nodeByCode = async (raw: string): Promise<NodeRow | null> => {
-    const code = normalizeCode(raw ?? '');
-    if (code.length !== 6) return null;
-    return (await db.query<NodeRow>(`SELECT ${NODE} FROM ${BEACH} WHERE b.code = $1`, [code], 'shore.nodeByCode'))[0] ?? null;
-  };
+/** Node lookups go through BeechStore (Stage 3 wave 1, #330); the walk
+    queries below migrate with readModels.shoreWalk. `now` feeds the
+    CommandContext; these reads ignore it. */
+export function shoreGraph(db: Db, beaches: Pick<Beaches, 'byId' | 'byCode'>, now: () => number = Date.now) {
+  const nodeById = (id: string): Promise<NodeRow | null> => beaches.byId({ now: now() }, { beachId: id });
+  const nodeByCode = (raw: string): Promise<NodeRow | null> => beaches.byCode({ now: now() }, { code: raw });
   /** which beach is on beach `id`'s `side`, if any */
   const linked = async (id: string, side: Side): Promise<NodeRow | null> =>
     (

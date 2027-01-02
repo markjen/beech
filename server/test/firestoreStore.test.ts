@@ -9,7 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Firestore } from '@google-cloud/firestore';
 import { createFirestoreStore, openFirestoreFromEnv } from '../src/store/firestore.js';
-import { NOT_IMPLEMENTED_COMMANDS } from '../src/store/stubs.js';
+import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from '../src/store/stubs.js';
 import { NotImplementedError, StoreError } from '../src/store/types.js';
 
 type Data = Record<string, unknown>;
@@ -227,6 +227,17 @@ describe('Firestore BeechStore exemplars', () => {
     expect(fake.txCount).toBe(before + 1);
   });
 
+  it('byId point-reads the same projection as byCode', async () => {
+    const { store } = seeded();
+    const viaCode = await store.beaches.byCode(ctx, { code: 'K7F2QX' });
+    expect(await store.beaches.byId(ctx, { beachId: 'b1' })).toEqual(viaCode);
+    expect(await store.beaches.byId(ctx, { beachId: 'missing' })).toBeNull();
+    // Empty/slash ids: null like PG's no-row result, never a doc() throw
+    // or a path traversal into a subcollection.
+    expect(await store.beaches.byId(ctx, { beachId: '' })).toBeNull();
+    expect(await store.beaches.byId(ctx, { beachId: 'b1/extra' })).toBeNull();
+  });
+
   it('non-integer cents is a conflict and writes nothing', async () => {
     const { fake, store } = seeded();
     const err = await store.money
@@ -263,7 +274,9 @@ describe('Firestore BeechStore exemplars', () => {
   it('every tracked command throws NotImplementedError on Firestore too', async () => {
     const { store } = seeded();
     const s = store as unknown as Record<string, Record<string, () => Promise<unknown>>>;
-    for (const cmd of NOT_IMPLEMENTED_COMMANDS) {
+    // Includes commands implemented on Postgres whose Firestore shape has
+    // not landed yet (stubs.ts reasons).
+    for (const cmd of [...NOT_IMPLEMENTED_COMMANDS, ...FIRESTORE_NOT_IMPLEMENTED_COMMANDS]) {
       const [area, name] = cmd.split('.');
       await expect(s[area][name](), cmd).rejects.toBeInstanceOf(NotImplementedError);
     }

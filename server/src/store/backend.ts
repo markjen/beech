@@ -1,9 +1,13 @@
-// DATA_BACKEND selection (plan §12): postgres is the default and remains
-// the backend every production call site runs on. `firestore` (Stage 1,
-// #330) wires only the BeechStore exemplars (beaches.byCode,
-// money.balance, money.credit) to a named Firestore database; it requires
-// explicit FIRESTORE_PROJECT_ID/FIRESTORE_DATABASE_ID so selecting it can
-// never silently fall back to Postgres or point at a default database.
+// DATA_BACKEND selection (plan §12): postgres is the default. Production
+// call sites pin Postgres until cutover — they construct createPgStore
+// directly (app.ts, shoreSite.ts), so DATA_BACKEND does not switch any
+// serving path yet. `firestore` (#330) only selects the Firestore store
+// in createStoreFromEnv (factory.ts; proof/test wiring), where the
+// implemented commands are beaches.byCode/byId and money.balance/credit
+// (accounts.sessionUser and readModels.voteCounts are Postgres-only so
+// far, tracked in stubs.ts); it requires explicit
+// FIRESTORE_PROJECT_ID/FIRESTORE_DATABASE_ID so selecting it can never
+// silently fall back to Postgres or point at a default database.
 // Unset/empty means postgres, so existing deployments are byte-identical.
 
 export type DataBackend = 'postgres' | 'firestore';
