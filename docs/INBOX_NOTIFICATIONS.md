@@ -12,13 +12,24 @@ owner's setup for it is done ("Turning on push: owner steps", below).
 a player's devices subscribing, unsubscribing, signing out and being
 forgotten by the push service; blocks, muted kinds and reads; and two push
 senders at once. Its rules: a row reaches each device at most once, one
-push an hour, nothing in quiet hours, never a star, and nothing reaches a
-device after an unsubscribe, sign-out, block or mute has returned. The
-sender commits its claim under the player's push lock (`push_state`,
-`FOR UPDATE`), then retakes that lock and locks the subscription rows to
-recheck eligibility and send. Block and mute take the same push lock.
-A crash after the claim can drop the notification. The inbox entry stays
-available, and a later tick skips the claim. Tests: `server/test/stateMachines/push.test.ts`.
+push an hour, nothing in quiet hours, never a star, and — since claim
+tokens (migration 57, plan §5.3) — no dispatch is initiated on a
+pre-dispatch recheck that observes an unsubscribe, sign-out, block or
+mute; a dispatch already in flight when one lands may still complete
+(the D1 residual; Push.tla modeled the stronger pre-claim-token form,
+EffectOutbox.tla governs dispatch). The sender commits a claim
+(`push_claims` + `push_state.claim_id`/`claimed_at`) under the player's
+push lock, rechecks eligibility under the lock and marks the claim
+dispatching with its target subscription generations, sends outside any
+transaction, then completes under the lock rechecking claim currency.
+A 410 deletes only the exact subscription generation dispatched to, so a
+rebound endpoint survives a stale claim. Ambiguous provider outcomes are
+unknown/lost and never resubmitted (loss policy); `submitted` in logs
+means provider-accepted, not device-delivered. A crash after the claim
+can drop the notification; the claim is recovered as lost, the inbox
+entry stays available, and no tick resubmits it. `PUSH_CLAIM_TOKENS=0`
+is the emergency stop (no claims or dispatch; due rows wait).
+Tests: `server/test/stateMachines/push.test.ts`.
 
 ### Push: as built (2026-11-26)
 

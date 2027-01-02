@@ -1337,6 +1337,38 @@ const MIGRATIONS: string[] = [
      SET reversed_units = units, reversed_cents = credit_cents
    WHERE refunded_at IS NOT NULL;
   `,
+
+  // 58: push claim tokens (docs/FIRESTORE_MIGRATION.md §5.3, #330;
+  // specs/tla/EffectOutbox.tla loss policy). The sender no longer holds
+  // locks across the provider call: a claim row is committed first
+  // (push_claims + push_state.claim_id/claimed_at), eligibility is
+  // rechecked immediately before dispatch, the send happens outside any
+  // transaction, and completion rechecks claim currency. A subscription's
+  // generation bumps on every rebind (subscribe upsert), so a stale 410
+  // from an old claim can only delete the exact generation it dispatched
+  // to, never a rebound endpoint. Claim states: claimed -> dispatching ->
+  // done | lost (ambiguous/crashed: outcome unknown, never resubmitted)
+  // | abandoned (recheck found nothing eligible).
+  `
+  ALTER TABLE push_subscriptions ADD COLUMN generation BIGINT NOT NULL DEFAULT 0;
+  ALTER TABLE push_state ADD COLUMN claim_id TEXT;
+  ALTER TABLE push_state ADD COLUMN claimed_at BIGINT;
+  CREATE TABLE push_claims (
+    id TEXT PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    claimed_at BIGINT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('claimed', 'dispatching', 'done', 'lost', 'abandoned')),
+    inbox_ids BIGINT[] NOT NULL DEFAULT '{}',
+    targets JSONB NOT NULL DEFAULT '[]'::jsonb,
+    dispatch_started_at BIGINT,
+    completed_at BIGINT,
+    submitted INTEGER NOT NULL DEFAULT 0,
+    gone INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    unknown INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX push_claims_user ON push_claims (user_id, claimed_at DESC);
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

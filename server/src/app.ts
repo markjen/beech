@@ -5010,8 +5010,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const them = await nodeByCode(c.req.param('code') ?? '');
     if (!them) fail(404, 'no beach has that code');
     if (them!.owner_id === c.get('user').id) fail(400, "that's you");
-    // under the push lock, so a push being sent now finishes first and none
-    // after this returns carries them (specs/tla/Push.tla, Block)
+    // under the push lock, so this serializes against a push claim and its
+    // pre-dispatch recheck: no dispatch initiated after a recheck observing
+    // the block carries them; one already in flight may complete (D1)
     await db.withTransaction(async (tx) => {
       await lockPush(tx, c.get('user').id);
       await tx.query('INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [
@@ -5060,12 +5061,15 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (platform === 'web' && !(keyOk(b.keys?.p256dh, 65) && keyOk(b.keys?.auth, 16))) fail(400, 'that is not a push subscription');
     const tz = validTz(b.tz) ? b.tz : 'UTC';
     const me = c.get('user').id;
-    // one row per endpoint: a device that signs in as someone else moves to them
+    // one row per endpoint: a device that signs in as someone else moves to
+    // them; every rebind bumps generation so a stale claim's 410 cleanup
+    // can never delete the rebound subscription (migration 57)
     await db.query(
       `INSERT INTO push_subscriptions (user_id, session_hash, platform, endpoint, p256dh, auth, tz, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, session_hash = EXCLUDED.session_hash,
-         platform = EXCLUDED.platform, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, tz = EXCLUDED.tz, created_at = EXCLUDED.created_at`,
+         platform = EXCLUDED.platform, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, tz = EXCLUDED.tz, created_at = EXCLUDED.created_at,
+         generation = push_subscriptions.generation + 1`,
       [me, c.get('tokenHash'), platform, b.endpoint, platform === 'web' ? b.keys!.p256dh : null, platform === 'web' ? b.keys!.auth : null, tz, clock()],
     );
     await db.query(
@@ -5075,7 +5079,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     return c.body(null, 204);
   });
 
-  // DELETE /push/subscribe { endpoint }: this device stops (waits for a send in progress)
+  // DELETE /push/subscribe { endpoint }: this device stops. It no longer
+  // waits for a send in progress: the pre-dispatch recheck observes the
+  // deletion and initiates no dispatch to it; an in-flight dispatch may
+  // still complete (D1 residual).
   app.delete('/push/subscribe', requireUser, async (c) => {
     const { endpoint } = await body<{ endpoint?: unknown }>(c);
     if (typeof endpoint !== 'string') fail(400, 'which endpoint?');
@@ -5089,7 +5096,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   };
   app.get('/notify-prefs', requireUser, async (c) => c.json(await prefsOf(c.get('user').id)));
 
-  // PUT /notify-prefs { gifts?, neighbors?, invites?, beach?, news? }: under the push lock (Push.tla, Mute)
+  // PUT /notify-prefs { gifts?, neighbors?, invites?, beach?, news? }: under
+  // the push lock, serializing against claim/recheck (in-flight may complete)
   app.put('/notify-prefs', requireUser, async (c) => {
     const b = await body<Partial<Record<NotifyPref, unknown>>>(c);
     const me = c.get('user').id;
