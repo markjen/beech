@@ -17,8 +17,6 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'economy.claimPull', 'economy.claimPaidPull',
   'economy.recordDigFind',
   'economy.guideStep', 'economy.claimReferral',
-  'money.ledger',
-  'admin.stats',
 ];
 
 /** Implemented on Postgres (call sites migrated) but not yet on Firestore,
@@ -115,6 +113,34 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // 7-day window. Until those writers exist, reading the counters
   // would lie (stars alone is maintained today), so it waits.
   'readModels.leaderboard',
+  // Wave 8 admin remainder + ledger: sessions, gift-card/promo admin,
+  // beach read/update/new-code, ledger adjustment/forgiveness,
+  // system-message/audit lists landed on Firestore shapes
+  // (adminSessions, giftCards, promoCodes, beach doc, adminAudit).
+  // The rest wait: submissionFile bytes are GCS blobs; stats and the
+  // referrals/bucks aggregates need maintained counters (counting by
+  // scan bills whole collections); redemptions/searchBeaches are
+  // substring/aggregate admin reads (search parity, plan §4.6);
+  // beachDetail joins requests/checkpoints/favorites with no
+  // committed admin-read shape; unlink waits on the neighbor denorm
+  // + neighborSlots shape with linkNeighbors; clearBeach waits on
+  // the auto-checkpoint slot shape; refundPurchase waits with
+  // money.revokePurchase; reports wait on the legacy-id index +
+  // sender-count shape; money.ledger waits on the creditLedger
+  // enrichment (product/traded/inviter) shape.
+  'admin.submissionFile',
+  'admin.stats',
+  'admin.redemptions',
+  'admin.referrals',
+  'admin.bucks',
+  'admin.searchBeaches',
+  'admin.beachDetail',
+  'admin.unlinkBeach',
+  'admin.clearBeach',
+  'admin.refundPurchase',
+  'admin.listReports',
+  'admin.resolveReport',
+  'money.ledger',
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;

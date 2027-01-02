@@ -58,7 +58,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 226;
+export const BASELINE = 179;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 

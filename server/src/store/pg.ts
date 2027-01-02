@@ -19,7 +19,7 @@
 // section+pier counts, inventory/tradeBag/ownedCounts/itemsElsewhere/
 // placedShort — pgSave.ts), wave 5 merch + admin (order queue
 // claim/complete/fail + tick sweep — pgMerch.ts; user search/detail,
-// audit, note suspension — pgAdmin.ts), wave 6 gameplay (pets
+// audit, note suspension — pgAdmin.ts), wave 8 admin remainder + money.ledger (pgAdmin.ts), wave 6 gameplay (pets
 // aggregate — pgPets.ts; readModels.leaderboard — pgBeaches.ts), and
 // wave 7 push + live + shore (subscribe/unsubscribe, notify prefs,
 // claim/recheck/complete, tick candidates — pgPush.ts; live-sim
@@ -273,6 +273,26 @@ export function createPgStore(db: Db): BeechStore {
       // delegates there too, so there is one copy); the pgMoney* forms
       // additionally bind ctx.requestId through command_receipts,
       // matching the Firestore receipt contract.
+      // Verbatim from ledger.ts ledgerOf (which now delegates here):
+      // newest rows with product/traded/inviter enrichment.
+      ledger: async (_ctx, { userId, limit }) => {
+        return db.query(
+          `SELECT l.id, l.kind, l.amount_cents, l.ref, l.created_at,
+                  p.product_id,
+                  (SELECT SUM(t.quantity) FROM trade_ins t
+                    WHERE l.kind = 'trade_in' AND t.user_id = l.user_id AND t.item_id = l.ref AND t.created_at = l.created_at) AS traded,
+                  u.name AS who
+             FROM credit_ledger l
+             LEFT JOIN purchases p ON l.kind IN ('pack', 'pack_refund') AND l.ref = 'purchase:' || p.id::text
+             LEFT JOIN users u ON l.kind = 'invite_bonus'
+                              AND u.id::text = substring(l.ref FROM '^invited(?:_by)?:(.*)$')
+            WHERE l.user_id = $1
+            ORDER BY l.created_at DESC, l.id DESC
+            LIMIT $2`,
+          [userId, limit],
+          'money.ledger',
+        );
+      },
       credit: (ctx, a) => pgMoneyCredit(db, ctx, a),
       clawBack: (ctx, a) => pgMoneyClawBack(db, ctx, a),
       creditPurchaseReceipt: (ctx, a) => pgCreditPurchaseReceipt(db, ctx, a),

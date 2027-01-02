@@ -62,14 +62,23 @@
 // live-sim catch-up/here/viewed/status, and shore lists/search/
 // counts/images/random/sitemap, copy provenance, share meta, and
 // unique finders on both backends (dispatch itself stays in
-// push.ts, outside any transaction). The rest throw
+// push.ts, outside any transaction); wave 8 (admin remainder +
+// ledger) adds admin sessions, stats, gift-card/promo admin,
+// redemptions/referrals/bucks reads, beach admin
+// (search/detail/update/new-code/unlink/clear), ledger
+// adjustment/debt forgiveness/purchase refund, reports,
+// system-message list and audit list, plus money.ledger —
+// Postgres verbatim, Firestore forms where shapes are committed
+// and tracked gaps elsewhere (stubs.ts); the system-message
+// fan-out and admin beach delete stay saga-blocked in
+// adminApp.ts (plan §5.4). The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
 // ratchet (scripts/rawSqlRatchet.mjs) keeps the un-migrated count from
 // growing and drops by exactly the migrated count each wave.
 
-import type { BeachId, CommandContext, Page, PageResult, UserId, WithEffects } from './types.js';
+import type { BeachId, CommandContext, UserId, WithEffects } from './types.js';
 import type { DbStatsSnapshot } from '../observability.js';
 import type { BeachJson, NodeRow, Side, Step } from '../shore.js';
 import type { PetAppearance } from '../petAppearance.js';
@@ -570,7 +579,11 @@ export interface Money {
       {0, 0} — deliberate contract (absent/deleted account has no balance),
       matching today's callers; not an error. */
   balance(ctx: CommandContext, a: { userId: UserId }): Promise<{ creditCents: number; debtCents: number }>;
-  ledger(ctx: CommandContext, a: { userId: UserId; page: Page }): Promise<PageResult<Dto>>;
+  /** Newest `limit` credit_ledger rows with product/traded/inviter
+      enrichment (ledger.ts labels them; admin userDetail reads the
+      same enrichment at limit 200). 0 writes. Firestore form waits
+      on the creditLedger enrichment shape (stubs.ts). */
+  ledger(ctx: CommandContext, a: { userId: UserId; limit: number }): Promise<AdminLedgerRow[]>;
   /** Credit exemplar (pg.ts): debt-first credit + ledger, one statement.
       Returns cents actually credited (the rest recovered debt).
       ctx.requestId, when present, is bound to actor + operation +
@@ -1513,8 +1526,208 @@ export interface AdminUserDetail {
   purchases: AdminPurchaseRow[];
 }
 
+
+/** Admin console counts (GET /api/stats), numbers mapped from PG. */
+export interface AdminStats {
+  users: number; beaches: number; built: number; hidden: number;
+  activeDay: number; links: number;
+}
+
+export interface AdminGiftCardRow {
+  id: string; amount_cents: number; status: string; issued_at: string;
+  expires_at: string | null; redeemed_at: string | null; note: string;
+  redeemed_name: string | null;
+}
+
+export interface AdminPromoRow {
+  code: string; kind: string; value: number; applies_to: string | null;
+  max_uses: number | null; uses: number; active: boolean;
+  created_at: string; expires_at: string | null;
+}
+
+export interface AdminRedemptions {
+  cards: { id: string; amount_cents: number; redeemed_at: string; note: string; redeemed_name: string | null }[];
+  promos: { code: string; product_id: string | null; discount_cents: number; bonus_cents: number | null; purchase_id: string | null; created_at: string; user_name: string | null }[];
+  ledger: { kind: string; amount_cents: number; ref: string; created_at: string; user_name: string | null }[];
+}
+
+export interface AdminReferralRow {
+  created_at: string; qualified_at: string | null; reward_rank: number | null;
+  reward_item: string | null; bonus_bucks: number | null; code: string;
+  inviter_id: string; inviter_name: string; inviter_email: string | null;
+  invitee_id: string; invitee_name: string; invitee_email: string | null;
+  invitee_provider: string; invitee_joined: string;
+}
+
+export interface AdminReferrals {
+  rows: AdminReferralRow[]; // 51 rows; caller slices 50 + more flag
+  top: { id: string; name: string; email: string | null; n: string; settled: string; day: string; same_provider: string; rewarded: string }[];
+  totals: { n: string; settled: string; day: string };
+}
+
+export interface AdminBucks {
+  totals: { day_n: string; day_cents: string | null; week_n: string; week_cents: string | null; debtors: string; debt: string | null; balance: string | null };
+  trades: { id: string; item_id: string; quantity: number; value_cents: number; created_at: string; user_id: string; name: string; email: string | null }[]; // 51; caller slices
+  debts: { id: string; name: string; email: string | null; debt: number; balance: number; last_refund: string | null }[];
+}
+
+/** Admin beach row (snake_case mirroring Postgres), owner + neighbor
+    codes joined/denormalized. `bytes` is the sand length (null: never
+    saved); sand bytes themselves never ride this row. */
+export interface AdminBeachRow {
+  id: string; code: string; name: string; home: boolean; on_shore: boolean;
+  location: string | null; nx: number | null; ny: number | null;
+  version: number; epoch: number; updated_at: string | null;
+  created_at: string; bytes: number | null;
+  items: Record<string, number> | string;
+  owner_id: string; owner_name: string; owner_email: string | null;
+  owner_provider: string; left_code: string | null; right_code: string | null;
+}
+
+export interface AdminBeachDetail {
+  others: { id: string; code: string; name: string; home: boolean }[];
+  requests: { dir: string; side: string; code: string; created_at: string }[];
+  checkpoints: { id: string; name: string; kind: string; created_at: string }[];
+  favoritedBy: number;
+}
+
+export interface AdminBalance { bucks: number; debt: number }
+
+export interface AdminReportRow {
+  id: string; note_id: string; body: string; hidden_at: string | null;
+  reason: string; created_at: string; resolved_at: string | null;
+  resolution: string | null; resolved_by: string | null;
+  from_name: string | null; from_email: string | null; from_code: string | null;
+  to_name: string; to_code: string | null; sender_reports: string;
+  from_id: string | null; from_suspended_until: string | null;
+}
+
 export interface AdminQueries {
-  stats(ctx: CommandContext): Promise<Dto>;
+  /** Console session lookup by token hash. The caller checks expiry
+      and the ADMIN_EMAILS allowlist on every request, as today.
+      Privacy-authoritative (§2.7): PG-served until cutover. 0 writes;
+      Firestore adminSessions/{tokenHash} point read. */
+  sessionByTokenHash(ctx: CommandContext, a: { tokenHash: string }): Promise<{ email: string; expires_at: string } | null>;
+  /** Start a console session and prune expired ones, as today (two
+      statements, not one tx). Write-set bound: 1 session + expired
+      prune (Firestore: batched <=499/tx; TTL is the backstop). */
+  startSession(ctx: CommandContext, a: { tokenHash: string; email: string; createdAt: number; expiresAt: number }): Promise<void>;
+  /** End a console session (logout). Write-set bound: <=1 delete. */
+  endSession(ctx: CommandContext, a: { tokenHash: string }): Promise<void>;
+  /** One submission upload's bytes (original/preview/replacement).
+      Bytes belong in GCS on Firestore (registry blobColumns), so
+      that form waits (stubs.ts). 0 writes. */
+  submissionFile(ctx: CommandContext, a: { id: string; file: string }): Promise<{ filename: string | null; bytes: unknown } | null>;
+  /** Console counts. 0 writes; Firestore form waits on maintained
+      counters — counting users/beaches/links by scan would bill
+      the whole collections per console load (stubs.ts). */
+  stats(ctx: CommandContext): Promise<AdminStats>;
+  /** Newest 100 gift cards with redeemer name. 0 writes; Firestore
+      giftCards orderBy(issuedAt desc) + redeemer batch-read. */
+  listGiftCards(ctx: CommandContext): Promise<AdminGiftCardRow[]>;
+  /** Disable an active gift card; false = no active card with that
+      id. Write-set bound: <=1 card. */
+  disableGiftCard(ctx: CommandContext, a: { id: string }): Promise<boolean>;
+  /** Create a promo code; a duplicate code throws with code '23505'
+      on both backends (the handler maps it to 409), as today.
+      Write-set bound: 1 promo doc/row. */
+  createPromo(ctx: CommandContext, a: { code: string; kind: string; value: number; appliesTo: string | null; maxUses: number | null; expiresAt: number | null }): Promise<void>;
+  /** Newest 100 promo codes. 0 writes; Firestore promoCodes
+      orderBy(createdAt desc) — createPromo/migrator must write
+      createdAt or the doc vanishes from the list. */
+  listPromos(ctx: CommandContext): Promise<AdminPromoRow[]>;
+  /** Disable an active promo code; false = none active with that
+      code. Write-set bound: <=1 promo. */
+  disablePromo(ctx: CommandContext, a: { code: string }): Promise<boolean>;
+  /** Latest gift-card redemptions, promo uses and credit-ledger
+      rows (50 each). 0 writes; Firestore form waits on the
+      promoUses/creditLedger admin-read shapes (stubs.ts). */
+  redemptions(ctx: CommandContext): Promise<AdminRedemptions>;
+  /** Referral list (51 rows, substring search) + top inviters +
+      totals. 0 writes; Firestore form waits on search parity and
+      maintained referral counters (stubs.ts). */
+  referrals(ctx: CommandContext, a: { query: string; offset: number; dayAgo: number }): Promise<AdminReferrals>;
+  /** Trade-in totals/list (51 rows, substring search) + debtors.
+      0 writes; Firestore form waits on search parity and
+      maintained trade-in/debt aggregates (stubs.ts). */
+  bucks(ctx: CommandContext, a: { query: string; offset: number; now: number }): Promise<AdminBucks>;
+  /** One beach for the console, owner + neighbor codes included.
+      Null = no such beach (or owner gone: PG JOIN parity).
+      Privacy-authoritative (§2.7): PG-served until cutover.
+      0 writes; Firestore beach doc + owner/neighbor point reads +
+      sand subdoc length. */
+  beach(ctx: CommandContext, a: { beachId: BeachId }): Promise<AdminBeachRow | null>;
+  /** Beach search (substring name/owner/email, exact code/id,
+      hidden/built filters), limit+1 rows. 0 writes; Firestore
+      form waits on search parity (stubs.ts). */
+  searchBeaches(ctx: CommandContext, a: { query: string; limit: number; offset: number; filter: string }): Promise<AdminBeachRow[]>;
+  /** Owner's other beaches, neighbor requests, checkpoints,
+      favorite count for one beach. 0 writes; Firestore form waits
+      on the requests/checkpoints/favorites admin-read shapes
+      (stubs.ts). */
+  beachDetail(ctx: CommandContext, a: { beachId: BeachId; ownerId: UserId }): Promise<AdminBeachDetail>;
+  /** Rename and/or shore-toggle one beach (separate statements in
+      that order, as today; the handler audits). Privacy-
+      authoritative on_shore (§2.7): PG-served until cutover, and
+      the Firestore form maintains publicEligible/
+      stretchEndEligible in the same tx. Write-set bound: <=1 beach. */
+  updateBeach(ctx: CommandContext, a: { beachId: BeachId; name?: string; onShore?: boolean }): Promise<void>;
+  /** Rotate a beach's code (caller retries collisions; a collision
+      throws code '23505' on both backends). When the beach is the
+      owner's home beach itself, the owner's neighbor_code follows,
+      best-effort as today (a failure there is swallowed).
+      Write-set bound: 1 beach + <=1 user + code sentinels. */
+  setBeachCode(ctx: CommandContext, a: { beachId: BeachId; code: string; home: boolean; ownerId: UserId }): Promise<void>;
+  /** Part two neighbors (both link ends); false = no neighbor on
+      that side. Firestore form waits on the neighbor denorm +
+      neighborSlots shape landing with linkNeighbors (stubs.ts).
+      Write-set bound: <=2 link rows/docs. */
+  unlinkBeach(ctx: CommandContext, a: { beachId: BeachId; side: 'left' | 'right' }): Promise<boolean>;
+  /** A beach's raw sand bytes for the clear flow's inspect step;
+      null = no such beach. Bytes live in beaches/{id}/sand/current
+      on Firestore. 0 writes. */
+  beachSand(ctx: CommandContext, a: { beachId: BeachId }): Promise<{ sand: unknown } | null>;
+  /** Clear a beach's sand: what was there becomes its 'before'
+      (auto) checkpoint, epoch/version bump so stale devices can't
+      save it back — one statement on PG. Firestore form waits on
+      the auto-checkpoint slot shape (stubs.ts). Write-set bound:
+      1 checkpoint + 1 beach. Returns the checkpoint id. */
+  clearBeach(ctx: CommandContext, a: { beachId: BeachId; checkpointId: string; itemsJson: string; objects: number }): Promise<string | null>;
+  /** Ledger correction (+bb credit debt-first, -bb clawback) with
+      before/after balances and its audit line, one transaction,
+      user row locked first. 'not-found' writes nothing.
+      Write-set bound: 1 user + <=1 ledger + 1 audit. */
+  adjustLedger(ctx: CommandContext, a: { userId: UserId; bucks: number; kind: string; reason: string; actor: string }): Promise<{ before: AdminBalance; after: AdminBalance } | 'not-found'>;
+  /** Forgive refund debt (all, or up to requestedBucks) without
+      minting balance, with its audit line, one transaction.
+      'not-found'/'no-debt' write nothing. Write-set bound:
+      1 user + 1 audit. */
+  forgiveDebt(ctx: CommandContext, a: { userId: UserId; requestedBucks: number | null; reason: string; actor: string }): Promise<{ forgiven: number; before: AdminBalance; after: AdminBalance } | 'not-found' | 'no-debt'>;
+  /** Refund a recorded purchase (revokePurchaseById: tombstone,
+      component clawback) with its audit line, one transaction,
+      purchase row locked first. Firestore form waits with
+      money.revokePurchase (stubs.ts). Write-set bound:
+      revokePurchase's + 1 audit. */
+  refundPurchase(ctx: CommandContext, a: { purchaseId: string; reason: string; actor: string }): Promise<{ purchaseId: string; refundedAt: number; user: { id: UserId; bucks: number; debt: number } } | 'not-found' | 'already-refunded'>;
+  /** Reported notes (open only unless all), sender/recipient
+      joined, sender report count. Privacy-authoritative (§2.7):
+      PG-served until cutover. 0 writes; Firestore form waits on
+      the reports legacy-id index + sender-count shape (stubs.ts). */
+  listReports(ctx: CommandContext, a: { open: boolean }): Promise<AdminReportRow[]>;
+  /** Hide the reported note or dismiss; every open report on the
+      note closes, with its audit line. `now` stamps the
+      hide/resolution, `auditNow` the audit line (the handler
+      samples them from different clocks today — preserved).
+      Null = no such report. Firestore form waits with listReports.
+      Write-set bound: <=1 note + open reports on it + 1 audit. */
+  resolveReport(ctx: CommandContext, a: { reportId: number; action: 'hide' | 'dismiss'; actor: string; now: number; auditNow: number }): Promise<{ noteId: string } | null>;
+  /** Latest 30 system messages. 0 writes; Firestore systemMessages
+      orderBy(createdAt desc) — the fan-out write stays saga-
+      blocked (plan §5.4), this is only the list. */
+  listSystemMessages(ctx: CommandContext): Promise<{ id: string; day: string; text: string; created_by: string; created_at: string }[]>;
+  /** Latest 100 admin audit lines. 0 writes; Firestore adminAudit
+      orderBy(createdAt desc) (logId breaks ties, as PG id desc). */
+  listAudit(ctx: CommandContext): Promise<{ actor: string; action: string; target_type: string; target_id: string; detail: unknown; created_at: string }[]>;
   /** User lookup for the console: substring match on name/email, plus
       exact beach code (6 chars) and exact user id when the query has
       those shapes; newest first, limit+1 rows so the caller can flag

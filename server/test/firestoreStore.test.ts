@@ -31,6 +31,14 @@ class FakeDocRef {
   async set(data: Data) {
     this.db.docs.set(this.path, { ...data });
   }
+  async delete() {
+    this.db.docs.delete(this.path);
+  }
+  async update(data: Data) {
+    const cur = this.db.docs.get(this.path);
+    if (!cur) throw new Error(`update on missing doc ${this.path}`);
+    this.db.docs.set(this.path, { ...cur, ...data });
+  }
 }
 
 class FakeQuery {
@@ -1914,5 +1922,100 @@ describe('Firestore wave 7 push + live + shore', () => {
     expect(fresh[0].code).toBe('W7NUL1');
     const sitemap = await store.readModels.sitemapBeaches(pctx, { limit: 10 });
     expect(sitemap.at(-1)?.code).toBe('W7NUL1');
+  });
+});
+
+describe('Firestore wave 8 admin remainder (fake)', () => {
+  function seededAdmin() {
+    const fake = new FakeFirestore();
+    fake.docs.set('users/u1', {
+      name: 'Store Tester', email: 'u1@test', provider: 'dev',
+      creditCents: 100, debtCents: 50, neighborCode: 'W8BCH1',
+    });
+    fake.docs.set('beaches/b1', {
+      name: 'Store Tester', beach_name: 'Wave Eight', owner_id: 'u1',
+      code: 'W8BCH1', home: true, on_shore: true, saved: true,
+      location: null, nx: 32, ny: 32, version: 2, epoch: 1,
+      created_at: ctx.now, updated_at: ctx.now, items: { chair: 1 },
+      neighbors: { left: null, right: null },
+      publicEligible: true, stretchEndEligible: true, stars: 0,
+    });
+    fake.docs.set('beachCodes/W8BCH1', { beachId: 'b1' });
+    fake.docs.set('neighborCodes/W8BCH1', { userId: 'u1' });
+    fake.docs.set('beaches/b1/sand/current', { sand: Buffer.from([1, 2, 3]) });
+    const store = createFirestoreStore(fake as unknown as Firestore);
+    return { fake, store };
+  }
+
+  it('admin sessions: start prunes expired, lookup, end', async () => {
+    const { store } = seededAdmin();
+    await store.admin.startSession(ctx, { tokenHash: 'old', email: 'a@test', createdAt: ctx.now - 1000, expiresAt: ctx.now - 1 });
+    await store.admin.startSession(ctx, { tokenHash: 'live', email: 'a@test', createdAt: ctx.now, expiresAt: ctx.now + 1000 });
+    expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'old' })).toBeNull();
+    expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'live' }))
+      .toEqual({ email: 'a@test', expires_at: String(ctx.now + 1000) });
+    await store.admin.endSession(ctx, { tokenHash: 'live' });
+    expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'live' })).toBeNull();
+  });
+
+  it('promo/gift-card admin with 23505 duplicate parity', async () => {
+    const { fake, store } = seededAdmin();
+    await store.admin.createPromo(ctx, { code: 'W8PROMO', kind: 'bucks', value: 5, appliesTo: null, maxUses: null, expiresAt: null });
+    await expect(store.admin.createPromo(ctx, { code: 'W8PROMO', kind: 'bucks', value: 5, appliesTo: null, maxUses: null, expiresAt: null }))
+      .rejects.toMatchObject({ code: '23505' });
+    expect((await store.admin.listPromos(ctx)).map((p) => p.code)).toEqual(['W8PROMO']);
+    expect(await store.admin.disablePromo(ctx, { code: 'W8PROMO' })).toBe(true);
+    expect(await store.admin.disablePromo(ctx, { code: 'W8PROMO' })).toBe(false);
+
+    fake.docs.set('giftCards/card1', {
+      amountCents: 500, status: 'active', issuedAt: ctx.now,
+      expiresAt: null, redeemedAt: null, redeemedBy: null, note: 'w8',
+    });
+    expect((await store.admin.listGiftCards(ctx)).map((c) => c.id)).toEqual(['card1']);
+    expect(await store.admin.disableGiftCard(ctx, { id: 'card1' })).toBe(true);
+    expect(await store.admin.disableGiftCard(ctx, { id: 'card1' })).toBe(false);
+  });
+
+  it('beach read/update/new-code maintains eligibility + sentinels', async () => {
+    const { fake, store } = seededAdmin();
+    expect(await store.admin.beach(ctx, { beachId: 'b1' }))
+      .toMatchObject({ code: 'W8BCH1', name: 'Wave Eight', bytes: 3, owner_name: 'Store Tester' });
+    expect(await store.admin.beach(ctx, { beachId: 'ghost' })).toBeNull();
+    await store.admin.updateBeach(ctx, { beachId: 'b1', name: 'Renamed', onShore: false });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({
+      beach_name: 'Renamed', on_shore: false, publicEligible: false, stretchEndEligible: false,
+    });
+    // Home beach whose id is the owner id (legacy shape): the owner's
+    // neighbor_code follows the rotation.
+    fake.docs.set('beaches/u1', { ...fake.docs.get('beaches/b1'), code: 'W8BCH1' });
+    await store.admin.setBeachCode(ctx, { beachId: 'u1', code: 'W8BCH2', home: true, ownerId: 'u1' });
+    expect(fake.docs.get('beaches/u1')?.code).toBe('W8BCH2');
+    expect(fake.docs.has('beachCodes/W8BCH1')).toBe(false);
+    expect(fake.docs.get('beachCodes/W8BCH2')).toEqual({ beachId: 'u1' });
+    expect(fake.docs.get('users/u1')?.neighborCode).toBe('W8BCH2');
+    expect(fake.docs.has('neighborCodes/W8BCH1')).toBe(false);
+    expect((await store.admin.beachSand(ctx, { beachId: 'b1' }))?.sand).toBeTruthy();
+  });
+
+  it('adjustLedger/forgiveDebt exact balances + audit; lists', async () => {
+    const { fake, store } = seededAdmin();
+    expect(await store.admin.adjustLedger(ctx, { userId: 'ghost', bucks: 5, kind: 'admin_adjustment', reason: 'w8', actor: 'a@test' }))
+      .toBe('not-found');
+    // Start 10bb balance / 5bb debt; +10bb pays debt, credits 5.
+    expect(await store.admin.adjustLedger(ctx, { userId: 'u1', bucks: 10, kind: 'admin_adjustment', reason: 'w8 fix', actor: 'a@test' }))
+      .toEqual({ before: { bucks: 10, debt: 5 }, after: { bucks: 15, debt: 0 } });
+    // -20bb: 15 taken, 5 new debt.
+    expect(await store.admin.adjustLedger(ctx, { userId: 'u1', bucks: -20, kind: 'admin_adjustment', reason: 'w8 undo', actor: 'a@test' }))
+      .toEqual({ before: { bucks: 15, debt: 0 }, after: { bucks: 0, debt: 5 } });
+    expect(await store.admin.forgiveDebt(ctx, { userId: 'u1', requestedBucks: 2, reason: 'w8', actor: 'a@test' }))
+      .toMatchObject({ forgiven: 2, after: { bucks: 0, debt: 3 } });
+    expect(fake.docs.get('users/u1')).toMatchObject({ creditCents: 0, debtCents: 30 });
+    const audit = await store.admin.listAudit(ctx);
+    expect(audit.some((a) => a.action === 'user.forgive_debt' && a.target_id === 'u1')).toBe(true);
+
+    fake.docs.set('systemMessages/2023-11-14', {
+      day: '2023-11-14', text: 'w8 hello', createdBy: 'a@test', createdAt: ctx.now, legacyId: 7,
+    });
+    expect((await store.admin.listSystemMessages(ctx))[0]).toMatchObject({ id: '7', text: 'w8 hello' });
   });
 });

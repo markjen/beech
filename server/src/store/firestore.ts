@@ -189,6 +189,19 @@
 //   omit them, or paid/unconfirmed orders silently vanish from ticks.
 // - adminAudit/{logId}: append log { actor, action, targetType,
 //   targetId, detail, createdAt } (registry target; wave 5 admin).
+//   Wave 8 admin remainder: adminSessions/{tokenHash} { email,
+//   createdAt, expiresAt, expireAt TTL } (registry target; prune is
+//   batched <=499/tx, TTL backstop), giftCards/promoCodes admin
+//   list/disable/create on the wave 5 shapes (promo doc must carry
+//   createdAt or listPromos' orderBy excludes it), beach admin
+//   read/update/new-code on the beach doc (on_shore maintains
+//   publicEligible/stretchEndEligible in-tx; code rotation swaps
+//   beachCodes + neighborCodes sentinels), ledger adjustment/debt
+//   forgiveness on the user money doc + creditLedger append +
+//   audit in one tx, systemMessages orderBy(createdAt desc) list
+//   (fan-out write stays saga-blocked). Stats/redemptions/
+//   referrals/bucks/search/detail/unlink/clear/refund/reports and
+//   money.ledger wait (stubs.ts).
 //   users/{userId}.notesSuspendedUntil (epoch ms | null) is the note
 //   suspension flag — privacy-authoritative, maintained in-tx with its
 //   audit line; notes/{noteId}.hiddenAt is the hide stamp. The hide
@@ -235,6 +248,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { FieldPath, type DocumentReference, type Firestore, type Transaction } from '@google-cloud/firestore';
+import { BUCK, centsToBucks } from '../bucks.js';
 import { beachJson, normalizeCode, ratingShown, type NodeRow, type Side } from '../shore.js';
 import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
@@ -2772,6 +2786,305 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           return true;
         });
         return lifted ? ('lifted' as const) : ('not-found' as const);
+      },
+
+      // ---- wave 8: admin remainder ----
+      sessionByTokenHash: async (_ctx: CommandContext, { tokenHash }: { tokenHash: string }) => {
+        if (!validId(tokenHash)) return null;
+        const doc = await get(db.collection('adminSessions').doc(tokenHash));
+        if (!doc.exists) return null;
+        const d = doc.data() as Doc;
+        return { email: String(d.email ?? ''), expires_at: String(d.expiresAt ?? 0) };
+      },
+      startSession: async (_ctx: CommandContext, { tokenHash, email, createdAt, expiresAt }: { tokenHash: string; email: string; createdAt: number; expiresAt: number }) => {
+        const ref = db.collection('adminSessions').doc(tokenHash);
+        const line = { email, createdAt, expiresAt, expireAt: new Date(expiresAt) };
+        if (ambientTx) ambientTx.set(ref, line);
+        else await ref.set(line);
+        // Prune expired (PG: one DELETE; here batched <=499/tx, TTL
+        // backstop). Ambient composition prunes one bounded batch.
+        for (;;) {
+          const batch = await runTx('admin.startSession', async (tx) => {
+            const snap = await tx.get(db.collection('adminSessions').where('expiresAt', '<', createdAt).limit(499));
+            for (const doc of snap.docs) tx.delete(doc.ref);
+            return snap.docs.length;
+          });
+          if (batch < 499 || ambientTx) break;
+        }
+      },
+      endSession: async (_ctx: CommandContext, { tokenHash }: { tokenHash: string }) => {
+        if (!validId(tokenHash)) return;
+        const ref = db.collection('adminSessions').doc(tokenHash);
+        if (ambientTx) ambientTx.delete(ref);
+        else await ref.delete();
+      },
+      listGiftCards: async () => {
+        const snap = await queryGet(db.collection('giftCards').orderBy('issuedAt', 'desc').limit(100));
+        const cards = snap.docs.map((d) => ({ id: d.id, data: d.data() as Doc }));
+        const redeemers = [...new Set(cards.map((c) => c.data.redeemedBy as string | null).filter((v): v is string => Boolean(v) && validId(v as string)))];
+        const names = new Map<string, string>();
+        await Promise.all(redeemers.map(async (id) => {
+          const u = await get(userRef(id));
+          if (u.exists) names.set(id, String((u.data() as Doc).name ?? ''));
+        }));
+        return cards.map(({ id, data: d }) => ({
+          id,
+          amount_cents: Number(d.amountCents ?? 0),
+          status: String(d.status ?? ''),
+          issued_at: String(d.issuedAt ?? 0),
+          expires_at: d.expiresAt === null || d.expiresAt === undefined ? null : String(d.expiresAt),
+          redeemed_at: d.redeemedAt === null || d.redeemedAt === undefined ? null : String(d.redeemedAt),
+          note: String(d.note ?? ''),
+          // PG LEFT JOIN: a deleted redeemer reads null, as here.
+          redeemed_name: d.redeemedBy ? (names.get(String(d.redeemedBy)) ?? null) : null,
+        }));
+      },
+      disableGiftCard: async (_ctx: CommandContext, { id }: { id: string }) => {
+        if (!validId(id)) return false;
+        return runTx('admin.disableGiftCard', async (tx) => {
+          const ref = db.collection('giftCards').doc(id);
+          const doc = await tx.get(ref);
+          if (!doc.exists || (doc.data() as Doc).status !== 'active') return false;
+          tx.update(ref, { status: 'disabled' });
+          return true;
+        });
+      },
+      createPromo: async (ctx: CommandContext, a: { code: string; kind: string; value: number; appliesTo: string | null; maxUses: number | null; expiresAt: number | null }) => {
+        await runTx('admin.createPromo', async (tx) => {
+          const ref = db.collection('promoCodes').doc(a.code);
+          const doc = await tx.get(ref);
+          if (doc.exists) {
+            // PG unique violation shape: the handler maps 23505 to 409.
+            throw Object.assign(new Error('promo code already exists'), { code: '23505' });
+          }
+          tx.set(ref, {
+            kind: a.kind, value: a.value, appliesTo: a.appliesTo,
+            maxUses: a.maxUses, uses: 0, active: true,
+            createdAt: ctx.now, expiresAt: a.expiresAt,
+          });
+        });
+      },
+      listPromos: async () => {
+        const snap = await queryGet(db.collection('promoCodes').orderBy('createdAt', 'desc').limit(100));
+        return snap.docs.map((d) => {
+          const v = d.data() as Doc;
+          return {
+            code: d.id,
+            kind: String(v.kind ?? ''),
+            value: Number(v.value ?? 0),
+            applies_to: (v.appliesTo as string | null) ?? null,
+            max_uses: v.maxUses === null || v.maxUses === undefined ? null : Number(v.maxUses),
+            uses: Number(v.uses ?? 0),
+            active: Boolean(v.active),
+            created_at: String(v.createdAt ?? 0),
+            expires_at: v.expiresAt === null || v.expiresAt === undefined ? null : String(v.expiresAt),
+          };
+        });
+      },
+      disablePromo: async (_ctx: CommandContext, { code }: { code: string }) => {
+        if (!validId(code)) return false;
+        return runTx('admin.disablePromo', async (tx) => {
+          const ref = db.collection('promoCodes').doc(code);
+          const doc = await tx.get(ref);
+          if (!doc.exists || !(doc.data() as Doc).active) return false;
+          tx.update(ref, { active: false });
+          return true;
+        });
+      },
+      beach: async (_ctx: CommandContext, { beachId }: { beachId: string }) => {
+        if (!validId(beachId)) return null;
+        const doc = await get(beachRef(beachId));
+        if (!doc.exists) return null;
+        const d = doc.data() as Doc;
+        const ownerId = String(d.owner_id ?? '');
+        if (!validId(ownerId)) return null; // PG JOIN parity
+        const neighbors = (d.neighbors as Doc | undefined) ?? {};
+        const [owner, left, right, sand] = await Promise.all([
+          get(userRef(ownerId)),
+          neighbors.left && validId(String(neighbors.left)) ? get(beachRef(String(neighbors.left))) : null,
+          neighbors.right && validId(String(neighbors.right)) ? get(beachRef(String(neighbors.right))) : null,
+          get(beachRef(beachId).collection('sand').doc('current')),
+        ]);
+        if (!owner.exists) return null;
+        const o = owner.data() as Doc;
+        const sandBytes = sand.exists ? (sand.data() as Doc).sand : null;
+        return {
+          id: beachId,
+          code: String(d.code ?? ''),
+          name: String(d.beach_name ?? ''),
+          home: Boolean(d.home),
+          on_shore: Boolean(d.on_shore),
+          location: (d.location as string | null) ?? null,
+          nx: d.nx === null || d.nx === undefined ? null : Number(d.nx),
+          ny: d.ny === null || d.ny === undefined ? null : Number(d.ny),
+          version: Number(d.version ?? 0),
+          epoch: Number(d.epoch ?? 0),
+          updated_at: d.updated_at === null || d.updated_at === undefined ? null : String(d.updated_at),
+          created_at: String(d.created_at ?? 0),
+          bytes: sandBytes === null || sandBytes === undefined
+            ? null
+            : ((sandBytes as { length?: number }).length ?? null),
+          items: (d.items as Record<string, number>) ?? {},
+          owner_id: ownerId,
+          owner_name: String(o.name ?? ''),
+          owner_email: (o.email as string | null) ?? null,
+          owner_provider: String(o.provider ?? ''),
+          left_code: left?.exists ? String((left.data() as Doc).code ?? '') : null,
+          right_code: right?.exists ? String((right.data() as Doc).code ?? '') : null,
+        };
+      },
+      updateBeach: async (_ctx: CommandContext, { beachId, name, onShore }: { beachId: string; name?: string; onShore?: boolean }) => {
+        if (!validId(beachId)) return;
+        await runTx('admin.updateBeach', async (tx) => {
+          const doc = await tx.get(beachRef(beachId));
+          if (!doc.exists) return; // PG UPDATE of a gone beach is a no-op
+          const d = doc.data() as Doc;
+          const patch: Doc = {};
+          if (name !== undefined) patch.beach_name = name;
+          if (onShore !== undefined) {
+            patch.on_shore = onShore;
+            // Eligibility denorms flip with on_shore (wave 4
+            // obligation): public = on_shore+saved, stretch-end =
+            // on_shore + no right neighbor + saved-or-linked.
+            const neighbors = (d.neighbors as Doc | undefined) ?? {};
+            patch.publicEligible = onShore && Boolean(d.saved);
+            patch.stretchEndEligible = onShore && !neighbors.right && (Boolean(d.saved) || Boolean(neighbors.left));
+          }
+          if (Object.keys(patch).length) tx.update(beachRef(beachId), patch);
+        });
+      },
+      setBeachCode: async (_ctx: CommandContext, { beachId, code, home, ownerId }: { beachId: string; code: string; home: boolean; ownerId: string }) => {
+        await runTx('admin.setBeachCode', async (tx) => {
+          const doc = await tx.get(beachRef(beachId));
+          if (!doc.exists) return; // PG UPDATE no-op; handler read it first
+          const d = doc.data() as Doc;
+          const oldCode = String(d.code ?? '');
+          const [taken, owner] = await tx.getAll(
+            db.collection('beachCodes').doc(code),
+            userRef(ownerId),
+          );
+          if (taken.exists && String((taken.data() as Doc).beachId ?? '') !== beachId) {
+            throw Object.assign(new Error('beach code already exists'), { code: '23505' });
+          }
+          tx.update(beachRef(beachId), { code });
+          if (oldCode && oldCode !== code) tx.delete(db.collection('beachCodes').doc(oldCode));
+          tx.set(db.collection('beachCodes').doc(code), { beachId });
+          // Owner neighbor_code follows best-effort on PG (failure
+          // swallowed); here it is the same tx when the owner exists.
+          if (home && beachId === ownerId && owner.exists) {
+            const oldNeighbor = String((owner.data() as Doc).neighborCode ?? '');
+            tx.update(userRef(ownerId), { neighborCode: code });
+            if (oldNeighbor && oldNeighbor !== code) tx.delete(db.collection('neighborCodes').doc(oldNeighbor));
+            tx.set(db.collection('neighborCodes').doc(code), { userId: ownerId });
+          }
+        });
+      },
+      beachSand: async (_ctx: CommandContext, { beachId }: { beachId: string }) => {
+        if (!validId(beachId)) return null;
+        const [doc, sand] = await Promise.all([
+          get(beachRef(beachId)),
+          get(beachRef(beachId).collection('sand').doc('current')),
+        ]);
+        if (!doc.exists) return null;
+        return { sand: sand.exists ? ((sand.data() as Doc).sand ?? null) : null };
+      },
+      // Ledger correction on the user money doc: same debt-first /
+      // take-then-debt formulas as money.credit/clawBack, ledger
+      // append + audit in the same tx (PG atomicity preserved).
+      adjustLedger: async (ctx: CommandContext, { userId, bucks, kind, reason, actor }: { userId: string; bucks: number; kind: string; reason: string; actor: string }) => {
+        if (!validId(userId)) return 'not-found' as const;
+        const auditRef = db.collection('adminAudit').doc(logId(ctx.now, randomUUID()));
+        const ledgerRef = userRef(userId).collection('creditLedger').doc(logId(ctx.now, randomUUID()));
+        return runTx('admin.adjustLedger', async (tx) => {
+          const doc = await tx.get(userRef(userId));
+          if (!doc.exists) return 'not-found' as const;
+          const d = doc.data() as Doc;
+          const creditCents = Number(d.creditCents ?? 0);
+          const debtCents = Number(d.debtCents ?? 0);
+          const cents = Math.abs(bucks) * BUCK;
+          let afterCredit = creditCents;
+          let afterDebt = debtCents;
+          let ledgerDelta = 0;
+          if (bucks > 0) {
+            const recovered = Math.min(debtCents, cents);
+            ledgerDelta = cents - recovered;
+            afterCredit = creditCents + ledgerDelta;
+            afterDebt = debtCents - recovered;
+          } else {
+            const taken = Math.min(creditCents, cents);
+            ledgerDelta = -taken;
+            afterCredit = creditCents - taken;
+            afterDebt = debtCents + cents - taken;
+          }
+          const out = {
+            before: { bucks: centsToBucks(creditCents), debt: centsToBucks(debtCents) },
+            after: { bucks: centsToBucks(afterCredit), debt: centsToBucks(afterDebt) },
+          };
+          tx.update(userRef(userId), { creditCents: afterCredit, debtCents: afterDebt });
+          if (ledgerDelta !== 0) {
+            tx.set(ledgerRef, { kind, amountCents: ledgerDelta, ref: reason, createdAt: ctx.now });
+          }
+          tx.set(auditRef, {
+            actor,
+            action: kind === 'admin_refund' ? 'user.bb_refund' : 'user.ledger_adjustment',
+            targetType: 'user', targetId: userId,
+            detail: { bucks, kind, reason, ...out }, createdAt: ctx.now,
+          });
+          return out;
+        });
+      },
+      forgiveDebt: async (ctx: CommandContext, { userId, requestedBucks, reason, actor }: { userId: string; requestedBucks: number | null; reason: string; actor: string }) => {
+        if (!validId(userId)) return 'not-found' as const;
+        const auditRef = db.collection('adminAudit').doc(logId(ctx.now, randomUUID()));
+        return runTx('admin.forgiveDebt', async (tx) => {
+          const doc = await tx.get(userRef(userId));
+          if (!doc.exists) return 'not-found' as const;
+          const d = doc.data() as Doc;
+          const creditCents = Number(d.creditCents ?? 0);
+          const debtCents = Number(d.debtCents ?? 0);
+          if (debtCents <= 0) return 'no-debt' as const;
+          const forgiveCents = requestedBucks === null ? debtCents : Math.min(debtCents, requestedBucks * BUCK);
+          const out = {
+            forgiven: centsToBucks(forgiveCents),
+            before: { bucks: centsToBucks(creditCents), debt: centsToBucks(debtCents) },
+            after: { bucks: centsToBucks(creditCents), debt: centsToBucks(debtCents - forgiveCents) },
+          };
+          tx.update(userRef(userId), { debtCents: debtCents - forgiveCents });
+          tx.set(auditRef, {
+            actor, action: 'user.forgive_debt', targetType: 'user', targetId: userId,
+            detail: { reason, ...out }, createdAt: ctx.now,
+          });
+          return out;
+        });
+      },
+      listSystemMessages: async () => {
+        const snap = await queryGet(db.collection('systemMessages').orderBy('createdAt', 'desc').limit(30));
+        return snap.docs.map((d) => {
+          const v = d.data() as Doc;
+          return {
+            id: String(v.legacyId ?? d.id),
+            day: String(v.day ?? d.id),
+            text: String(v.text ?? ''),
+            created_by: String(v.createdBy ?? ''),
+            created_at: String(v.createdAt ?? 0),
+          };
+        });
+      },
+      listAudit: async () => {
+        const snap = await queryGet(db.collection('adminAudit').orderBy('createdAt', 'desc').limit(100));
+        // PG ties break by id desc; logId embeds padded ts + hash, so
+        // sort equal createdAt by doc id desc to match.
+        return snap.docs
+          .map((d) => ({ id: d.id, v: d.data() as Doc }))
+          .sort((a, b) => Number(b.v.createdAt ?? 0) - Number(a.v.createdAt ?? 0) || (a.id < b.id ? 1 : -1))
+          .map(({ v }) => ({
+            actor: String(v.actor ?? ''),
+            action: String(v.action ?? ''),
+            target_type: String(v.targetType ?? ''),
+            target_id: String(v.targetId ?? ''),
+            detail: v.detail ?? {},
+            created_at: String(v.createdAt ?? 0),
+          }));
       },
     } as unknown as BeechStore['admin'],
     // One runTransaction; the callback may re-run under contention, so it

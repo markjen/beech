@@ -8,7 +8,10 @@ running `npm run ratchet:sql`). Sites were enumerated with the same AST
 rule the ratchet uses (`something.query(...)`, excluding Hono `c.req.query`)
 and grouped by file and enclosing function/route. This document is a
 snapshot: counts move as waves land, and each extraction PR must lower the
-ratchet baseline by exactly its migrated sites.
+ratchet baseline by exactly its migrated sites. Waves 6 (pets, 49 incl.
+leaderboard), 7 (push+live+shore, 38), and 8 (admin remainder+ledger,
+47) have since landed: ratchet 179, leaving app gameplay remainder 92 +
+itemSubmissions/paidPulls 5 extractable, 82 saga-blocked, 1 offline.
 
 ## Classification
 
