@@ -1,0 +1,51 @@
+/* Name dialog (askName): a small modal above the settings sheet (z 6). */
+
+.name-dialog-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+}
+
+.name-dialog-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(40, 30, 50, 0.18);
+}
+
+.name-dialog {
+  position: relative;
+  width: min(calc(100% - 32px), 360px);
+  padding: 18px 20px;
+  border-radius: 18px;
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 12px 40px var(--ui-shadow);
+  font-size: 15px;
+  letter-spacing: 0.04em;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.name-dialog-title {
+  font-weight: 600;
+}
+
+.name-dialog input {
+  font: inherit;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+}
+
+.name-dialog-acts {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

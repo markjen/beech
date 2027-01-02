@@ -237,6 +237,10 @@ export class FocusNavigator {
     // typing in a field: arrows and Enter belong to the field; Escape leaves it
     if (isEditableTarget(e.target)) {
       if (k === 'Escape') {
+        // a field inside the top modal layer (the name dialog): Escape
+        // closes that layer, it doesn't just blur and orphan the modal
+        const top = this.topLayer();
+        if (top && target && top.el.contains(target)) return this.back();
         (e.target as HTMLElement).blur();
         return true;
       }

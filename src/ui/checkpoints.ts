@@ -3,6 +3,7 @@
 // things it needs. Every restore can be undone: the beach as it was becomes
 // its "before restoring" checkpoint.
 
+import { askName } from './nameDialog';
 import { ShortError, type Account, type Checkpoint, type CheckpointApi, type CheckpointList } from '../net/account';
 import { shortfall, type Short } from '../world/checkpointFit';
 import { itemById } from '../world/items';
@@ -123,7 +124,7 @@ export class CheckpointsSection {
   async saveOf(beachId: string): Promise<void> {
     const b = this.account.beaches.find((x) => x.id === beachId);
     const label = b?.name || (b?.home ? 'Home' : 'My beach');
-    const name = window.prompt('Name this checkpoint', `${label}, ${new Date().toLocaleDateString()}`);
+    const name = await askName('Name this checkpoint', `${label}, ${new Date().toLocaleDateString()}`);
     if (name === null || !name.trim()) return;
     await this.run(async () => {
       // save what's here first, so the checkpoint is what you see
@@ -410,7 +411,7 @@ export class CheckpointsSection {
     if (this.host.exportCheckpoint) acts.appendChild(this.button('export', `cp-export-${cp.id}`, () => this.run(() => this.host.exportCheckpoint!(cp))));
     acts.appendChild(
       this.button('rename', `cp-rename-${cp.id}`, async () => {
-        const n = window.prompt('Name this checkpoint', cp.name);
+        const n = await askName('Name this checkpoint', cp.name);
         if (n !== null && n.trim()) await this.run(() => this.api.rename(cp.id, n.trim()));
       }),
     );

@@ -103,6 +103,8 @@ await a.evaluate(() => window.__beech.sheet.setTab('checkpoints'));
 await a.waitForSelector('button[data-act="cp-save"]', { timeout: 10000 });
 await a.evaluate(() => window.__beech.sheet.setTab('checkpoints'));
 await a.click('button[data-act="cp-save"]');
+await a.fill('.name-dialog input', a.answer);
+await a.click('[data-act="name-ok"]');
 await a.waitForFunction(() => [...document.querySelectorAll('.cp-row b')].some((b) => b.textContent === 'one'), null, { timeout: 15000 });
 const one = (await checkpointsList(a)).checkpoints.find((c) => c.name === 'one');
 check(one && one.items.lighthouse === 1 && one.objects === 2, `saved checkpoint "one" with the lighthouse (${JSON.stringify(one?.items)})`);
@@ -115,6 +117,8 @@ if (process.env.SHOT_DIR) await a.screenshot({ path: `${process.env.SHOT_DIR}/ch
 a.answer = 'Second';
 await a.evaluate(() => window.__beech.sheet.setTab('beach'));
 await a.click('button[data-act="new-beach"]');
+await a.fill('.name-dialog input', a.answer);
+await a.click('[data-act="name-ok"]');
 await a.waitForFunction((h) => window.__beech.beachId() !== h && window.__beech.sync().state === 'saved', home, { timeout: 20000 });
 const second = await a.evaluate(() => window.__beech.beachId());
 await a.waitForFunction(() => !window.__beech.info().objects.some((o) => !o.wild), null, { timeout: 10000 }).catch(() => {});
