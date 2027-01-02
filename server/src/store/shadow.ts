@@ -1,8 +1,11 @@
 // Shadow command stream (Firestore migration plan §7.1, ShadowReplay
-// TLA model, tracking issue #330). DARK by default: nothing in the
-// serving path records or replays until SHADOW_STREAM is explicitly
-// enabled AND call sites opt in through withShadowCommand — this module
-// is the mechanism, not the enablement. No production enablement here.
+// TLA model, tracking issue #330). DARK by default: SHADOW_STREAM
+// defaults off and the serving path records nothing until it is
+// explicitly enabled. The bounded first participating set (gift /
+// trade-in / credit-shop buy / star / visit) is wired through
+// withShadowCommand at its app.ts call sites; every other writer is
+// a tracked gap (shadowCoverage.ts) and is NOT fenced by the snapshot
+// boundary, so enablement remains gated. No production enablement.
 //
 // Why a transactional counter, not a sequence: sequence values are
 // allocated before commit, so tx A can reserve 41 and stall while B
@@ -211,8 +214,10 @@ export async function shadowStreamState(db: Db): Promise<ShadowStreamState> {
 
 /**
  * Run one participating command on the stream. Dark (enabled=false):
- * plain transaction, no counter lock, no journal — byte-identical to
- * today. Enabled: counter locked first (drain/pause fence), command
+ * plain transaction, no counter lock, no journal — atomicity-identical
+ * to today (the command's own transaction joins it; call sites that
+ * previously ran unwrapped pay one extra BEGIN/COMMIT round trip).
+ * Enabled: counter locked first (drain/pause fence), command
  * runs, seq assigned + journal row inserted in the same transaction.
  * `fn` receives the tx-bound Db; build the PG store over it as usual.
  * Result/effects/postState extractors default to identity/[]/none.
@@ -236,6 +241,12 @@ export async function withShadowCommand<T>(
   meta: ShadowCommandMeta,
   fn: (tx: Db) => Promise<T>,
   extract: {
+    /** Journaled args when they are only fully determined inside the
+        transaction (credit-shop buy: priced grant + royalty refs are
+        minted under the offer locks); defaults to meta.args. The
+        extractor receives the command value, so return the replayable
+        args alongside the result. */
+    argsOf?: (t: T) => unknown;
     resultOf?: (t: T) => unknown;
     effectsOf?: (t: T) => unknown;
     postStateOf?: (t: T) => unknown;
@@ -261,7 +272,7 @@ export async function withShadowCommand<T>(
           requestId: meta.ctx.requestId,
           actorId: meta.ctx.actorId,
         })),
-        JSON.stringify(canonicalize(meta.args)),
+        JSON.stringify(canonicalize(extract.argsOf ? extract.argsOf(value) : meta.args)),
         shadowDigest(extract.resultOf ? extract.resultOf(value) : value),
         shadowDigest(extract.effectsOf ? extract.effectsOf(value) : []),
         extract.postStateOf ? shadowDigest(extract.postStateOf(value)) : null,

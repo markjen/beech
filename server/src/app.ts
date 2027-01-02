@@ -88,6 +88,10 @@ import {
 } from './auth.js';
 import { toBytes, type Db } from './db.js';
 import { createPgStore } from './store/pg.js';
+import { parseShadowStream, ShadowPausedError, withShadowCommand } from './store/shadow.js';
+import {
+  shadowEffectsOf, shadowResultOf, type ShadowParticipatingCommand,
+} from './store/shadowCoverage.js';
 import { LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW, type UnitOfWork, type WebOrder } from './store/store.js';
 import { SIDES, beachJson, isPublic, normalizeCode, shoreGraph, type Side } from './shore.js';
 import {
@@ -208,6 +212,15 @@ export interface AppConfig {
    * and who may call POST /push/tick (Cloud Scheduler's OIDC token).
    */
   push?: { config: PushConfig; send?: PushSender; tick?: { audience: string; email: string } };
+  /**
+   * Shadow command stream (plan §7.1, #330): journal the bounded
+   * participating set (gift/trade-in/buy/star/visit) in the primary
+   * transaction. Default from SHADOW_STREAM env, which defaults off —
+   * dark, no production enablement; tests opt in explicitly. While a
+   * snapshot boundary pause is in effect participating routes answer
+   * 503 (retryable) instead of writing past the boundary.
+   */
+  shadowStream?: boolean;
   /** the shore site's public origin (SHORE_URL): where a top-up from your account page comes back to */
   shoreUrl?: string;
   /**
@@ -242,7 +255,7 @@ const BEACH_HEADERS = ['X-Beach-Location', 'X-Beach-Nx', 'X-Beach-Ny', 'X-Beach-
 const REQUEST_HEADERS = ['X-Beach-Items', 'X-Beach-Max', 'X-Beach-Deep', 'X-Checkpoint-Name', 'X-App-Build', 'X-App-Hosted', 'X-Lease-Holder', 'X-Edit-Token'];
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I
 
-const fail = (status: 400 | 401 | 403 | 404 | 409 | 413 | 426 | 429 | 500, message: string): never => {
+const fail = (status: 400 | 401 | 403 | 404 | 409 | 413 | 426 | 429 | 500 | 503, message: string): never => {
   throw new HTTPException(status, { message });
 };
 
@@ -286,6 +299,41 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // through here; Postgres-served until cutover (plan §2.7, §12 Stage 3).
   const store = createPgStore(db);
   const sctx = () => ({ now: liveClock(), nowAfterLock: liveClock });
+  // Shadow writer participation (plan §7.1, #330): the bounded first
+  // set (shadowCoverage.ts) runs through withShadowCommand so the
+  // counter lock is first and the journal row commits with the
+  // mutation. Dark (default): plain transaction, no counter lock, no
+  // journal — the command's own transaction joins it, so atomicity is
+  // unchanged. Enabled: fn gets a store bound to the shadow
+  // transaction; a snapshot-boundary pause answers 503 retryable
+  // instead of writing past it.
+  const shadowEnabled = cfg.shadowStream ?? parseShadowStream(process.env);
+  const shadowed = async <T>(
+    command: ShadowParticipatingCommand,
+    ctx: { now: number; requestId?: string; actorId?: string },
+    args: unknown,
+    fn: (txStore: ReturnType<typeof createPgStore>) => Promise<T>,
+    extract: {
+      argsOf?: (t: T) => unknown;
+      resultOf?: (t: T) => unknown;
+    } = {},
+  ): Promise<T> => {
+    try {
+      const { value } = await withShadowCommand(db, shadowEnabled, { command, ctx, args }, (tx) => fn(createPgStore(tx)), {
+        argsOf: extract.argsOf,
+        resultOf: (t) => shadowResultOf(command, extract.resultOf ? extract.resultOf(t) : t),
+        effectsOf: (t) => shadowEffectsOf(
+          command,
+          extract.argsOf ? extract.argsOf(t) : args,
+          shadowResultOf(command, extract.resultOf ? extract.resultOf(t) : t),
+        ),
+      });
+      return value;
+    } catch (e) {
+      if (e instanceof ShadowPausedError) fail(503, 'try again in a moment');
+      throw e;
+    }
+  };
   const saveAppleRefreshToken = async (
     sub: string,
     clientId: string | undefined,
@@ -1420,10 +1468,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // doesn't count as a new star on the rising board; a first-ever star
     // also tells the owner, folded into one inbox row per beach per day
     // (not from someone they've blocked) — beaches.star, one statement.
-    await store.beaches.star(
-      { now: at },
-      { userId: c.get('user').id, beachId: who.id, ownerId: who.owner_id, day: utcDay(at) },
-    );
+    const starArgs = { userId: c.get('user').id, beachId: who.id, ownerId: who.owner_id, day: utcDay(at) };
+    await shadowed('beaches.star', { now: at, actorId: starArgs.userId }, starArgs,
+      (txStore) => txStore.beaches.star({ now: at }, starArgs));
     return c.json({ favorite: shoreJson(who) });
   });
 
@@ -3251,12 +3298,20 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       return { paidCents: prior.paidCents, discountCents: prior.discountCents, creditCents: prior.creditCents,
         paid: centsToBucks(prior.paidCents), discount: centsToBucks(prior.discountCents), bucks: centsToBucks(prior.creditCents) };
     }
-    const result = await db.withTransaction(async (tx) => {
+    // Shadow-participating (plan §7.1): the whole pricing+claim
+    // transaction journals as money.claimCreditPurchase with the
+    // priced claim args (grant + royalty refs minted here) as the
+    // replayable inputs. Definite noes throw and roll back, so only
+    // granted/already claims journal; the prior-receipt replay above
+    // mutates nothing and journals nothing.
+    const { claimed: result } = await shadowed(
+      'money.claimCreditPurchase', ctx, { userId: me, ref: opts.ref, freeOnly: !!freeOnly, payload },
+      async (txStore) => {
       // what each line costs, and its creator (if it's a community item);
       // offers locked so price/creator can't change under the claim
       const priced: { product: Product; quantity: number; cents: number; offer: Awaited<ReturnType<typeof creatorOffer>> }[] = [];
       for (const l of lines) {
-        const offer = await creatorOffer(createPgStore(tx), now, l.product, true);
+        const offer = await creatorOffer(txStore, now, l.product, true);
         const cents = offerCents(l.product, offer) ?? fail(404, `${l.product.name} is not for sale`);
         priced.push({ ...l, cents, offer });
       }
@@ -3295,7 +3350,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         rows.set(key, r);
       });
       const grant = [...rows.values()];
-      const claimed = await createPgStore(tx).money.claimCreditPurchase(ctx, {
+      const claimArgs = {
         userId: me, ref: opts.ref, paidCents: paid, freeOnly: !!freeOnly, payload,
         grant: grant.map((g) => ({ item: g.item, quantity: g.qty, unitCents: g.unit, mergeable: g.mergeable, royaltyRef: g.royaltyRef })),
         royalties: [...royalties.values()].flatMap((g) => {
@@ -3309,13 +3364,16 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
             creditCents: paidUnits.reduce((t, v) => t + royaltyCentsForUnit(v), 0),
           }];
         }),
-      });
+      };
+      const claimed = await txStore.money.claimCreditPurchase(ctx, claimArgs);
       if (claimed.status === 'request-conflict') return fail(409, 'that request ID was used for a different purchase');
       if (claimed.status === 'insufficient') throw new HTTPException(402, {
         message: `not enough beech bucks: ${centsToBucks(claimed.neededCents)} needed, ${centsToBucks(claimed.availableCents)} in your balance`,
       });
-      return claimed;
-    });
+      return { claimed, claimArgs };
+      },
+      { argsOf: (t) => t.claimArgs, resultOf: (t) => t.claimed },
+    );
     return {
       paidCents: result.paidCents, discountCents: result.discountCents, creditCents: result.creditCents,
       paid: centsToBucks(result.paidCents), discount: centsToBucks(result.discountCents), bucks: centsToBucks(result.creditCents),
@@ -3408,10 +3466,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // don't send one yet, so it isn't mandatory here.
     if (b.requestId !== undefined && (typeof b.requestId !== 'string' || !UUID_PATTERN.test(b.requestId))) fail(400, 'invalid request ID');
     if (!creditLimiter(me)) return c.json({ error: 'slow down' }, 429);
-    const out = await store.economy.tradeIn(
-      { now: clock(), requestId: b.requestId, actorId: me },
-      { userId: me, lines: [...want].map(([item, quantity]) => ({ item, quantity, listCents: bucksToCents(listBucks(item)!) })) },
-    );
+    const tradeCtx = { now: clock(), requestId: b.requestId, actorId: me };
+    const tradeArgs = { userId: me, lines: [...want].map(([item, quantity]) => ({ item, quantity, listCents: bucksToCents(listBucks(item)!) })) };
+    const out = await shadowed('economy.tradeIn', tradeCtx, tradeArgs,
+      (txStore) => txStore.economy.tradeIn(tradeCtx, tradeArgs));
     if (out.status === 'request-conflict') return fail(409, 'that request ID was used for a different trade-in');
     if (out.status === 'not-tradeable') return fail(400, "that can't be traded in");
     if (out.status === 'short') {
@@ -3463,10 +3521,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const them = await nodeByCode(code!);
     if (!them) fail(404, 'no beach has that code');
     if (them!.owner_id === me) fail(400, "that's your own code");
-    const out = await store.economy.giftItem(
-      { now: clock(), requestId, actorId: me },
-      { from: me, to: them!.owner_id, toBeach: them!.id, item: item!, perHourLimit: GIFT_PER_HOUR },
-    );
+    const giftCtx = { now: clock(), requestId, actorId: me };
+    const giftArgs = { from: me, to: them!.owner_id, toBeach: them!.id, item: item!, perHourLimit: GIFT_PER_HOUR };
+    const out = await shadowed('economy.giftItem', giftCtx, giftArgs,
+      (txStore) => txStore.economy.giftItem(giftCtx, giftArgs));
     if (out.status === 'blocked') fail(403, 'that didn’t go through');
     if (out.status === 'rate-limited') fail(429, 'slow down: 20 gifts an hour is the limit');
     if (out.status === 'request-conflict') fail(409, 'that request ID was used for a different gift');
@@ -3710,15 +3768,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (shells === null && note === null && item === null) fail(400, 'leave a rating, a note or a gift');
     // comms.visitBeach: sender lock, suspension/limits, gift, note,
     // rating and inbox commit together; outcomes map to today's fails.
-    const outcome = await store.comms.visitBeach(
-      { now },
-      {
-        userId: me, ownerId: them!.owner_id, beachId: them!.id,
-        shells, note, quick, item, day: utcDay(now),
-        notesPerHour: NOTES_PER_HOUR, notesPerBeachDay: NOTES_PER_BEACH_DAY,
-        ratingEveryMs: RATING_EVERY_MS, giftPerHourLimit: GIFT_PER_HOUR,
-      },
-    );
+    const visitArgs = {
+      userId: me, ownerId: them!.owner_id, beachId: them!.id,
+      shells, note, quick, item, day: utcDay(now),
+      notesPerHour: NOTES_PER_HOUR, notesPerBeachDay: NOTES_PER_BEACH_DAY,
+      ratingEveryMs: RATING_EVERY_MS, giftPerHourLimit: GIFT_PER_HOUR,
+    };
+    const outcome = await shadowed('comms.visitBeach', { now, actorId: me }, visitArgs,
+      (txStore) => txStore.comms.visitBeach({ now }, visitArgs));
     if (outcome.status === 'notes-suspended') {
       fail(403, `notes are paused on your account until ${new Date(outcome.until).toISOString().slice(0, 10)}`);
     }
