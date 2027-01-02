@@ -9,7 +9,10 @@ import type { Db } from '../db.js';
 import { beachAllowance } from '../limits.js';
 import { BEACH, NODE, PIER_SITE, beachJson, ratingShown, type NodeRow, type Side } from '../shore.js';
 import { endOfWalk, shoreWalk, type ShoreWalkPrimitives } from './shoreWalk.js';
-import type { CommandContext, LeaderboardEntry, MyBeach, VisitBeachResult } from './store.js';
+import {
+  LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW,
+  type CommandContext, type LeaderboardEntry, type MyBeach, type VisitBeachResult,
+} from './store.js';
 
 // Verbatim from shoreGraph().linked (shore.ts).
 export async function pgLinkedNeighbor(db: Db, beachId: string, side: Side): Promise<NodeRow | null> {
@@ -344,15 +347,16 @@ export async function pgVisitBeach(
 
 // Verbatim from GET /leaderboard (app.ts): most-starred public beaches.
 // 'all': stars right now. 'rising': star velocity, each star made in the
-// last RISING_WINDOW weighing 1/2 per RISING_HALF_LIFE of age (a star
+// last LEADERBOARD_RISING_WINDOW weighing 1/2 per
+// LEADERBOARD_RISING_HALF_LIFE of age (a star
 // today counts 1, two days ago 0.5, six days ago 0.125), counted from
 // when that person first starred the beach (star_first), so re-starring
 // isn't new. Only stars that still stand count, one per person per
 // beach, never the owner's own. Beaches off the shore, or never saved,
 // aren't listed. The Firestore form is the event-driven counter shape
 // in store.ts (tracked gap, stubs.ts) — this aggregate is its spec.
-export const LEADERBOARD_RISING_WINDOW = 7 * 86400000;
-export const LEADERBOARD_RISING_HALF_LIFE = 2 * 86400000;
+// Window/half-life are the shared LEADERBOARD_RISING_* constants in
+// store.ts, so the API's advertised values match this query's.
 
 export async function pgLeaderboard(
   db: Db,

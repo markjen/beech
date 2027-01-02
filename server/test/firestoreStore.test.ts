@@ -1507,8 +1507,8 @@ describe('Firestore BeechStore wave 6 gameplay: pets', () => {
     expect(fake.docs.get('users/u1/petBag/7')?.name).toBe('Old');
     expect(fake.docs.get('users/u1')?.petBagNextId).toBe(9);
 
-    // user doc missing entirely: counter cannot persist, so each stow
-    // derives from the bag and still never reuses an id
+    // user doc missing entirely: the PG pet_bag FK guard throws
+    // not-found instead of minting under a nonexistent user
     const ghost = petSeeded();
     ghost.fake.docs.delete('users/u1');
     ghost.fake.docs.set('users/u1/petBag/3', {
@@ -1520,13 +1520,27 @@ describe('Firestore BeechStore wave 6 gameplay: pets', () => {
       lastFedAt: ctx.now, lastFedBy: 'u1', fedCount: 1, createdAt: ctx.now, homeX: null, homeZ: null,
     };
     ghost.fake.docs.set('beaches/b1/pet/current', petDoc);
-    expect(await ghost.store.pets.stow({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1' }))
-      .toMatchObject({ id: 4, name: 'Pinch' });
-    ghost.fake.docs.set('beaches/b1/pet/current', { ...petDoc, name: 'Two' });
-    expect(await ghost.store.pets.stow({ now: ctx.now + 2000 }, { beachId: 'b1', userId: 'u1' }))
-      .toMatchObject({ id: 5, name: 'Two' });
+    const err = await ghost.store.pets.stow({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StoreError);
+    expect((err as StoreError).kind).toBe('not-found');
+    expect(ghost.fake.docs.get('beaches/b1/pet/current')?.name).toBe('Pinch');
     expect(ghost.fake.docs.get('users/u1/petBag/3')?.name).toBe('Old');
     expect(ghost.fake.docs.has('users/u1')).toBe(false);
+  });
+
+  it('stow for a missing user throws not-found and writes nothing (PG pet_bag FK)', async () => {
+    const { fake, store } = petSeeded();
+    fake.docs.set('beaches/b1/pet/current', {
+      species: 'crab', name: 'Pinch', variant: 0, appearance: null, source: 'shop',
+      lastFedAt: ctx.now, lastFedBy: 'u1', fedCount: 1, createdAt: ctx.now, homeX: null, homeZ: null,
+    });
+    const err = await store.pets.stow(ctx, { beachId: 'b1', userId: 'ghost' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StoreError);
+    expect((err as StoreError).kind).toBe('not-found');
+    // Pet still resident; no bag pet minted under the nonexistent user.
+    expect(fake.docs.has('beaches/b1/pet/current')).toBe(true);
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('users/ghost'))).toHaveLength(0);
   });
 
   it('leaderboard is a tracked Firestore gap (velocity writers do not exist yet)', async () => {

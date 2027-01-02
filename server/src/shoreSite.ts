@@ -48,6 +48,7 @@ import {
 import { createRateLimiter, logEvent } from './observability.js';
 import { BEACH, NODE, imageVersion, normalizeCode, shoreGraph, type NodeRow, type Step } from './shore.js';
 import { createPgStore } from './store/pg.js';
+import { LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW } from './store/store.js';
 import { createItemSubmission, limitUpload, multipart, requireSubmissionSession } from './itemSubmissions.js';
 import { assetExample, assetSchema } from './submissionAssets.js';
 import { connectContent, specContent, submissionContent } from './submissionPage.js';
@@ -85,8 +86,8 @@ export interface ShoreSiteConfig {
 }
 
 const PAGE = 24;
-const RISING_WINDOW = 7 * 86400000;
-const RISING_HALF_LIFE = 2 * 86400000;
+// Rising velocity window/half-life: shared with the leaderboard query
+// and API (store.ts) so every rising list decays identically.
 const CARD = { width: 1200, height: 630 };
 const THUMB = { width: 480, height: 300 };
 
@@ -206,7 +207,7 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
   });
   const scoreArgs = () => {
     const t = now();
-    return [t - RISING_WINDOW, t, RISING_HALF_LIFE];
+    return [t - LEADERBOARD_RISING_WINDOW, t, LEADERBOARD_RISING_HALF_LIFE];
   };
 
   async function list(sort: Sort, limit: number, offset: number, place?: string): Promise<ShoreBeach[]> {

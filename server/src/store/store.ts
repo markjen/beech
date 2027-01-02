@@ -825,19 +825,22 @@ export interface Pets {
       the beach lock: consume a treat, then feed the resident pet (and
       remember the snack is out, undoable) or grow the wild bond.
       Write-set bound: 1 inventory lot + 1 pet/bond + 1 snack doc/row
-      (+ feed log when a pet eats). */
+      (+ feed log when a pet eats; Firestore + <=1 user doc for the
+      bagTotals delta when the migrator populated that map). */
   tossSnack(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; userName: string; species: string }): Promise<TossSnackResult>;
   /** Pick the tossed snack back up, one transaction holding the beach
       lock: treat returns to the bag and the toss's effect (wild feed
       or pet feed) is undone. Null = no snack out (or it expired).
       Write-set bound: 1 snack delete + 1 inventory lot + <=1 bond/pet
-      + <=1 feed-log delete. */
+      + <=1 feed-log delete (Firestore + <=1 user doc, bagTotals delta
+      when populated). */
   returnSnack(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<{ remaining: number; pet: PetDto | null; bond: BondDto } | null>;
   /** Adopt via befriending (bond ready; wild progress + snack cleared)
       or by consuming a shop pet item, one transaction holding the
       beach lock (specs/tla/Snacks.tla, BefriendedFairly). Caller
       resolved ownership + species/name/home/appearance validation.
-      Write-set bound: 1 pet + <=1 inventory lot + <=2 deletes. */
+      Write-set bound: 1 pet + <=1 inventory lot + <=2 deletes
+      (Firestore + <=1 user doc, bagTotals delta when populated). */
   adopt(ctx: CommandContext, a: {
     beachId: BeachId; userId: UserId; species: string; name: string;
     mode: 'befriend' | 'shop'; home?: { x: number; z: number } | null;
@@ -845,8 +848,11 @@ export interface Pets {
   }): Promise<AdoptPetResult>;
   /** Put the beach's pet in its owner's bag, one transaction holding
       the beach lock (specs/tla/Pets.tla, Stow); hunger is preserved.
-      Null = no pet. Write-set bound: 1 pet delete + 1 bag pet +
-      <=1 snack delete. */
+      Null = no pet; a missing user throws StoreError not-found (the
+      Postgres pet_bag FK; Firestore must not mint bag ids under a
+      nonexistent user doc). Write-set bound: 1 pet delete + 1 bag pet
+      + <=1 snack delete (Firestore + 1 user doc, the petBagNextId
+      counter bump). */
   stow(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<BagPetDto | null>;
   /** Put a bag pet on one of your beaches, one transaction holding
       the player + beach locks (Pets.tla NeverTwice/NeverLost).
@@ -858,7 +864,9 @@ export interface Pets {
       treat; owner inbox row in the same transaction (specs/tla/
       Snacks.tla, OneFreeFeedADay). Caller did the block check.
       Write-set bound: 1 pet + 1 feed log + <=1 inventory lot +
-      <=1 inbox row. */
+      <=1 inbox row (Firestore + <=1 visitor user doc for the
+      bagTotals delta when populated, + <=1 owner user doc for the
+      inbox seq/unread counters). */
   visitorFeed(ctx: CommandContext, a: { beachId: BeachId; visitorId: UserId; visitorName: string; useFood?: boolean }): Promise<VisitorFeedResult>;
   /** Rename the resident pet. Null = no pet. Write-set bound: 1 pet. */
   renameBeachPet(ctx: CommandContext, a: { beachId: BeachId; name: string }): Promise<PetDto | null>;
@@ -880,11 +888,13 @@ export interface Pets {
   countConsumable(ctx: CommandContext, a: { userId: UserId; itemId: string }): Promise<number>;
   /** Consume one unexpired consumable unit, oldest lot first
       (SKIP LOCKED on Postgres; Firestore serializes on the lot docs
-      in the tx read set). Write-set bound: <=1 inventory lot. */
+      in the tx read set). Write-set bound: <=1 inventory lot
+      (Firestore + <=1 user doc, bagTotals delta when populated). */
   consumeItem(ctx: CommandContext, a: { userId: UserId; itemId: string }): Promise<{ ok: boolean; remaining: number; rowId?: number }>;
   /** Grant one bonus beach snack (the caller rolled the chance —
       decisions arrive as arguments). Write-set bound: 1 inventory lot
-      (consolidated upsert on Postgres). */
+      (consolidated upsert on Postgres; Firestore + <=1 user doc,
+      bagTotals delta when populated). */
   grantBonusTreat(ctx: CommandContext, a: { userId: UserId }): Promise<void>;
 }
 
@@ -1135,6 +1145,13 @@ export interface Catalog {
       Append-log read, newest revision at/before the purchase. */
   priceAt(ctx: CommandContext, a: { submissionId: string; purchasedAt: number }): Promise<number>;
 }
+
+/** Rising-board velocity parameters, shared by the query that computes
+    velocity (pgBeaches.ts), the API response that advertises them
+    (app.ts), and the shore site's rising list (shoreSite.ts) so the
+    advertised window can never drift from the queried one. */
+export const LEADERBOARD_RISING_WINDOW = 7 * 86400000;
+export const LEADERBOARD_RISING_HALF_LIFE = 2 * 86400000;
 
 /** One leaderboard row: the shore node plus its star aggregates.
     `velocity` is the decayed recent-star score at ctx.now (7-day

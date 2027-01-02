@@ -46,6 +46,7 @@ import type {
   AdoptPetResult, BagPetDto, BondDto, PetDto, Pets, PlacePetResult,
   TossSnackResult, VisitorFeedResult,
 } from './store.js';
+import { StoreError } from './types.js';
 
 type Doc = Record<string, unknown>;
 
@@ -394,13 +395,17 @@ export function firestorePets(db: Firestore, deps: FirestorePetsDeps): Pets {
           tx.get(bagCol(userId)),
         ]);
         if (!petDoc.exists) return null;
+        // Postgres' pet_bag FK rejects a bag pet for a deleted user;
+        // without this guard the counter would default to 1 on every
+        // stow and repeat stows would overwrite petBag/1 under a
+        // nonexistent user doc (same guard as issueLinkCode).
+        if (!userDoc.exists) throw new StoreError('not-found', 'pets.stow user does not exist');
         const pet = petDoc.data() as Doc;
-        const userData = (userDoc.data() ?? {}) as Doc;
+        const userData = userDoc.data() as Doc;
         // Mint past every existing bag pet: the counter is authoritative
         // when seeded (it also skips ids of pets since placed), but if
-        // it is absent/stale — or the user doc is missing so it never
-        // persists — deriving from the bag read here keeps a stow from
-        // reusing an id and overwriting a bag pet.
+        // it is absent/stale, deriving from the bag read here keeps a
+        // stow from reusing an id and overwriting a bag pet.
         const maxBagId = bagSnap.docs.reduce((max, d) => {
           const data = d.data() as Doc;
           return Math.max(max, Number(data.legacyId ?? 0) || 0, numericId(d.id) ?? 0);
@@ -415,7 +420,7 @@ export function firestorePets(db: Firestore, deps: FirestorePetsDeps): Pets {
         };
         tx.delete(petRef(beachId));
         tx.set(bagCol(userId).doc(String(id)), bag);
-        if (userDoc.exists) tx.update(userRef(userId), { petBagNextId: id + 1 });
+        tx.update(userRef(userId), { petBagNextId: id + 1 });
         // a snack out for this pet can't be taken back from a pet that's gone
         if (snackDoc.exists && (snackDoc.data() as Doc).petPrevFedAt != null) {
           tx.delete(snackRef(beachId));
