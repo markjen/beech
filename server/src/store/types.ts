@@ -16,6 +16,11 @@ export interface CommandContext {
       Optional in the skeleton; extraction of gift/trade/buy commands must
       make it mandatory for those flows (noted on their signatures). */
   requestId?: string;
+  /** Who is acting, when it can differ from the command's subject user
+      (admin grant, gift sender, webhook). Receipt binding includes it
+      (plan §3.1: actor + operation + payload digest); commands whose
+      actor can differ from the subject must set it before extraction. */
+  actorId?: string;
 }
 
 export interface Page {

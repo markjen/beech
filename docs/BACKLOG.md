@@ -136,7 +136,19 @@ The single list of what's left to do, for the owner and for agents.
   [FIRESTORE_MIGRATION.md](FIRESTORE_MIGRATION.md), tracking issue #330,
   execution approved by Mark 2027-01-01. Evidence gates (§12 of the plan)
   apply stage by stage; Stage 5 / D15 production cutover is its own
-  decision.
+  decision. Stage 1 feasibility proof run 2027-01-01/02 on disposable
+  staging database `fs-stage1-20270101` — report in
+  [FIRESTORE_STAGE1.md](FIRESTORE_STAGE1.md); same-region latency/
+  contention and sleepy staging-Postgres pricing still open.
+- [ ] **Terraform import: staging Firestore Stage 1 database + indexes**
+  (2027-01-02): database `fs-stage1-20270101` and composite indexes
+  `tradeIns` CICAgOjXh4EK / `creatorRoyalties` CICAgJiUpoMK were created
+  via gcloud and are declared in `infra/staging/firestore.tf` (edition
+  STANDARD + PITR disabled pinned to live values) but not yet in
+  Terraform state — no terraform binary on the agent VM. Run the three
+  `terraform import` commands in that file, then **confirm a clean
+  `terraform plan` before the next staging apply**; until then an apply
+  would try to recreate the database/indexes.
 
 ## Up next (engineering)
 

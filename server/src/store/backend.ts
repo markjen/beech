@@ -1,8 +1,10 @@
-// DATA_BACKEND selection (plan §12): postgres is the default and the only
-// implemented backend. `firestore` is recognized so deploy config can be
-// prepared, but fails fast until the Firestore store exists — selecting it
-// must never silently fall back to Postgres. Unset/empty means postgres, so
-// existing deployments are byte-identical.
+// DATA_BACKEND selection (plan §12): postgres is the default and remains
+// the backend every production call site runs on. `firestore` (Stage 1,
+// #330) wires only the BeechStore exemplars (beaches.byCode,
+// money.balance, money.credit) to a named Firestore database; it requires
+// explicit FIRESTORE_PROJECT_ID/FIRESTORE_DATABASE_ID so selecting it can
+// never silently fall back to Postgres or point at a default database.
+// Unset/empty means postgres, so existing deployments are byte-identical.
 
 export type DataBackend = 'postgres' | 'firestore';
 
@@ -13,11 +15,16 @@ export function parseDataBackend(env: NodeJS.ProcessEnv): DataBackend {
   throw new Error(`DATA_BACKEND must be "postgres" or "firestore", got ${JSON.stringify(env.DATA_BACKEND)}`);
 }
 
-/** Fail fast at startup when a not-yet-implemented backend is selected. */
+/** Fail fast at startup when the selected backend is not fully configured. */
 export function assertBackendImplemented(env: NodeJS.ProcessEnv): DataBackend {
   const backend = parseDataBackend(env);
   if (backend === 'firestore') {
-    throw new Error('DATA_BACKEND=firestore is not implemented yet (Firestore migration #330); unset it to run on Postgres');
+    // Explicit only: no GOOGLE_CLOUD_PROJECT fallback (prod-safety).
+    if (!env.FIRESTORE_PROJECT_ID || !env.FIRESTORE_DATABASE_ID) {
+      throw new Error(
+        'DATA_BACKEND=firestore requires explicit FIRESTORE_PROJECT_ID and FIRESTORE_DATABASE_ID (Firestore migration #330)',
+      );
+    }
   }
   return backend;
 }

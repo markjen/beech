@@ -21,6 +21,8 @@ resource "google_project_service" "apis" {
     # without Docker (gcloud builds submit); the GitHub workflow builds
     # on the runner and never uses it.
     "cloudbuild.googleapis.com",
+    # Firestore Stage 1 feasibility database (firestore.tf, #330).
+    "firestore.googleapis.com",
     # Deliberately NOT enabled in staging v1: firebase/fcm (push),
     # cloudscheduler (push/merch ticks) — see docs/STAGING.md.
   ])
