@@ -181,6 +181,20 @@ export function rowToDocs(
       data.delta = Number(parsed.delta ?? 0);
     }
   }
+  if (mapper.table === 'item_comments') {
+    // Runtime comment doc is { commentId, userId, body, createdAt }
+    // (firestore.ts header): the list orderBys commentId and delete
+    // queries where('commentId','==',…), so a doc carrying only the
+    // generic camelCase `id` vanishes from lists and cannot be deleted.
+    data.commentId = String(row.id);
+  }
+  if (mapper.table === 'item_submissions') {
+    // Registry/runtime commitment: hasPreview mirrors preview_bytes
+    // presence (PG: (preview_bytes IS NOT NULL) AS has_preview; reader
+    // does Boolean(d.hasPreview)). The bytes themselves land as the
+    // previewBytes blob reference above.
+    data.hasPreview = row.preview_bytes !== null && row.preview_bytes !== undefined;
+  }
   if (mapper.table === 'inbox') {
     data.seq = Number(row.id);
     data.legacyId = Number(row.id);

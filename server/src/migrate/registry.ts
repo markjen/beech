@@ -1,6 +1,8 @@
 // Mapper registry (plan §8.1, Appendix A/B): one entry per live table —
 // deterministic document path from PK/natural key, sentinel docs emitted
-// alongside, and the field policy (secrets hashed, blobs content-addressed).
+// alongside, and the field policy (secrets land raw in their docs — live
+// credentials the cutover target needs — and are hashed in every
+// manifest/report; blobs content-addressed).
 // Same source row -> same doc path, so re-runs overwrite in place and a
 // dry-run manifest is byte-stable. The independent verifier (verify.ts)
 // deliberately does NOT read this registry, so a mapper bug cannot certify
@@ -24,7 +26,11 @@ export interface TableMapper {
   docPath(row: Row): string;
   /** sentinel docs this row also creates (Appendix B), if any */
   sentinels?(row: Row): PlannedSentinel[];
-  /** columns whose raw value never lands in a doc/manifest (hashed instead) */
+  /**
+   * columns carrying live credentials: written RAW into their target
+   * docs (transform.ts), hashed in canonicalDoc so manifests/reports
+   * never carry the value (plan §2.7)
+   */
   secretColumns?: string[];
   /** BYTEA columns -> content-addressed blob reference, never inline bytes */
   blobColumns?: string[];
@@ -670,7 +676,10 @@ export function canonicalDoc(mapper: TableMapper, row: Row): Record<string, unkn
     if (v === null || v === undefined) {
       out[key] = null;
     } else if (secrets.has(key)) {
-      out[key] = { secretSha256: sha256(String(v)) };
+      // Hash the canonical form, not String(v): object-valued secrets
+      // (push_claims.targets) would otherwise all hash as the constant
+      // "[object Object]" and changes would be undetectable.
+      out[key] = { secretSha256: sha256(JSON.stringify(canonicalValue(v))) };
     } else if (blobs.has(key)) {
       out[key] = blobRef(v);
     } else {

@@ -24,16 +24,23 @@ manifest, streaming write path, and the independent verifier.
   same source yields the identical `manifestHash`.
 - `write.ts` — streaming copy: keyset pagination by primary key inside
   one REPEATABLE READ READ ONLY snapshot, bounded batches to the target.
-  Two passes over the snapshot: pass 1 plans every path/sentinel and
-  detects collisions BEFORE any doc write; pass 2 writes (with
-  `snapshot:false`, a source change between passes aborts and recovery
-  is a `--wipe-first` restart from a pinned snapshot). Shadow
-  counter/journal tables (`copy:false`) are counted/hashed, never
-  copied over the applier's progress/receipts. a derived counter/denorm pass (beachCount,
+  Catalog and `--tables` are validated BEFORE the run claims the target,
+  so a typo'd table name with `--wipe-first` errors with the target
+  untouched. Two passes over the snapshot: pass 1 plans every
+  path/sentinel and detects collisions BEFORE any doc write; pass 2
+  writes (with `snapshot:false`, a source change between passes aborts
+  and recovery is a `--wipe-first` restart from a pinned snapshot).
+  Shadow counter/journal tables (`copy:false`) are counted/hashed,
+  never copied over the applier's progress/receipts; applier-owned docs
+  (`shadowMeta/stream`, `shadowReceipts/*`, `meta/steamOrderSeq`) are
+  exempt from the sweep and from wipe-first alike — a wipe restarts the
+  copy, not the applier. A derived counter/denorm pass (beachCount,
   inboxSeq/unreadInboxCount, bagTotals, petBagNextId, beach stars /
   eligibility / rating denorms, starFirst.active, neighbor-request owner
-  denorms, trade-in purchaseId), then a fencing-checked sweep on full
-  runs. Returns the redacted manifest plus written/deleted/blob counts.
+  denorms, trade-in purchaseId, `meta/steamOrderSeq` seeded past the
+  largest migrated `steam_orders.order_id`), then a fencing-checked
+  sweep on full runs. Returns the redacted manifest plus
+  written/deleted/blob counts.
 - `target.ts` — the target interface, the in-memory fake used by CI
   rehearsals, and the real Firestore target (BulkWriter). Construction
   is the prod guard: only allowlisted staging projects (`beech-staging`)
@@ -42,14 +49,20 @@ manifest, streaming write path, and the independent verifier.
   D15 cutover decision.
 - `verify.ts` — independent verifier. Imports nothing from the
   registry/transform/write path, so a mapper bug cannot certify its own
-  output. Complete §8.3 coverage for the copy: per-account/component
-  money (credit, debt, individual ledger entries, references — never
-  ledger-sum), promo lifetime counter vs surviving uses by identity, all
-  15 Appendix B sentinel collections by actual owner, per-collection doc
-  counts, derived counters/denorms, FK-reference orphan scan (named subset —
-  see verify.ts header; not full referential proof), and blob
-  count/bytes/sha256 vs source BYTEA. `redactedReport` is the shareable
-  artifact (counts by kind + hashed sample subjects, no values).
+  output. PARTIAL §8.3 coverage — a green report is not a §8.3 pass:
+  per-account/component money (credit, debt, individual ledger entries,
+  references — never ledger-sum), promo lifetime counter vs surviving
+  uses by identity, all 15 Appendix B sentinel collections by actual
+  owner, per-collection doc counts (applier-owned `shadowMeta` /
+  `shadowReceipts` / `meta` excluded), derived counters/denorms, named
+  runtime-shape fields (`commentId`, `hasPreview`, steam sequence seed),
+  FK-reference orphan scan (named subset — see verify.ts header; not
+  full referential proof), and blob count/bytes/sha256 vs source BYTEA.
+  Not yet checked: canonical per-doc hash → per-collection rollup /
+  field-level comparison, per-doc blob attachment (multiset only), and
+  FK references outside the orphan subset (BACKLOG follow-up).
+  `redactedReport` is the shareable artifact (counts by kind + hashed
+  sample subjects, no values).
 
 CLI (`scripts/migrate-to-firestore.mjs`, exactly one explicit mode):
 
@@ -61,9 +74,15 @@ CLI (`scripts/migrate-to-firestore.mjs`, exactly one explicit mode):
 ```
 
 `--write` copies, then (full runs) verifies and prints the redacted
-manifest + report; exit 3 on verification mismatch. Source is
-`DATABASE_URL` (prefer a pinned image named by `SOURCE_SNAPSHOT`) or an
-empty synthetic PGlite source.
+manifest + report; exit 3 on verification mismatch. Verification runs
+after the copy, outside its snapshot: against a live source it can
+report drift that is really source movement. Copying a production
+snapshot also copies live credentials (Apple refresh tokens, push
+endpoints/keys, edit-session tokens) into the staging database —
+within the plan's D13 boundary, but the staging target is then
+credential-bearing. The CLI warns about both on every `--write`.
+Source is `DATABASE_URL` (prefer a pinned image named by
+`SOURCE_SNAPSHOT`) or an empty synthetic PGlite source.
 
 ## Resume semantics
 
@@ -96,10 +115,13 @@ carrying the legacy row id, so preserved rows never crash the copy.
 
 ## Not yet
 
-GCS upload of non-sand BYTEA (submission assets, merch design — docs
-carry content-addressed blob references and the verifier checks
-count/bytes/sha256, but the objects themselves are not uploaded),
-index/TTL application (Terraform), the staging rehearsal loop against
-Cloud Run, shadow/cutover, and any production target. Those land only
-after the Stage 1/2 evidence gates (plan §12); production cutover is
-its own decision (D15).
+The §8.3 verifier remainder (canonical per-doc hash → per-collection
+rollup / field-level comparison, per-doc blob attachment, full FK
+orphan scan — see verify.ts header; until then a green report is not a
+§8.3 pass), GCS upload of non-sand BYTEA (submission assets, merch
+design — docs carry content-addressed blob references and the verifier
+checks count/bytes/sha256, but the objects themselves are not
+uploaded), index/TTL application (Terraform), the staging rehearsal
+loop against Cloud Run, shadow/cutover, and any production target.
+Those land only after the Stage 1/2 evidence gates (plan §12);
+production cutover is its own decision (D15).

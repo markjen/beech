@@ -39,6 +39,7 @@ export {
 export {
   FirestoreMigrationTarget,
   MemoryMigrationTarget,
+  bulkWriterShouldRetry,
   STAGING_PROJECT_ALLOWLIST,
   assertStagingTarget,
   type DocData,
@@ -47,6 +48,7 @@ export {
 } from './target.js';
 export { rowToDocs } from './transform.js';
 export {
+  isApplierPath,
   migrateCopy,
   type MigrateCopyOptions,
   type MigrateCopyResult,
