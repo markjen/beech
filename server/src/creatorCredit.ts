@@ -1,5 +1,6 @@
 //@ backend dafny
 import type { Db } from './db.js';
+import type { BeechStore } from './store/store.js';
 import type { Product } from './products.js';
 import {
   awardCreatorCredit as awardRoyalty, lockCreditUsers as lockUsers,
@@ -8,6 +9,10 @@ import {
 } from './store/pgEconomy.js';
 export { royaltyCentsForUnit } from './store/pgEconomy.js';
 
+// Offer reads live behind BeechStore (catalog.offers/offerForProduct/
+// offerById/priceAt, #330 wave 4); pricing/matching logic stays here.
+// Structurally the store's CreatorOffer row; declared here because the
+// Dafny generator (creatorCredit.dfy.gen) reads this file's types.
 interface Offer {
   id: string;
   submitter_user_id: string;
@@ -24,7 +29,6 @@ function matches(offer: Offer, product: Product) {
     offer.product_id === product.id && offer.item_id === product.grants[0].item;
 }
 
-const OFFER_FIELDS = 'id, submitter_user_id, product_id, item_id, approved_price_cents, for_sale, status';
 /**
  * What a product sells for in USD cents, or null when it isn't for sale. A
  * creator item sells only once approved and marked for sale, at its
@@ -38,8 +42,8 @@ export function salePriceCents(product: Product, offer?: Offer): number | null {
   return offer.status === 'approved' && offer.for_sale && offer.approved_price_cents !== null ? offer.approved_price_cents : null;
 }
 
-export async function creatorOffers(db: Db) {
-  const offers = await db.query<Offer>(`SELECT ${OFFER_FIELDS} FROM item_submissions WHERE product_id IS NOT NULL`);
+export async function creatorOffers(store: BeechStore, now: number) {
+  const offers = await store.catalog.offers({ now });
   const byProduct = new Map(offers.map((offer) => [offer.product_id, offer]));
   return (product: Product) => {
     const offer = byProduct.get(product.id);
@@ -47,32 +51,21 @@ export async function creatorOffers(db: Db) {
   };
 }
 
-export async function creatorOffer(db: Db, product: Product, lock = false) {
+export async function creatorOffer(store: BeechStore, now: number, product: Product, lock = false) {
   if (product.grants.length !== 1 || product.grants[0].item === 'beach') return undefined;
-  const [offer] = await db.query<Offer>(
-    `SELECT ${OFFER_FIELDS} FROM item_submissions
-      WHERE product_id = $1 AND item_id = $2${lock ? ' FOR NO KEY UPDATE' : ''}`,
-    [product.id, product.grants[0].item],
-  );
-  return offer;
+  return (await store.catalog.offerForProduct({ now }, { productId: product.id, itemId: product.grants[0].item, lock })) ?? undefined;
 }
 
 /** Apple and Google receipts can be delivered after an admin changes the price. */
-export async function nativeSalePrice(db: Db, submissionId: string, purchasedAt: number) {
-  const [revision] = await db.query<{ price_cents: number | null }>(
-    `SELECT price_cents FROM creator_price_history WHERE submission_id = $1 AND changed_at <= $2
-      ORDER BY changed_at DESC, id DESC LIMIT 1`, [submissionId, purchasedAt],
-  );
-  return revision?.price_cents ?? 0;
+export async function nativeSalePrice(store: BeechStore, now: number, submissionId: string, purchasedAt: number) {
+  return store.catalog.priceAt({ now }, { submissionId, purchasedAt });
 }
 
 /** Checkout providers hold the offer and USD price at order creation. */
-export async function awardCheckoutCreatorCredit(db: Db, args: {
+export async function awardCheckoutCreatorCredit(store: BeechStore, db: Db, args: {
   submissionId: string; product: Product; storePurchaseId: string; buyer: string; paidCents: number; now: number;
 }) {
-  const [offer] = await db.query<Offer>(
-    `SELECT ${OFFER_FIELDS} FROM item_submissions WHERE id = $1 FOR NO KEY UPDATE`, [args.submissionId],
-  );
+  const offer = (await store.catalog.offerById({ now: args.now }, { submissionId: args.submissionId, lock: true })) ?? undefined;
   if (offer && matches(offer, args.product)) {
     await awardCreatorCredit(db, { ...args, offer, purchaseRef: `store:${args.storePurchaseId}` });
   }

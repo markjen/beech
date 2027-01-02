@@ -4,6 +4,7 @@ import { HTTPException } from 'hono/http-exception';
 
 import { hashToken, newSessionToken } from './auth.js';
 import type { Db } from './db.js';
+import type { BeechStore } from './store/store.js';
 import { productById } from './products.js';
 import { badSubmission, readAsset, readPreview, UPLOAD_LIMIT } from './submissionAssets.js';
 
@@ -19,7 +20,6 @@ export const BEHAVIORS = ['fixed', 'tumble', 'float', 'rock'] as const;
 export const FREQUENCIES = ['shop', 'limited', 'common', 'uncommon', 'rare', 'legendary', 'unique'] as const;
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
-const DAY = 86_400_000;
 
 export const limitUpload = bodyLimit({
   maxSize: UPLOAD_LIMIT,
@@ -84,7 +84,7 @@ function cents(form: FormData, key: string, required = false): number | null {
   return price;
 }
 
-export async function createItemSubmission(db: Db, userId: string, form: FormData, now: number) {
+export async function createItemSubmission(store: BeechStore, userId: string, form: FormData, now: number) {
   if (form.get('termsAccepted') !== 'true' || form.get('termsVersion') !== TERMS_VERSION) {
     return badSubmission('Read and accept the current submission terms before uploading.');
   }
@@ -94,23 +94,16 @@ export async function createItemSubmission(db: Db, userId: string, form: FormDat
   const asset = await readAsset(form.get('asset'));
   const preview = await readPreview(form.get('preview'));
   const id = crypto.randomUUID();
-  await db.withTransaction(async (tx) => {
-    const [user] = await tx.query<{ neighbor_code: string }>('SELECT neighbor_code FROM users WHERE id = $1 FOR UPDATE', [userId]);
-    if (!user) throw new HTTPException(401, { message: 'Connect your Beech account again.' });
-    const [limit] = await tx.query('SELECT 1 FROM item_submissions WHERE submitter_user_id = $1 AND created_at > $2 LIMIT 1 OFFSET 9', [userId, now - DAY]);
-    if (limit) throw new HTTPException(429, { message: 'You can submit up to 10 items per day.' });
-    await tx.query(
-      `INSERT INTO item_submissions (
-        id, submitter_user_id, submitter_beach_code, name, slug, description, behavior, size_min, size_max,
-        fixed_size, proposed_price_cents, proposed_frequency, frequency_note, asset_format, asset_filename, asset_mime,
-        asset_bytes, asset_size, asset_summary, preview_mime, preview_bytes, terms_accepted, terms_version,
-        terms_accepted_at, created_at, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,true,$22,$23,$23,$23)`,
-      [id, userId, user.neighbor_code, item.name, item.slug, item.description, item.behavior, item.sizeMin, item.sizeMax,
-        item.fixedSize, price, frequency, item.frequencyNote, asset.format, asset.filename, asset.mime, asset.bytes,
-        asset.bytes.length, JSON.stringify(asset.summary), preview?.mime ?? null, preview?.bytes ?? null, TERMS_VERSION, now],
-    );
+  // SQL behind BeechStore (catalog.createSubmission, #330 wave 4);
+  // form parsing/validation and HTTP mapping stay here.
+  const outcome = await store.catalog.createSubmission({ now }, {
+    id, userId, item, priceCents: price, frequency,
+    asset: { format: asset.format, filename: asset.filename, mime: asset.mime, bytes: asset.bytes, summary: asset.summary },
+    preview: preview ? { mime: preview.mime, bytes: preview.bytes } : null,
+    termsVersion: TERMS_VERSION,
   });
+  if (outcome === 'no-user') throw new HTTPException(401, { message: 'Connect your Beech account again.' });
+  if (outcome === 'rate-limited') throw new HTTPException(429, { message: 'You can submit up to 10 items per day.' });
   return id;
 }
 
@@ -143,51 +136,28 @@ export const requireSubmissionSession = (db: Db, now: () => number) => createMid
   },
 );
 
-export function creatorSubmissions(db: Db, userId: string) {
-  return db.query(
-    `SELECT id, name, status, approved_item->>'name' AS approved_name, approved_price_cents, for_sale, approved_frequency,
-            sales_count, total_credit_earned_cents, created_at
-       FROM item_submissions WHERE submitter_user_id = $1 ORDER BY created_at DESC, id DESC LIMIT 50`,
-    [userId],
-  );
-}
-
-export function adminSubmissions(db: Db, status: string, offset: number) {
-  return db.query(
-    `SELECT id, name, status, submitter_beach_code, proposed_price_cents, proposed_frequency, created_at
-       FROM item_submissions WHERE status = $1 ORDER BY created_at DESC, id DESC LIMIT 26 OFFSET $2`,
-    [status, offset],
-  );
-}
-
-export const adminSubmission = async (db: Db, id: string) => (await db.query(
-  `SELECT id, submitter_beach_code, name, slug, description, behavior, size_min, size_max, fixed_size,
-          proposed_price_cents, proposed_frequency, frequency_note, asset_format, asset_filename, asset_size,
-          asset_summary, (preview_bytes IS NOT NULL) AS has_preview, terms_version, terms_accepted_at,
-          status, approved_price_cents, for_sale, approved_frequency, approved_item, product_id, item_id, replacement_filename,
-          admin_note, sales_count, total_credit_earned_cents, reviewed_by, reviewed_at
-     FROM item_submissions WHERE id = $1`, [id],
-))[0];
+// Submission list/detail reads live behind BeechStore
+// (catalog.creatorSubmissions/adminSubmissions/adminSubmission, #330).
 
 export const eligibleProduct = (id: string) => {
   const product = productById(id);
   return product?.grants.length === 1 && product.grants[0].item !== 'beach' ? product : undefined;
 };
 
-export async function reviewSubmission(db: Db, id: string, form: FormData, actor: string, now: number) {
+export async function reviewSubmission(store: BeechStore, id: string, form: FormData, actor: string, now: number) {
   const status = choice(field(form, 'status', 16, true), ['approved', 'rejected'] as const, 'decision');
   const adminNote = field(form, 'adminNote', 1500);
-  const previous = (await db.query<{ product_id: string | null; item_id: string | null }>('SELECT product_id, item_id FROM item_submissions WHERE id = $1 FOR UPDATE', [id]))[0];
+  // Locked previous read + writes behind BeechStore (catalog.submissionLink
+  // / applyReview, #330 wave 4), composed in the caller's transaction;
+  // form validation against the previous link stays here.
+  const previous = await store.catalog.submissionLink({ now }, { id });
   if (!previous) throw new HTTPException(404, { message: 'No such submission.' });
 
   if (status === 'rejected') {
-    await db.query(
-      `UPDATE item_submissions SET status = $2, admin_note = $3, reviewed_by = $4, reviewed_at = $5, updated_at = $5
-       WHERE id = $1`, [id, status, adminNote, actor, now],
-    );
-    if (previous.product_id) await db.query(
-      'INSERT INTO creator_price_history (submission_id, price_cents, changed_at) VALUES ($1, NULL, $2)', [id, now],
-    );
+    await store.catalog.applyReview({ now }, {
+      id, actor, adminNote,
+      decision: { status, hadProduct: !!previous.product_id },
+    });
     return { status };
   }
 
@@ -217,24 +187,13 @@ export async function reviewSubmission(db: Db, id: string, form: FormData, actor
   const file = form.get('replacement');
   const replacement = file && (typeof file === 'string' || file.size || file.name) ? await readAsset(file) : null;
 
-  try {
-    await db.query(
-      `UPDATE item_submissions SET status = $2, approved_item = $3, approved_price_cents = $4, approved_frequency = $5,
-         product_id = $6, item_id = $7,
-         replacement_filename = COALESCE($9, replacement_filename), replacement_bytes = COALESCE($10, replacement_bytes),
-         admin_note = $11, reviewed_by = $12, reviewed_at = $8, updated_at = $8, for_sale = $13
-       WHERE id = $1`,
-      [id, status, JSON.stringify(item), price, frequency, productId, itemId, now,
-        replacement?.filename ?? null, replacement?.bytes ?? null, adminNote, actor, forSale],
-    );
-  } catch (err) {
-    if ((err as { code?: string }).code === '23505') throw new HTTPException(409, { message: 'That product is already linked to a submission.' });
-    throw err;
-  }
-  if (productId) await db.query(
-    'INSERT INTO creator_price_history (submission_id, price_cents, changed_at) VALUES ($1, $2, $3)',
-    // royalties on app-store receipts price from here; free and off-sale earn none
-    [id, forSale && price ? price : null, now],
-  );
+  const outcome = await store.catalog.applyReview({ now }, {
+    id, actor, adminNote,
+    decision: {
+      status, item, priceCents: price, forSale, frequency, productId, itemId,
+      replacement: replacement ? { filename: replacement.filename, bytes: replacement.bytes } : null,
+    },
+  });
+  if (outcome === 'product-taken') throw new HTTPException(409, { message: 'That product is already linked to a submission.' });
   return { status, price, forSale, frequency, productId, itemId };
 }

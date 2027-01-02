@@ -49,7 +49,7 @@ import { ledgerLabel } from './ledger.js';
 import { createRateLimiter, logEvent, routeLabel } from './observability.js';
 import { PACKS, PRODUCTS, bucksIn, packById, storeProductById } from './products.js';
 import { revokePurchaseById } from './store.js';
-import { adminSubmission, adminSubmissions, eligibleProduct, limitUpload, multipart, reviewSubmission, UUID_PATTERN } from './itemSubmissions.js';
+import { eligibleProduct, limitUpload, multipart, reviewSubmission, UUID_PATTERN } from './itemSubmissions.js';
 
 export interface AdminConfig {
   /** the web OAuth client id (public): the sign-in button and the ID token's audience */
@@ -262,14 +262,14 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
     if (!['pending', 'approved', 'rejected'].includes(status) || !Number.isSafeInteger(offset) || offset < 0) {
       return fail(400, 'Invalid submission filter.');
     }
-    const rows = await adminSubmissions(db, status, offset);
+    const rows = await createPgStore(db).catalog.adminSubmissions({ now: clock() }, { status, offset });
     return c.json({ submissions: rows.slice(0, 25), more: rows.length > 25 });
   });
 
   api.get('/item-submissions/:id', async (c) => {
     const id = c.req.param('id');
     if (!UUID_PATTERN.test(id)) return fail(404, 'No such submission.');
-    const submission = await adminSubmission(db, id);
+    const submission = await createPgStore(db).catalog.adminSubmission({ now: clock() }, { id });
     if (!submission) return fail(404, 'No such submission.');
     const products = PRODUCTS.filter((p) => eligibleProduct(p.id)).map((p) => ({ id: p.id, itemId: p.grants[0].item }));
     return c.json({ submission, products });
@@ -299,7 +299,7 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
     const actor = c.get('actor');
     const form = await multipart(c.req.raw);
     const decision = await db.withTransaction(async (tx) => {
-      const result = await reviewSubmission(tx, id, form, actor, clock());
+      const result = await reviewSubmission(createPgStore(tx), id, form, actor, clock());
       await audit(actor, 'review', 'item_submission', id, result, tx);
       return result;
     });

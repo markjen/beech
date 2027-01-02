@@ -767,6 +767,60 @@ describe('Firestore BeechStore exemplars', () => {
     expect(fake.docs.get('users/u-nits/private/editSession')).toMatchObject({ lastSeenAt: ctx.now + 9000 });
   });
 
+  it('catalog comments: add/list newest-first, deleted author drops, author-only delete', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/u2', { name: 'Second' });
+    await store.catalog.addComment({ now: ctx.now }, { itemId: 'rock', commentId: 'c1', userId: 'u1', userName: 'Store Tester', body: 'first' });
+    await store.catalog.addComment({ now: ctx.now + 1000 }, { itemId: 'rock', commentId: 'c2', userId: 'u2', userName: 'Second', body: 'second' });
+    await store.catalog.addComment({ now: ctx.now + 2000 }, { itemId: 'rock', commentId: 'c3', userId: 'gone', userName: 'Gone', body: 'ghost' });
+    const listed = await store.catalog.listComments(ctx, { itemId: 'rock' });
+    expect(listed.map((c) => c.id)).toEqual(['c2', 'c1']);
+    expect(listed[0]).toMatchObject({ name: 'Second', body: 'second' });
+    expect(await store.catalog.myCommentIds(ctx, { itemId: 'rock', userId: 'u1' })).toEqual(['c1']);
+    expect(await store.catalog.deleteComment(ctx, { itemId: 'rock', commentId: 'c1', userId: 'u2' })).toBe(false);
+    expect(await store.catalog.deleteComment(ctx, { itemId: 'rock', commentId: 'c1', userId: 'u1' })).toBe(true);
+    expect((await store.catalog.listComments(ctx, { itemId: 'rock' })).map((c) => c.id)).toEqual(['c2']);
+  });
+
+  it('catalog submissions/offers/priceAt read the committed doc shapes', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/creator', { name: 'Maker' });
+    const sub = {
+      id: 'sub1', submitterUserId: 'creator', submitterBeachCode: 'ABC123',
+      name: 'Wave Chair', slug: 'wave-chair', description: '', behavior: 'fixed',
+      sizeMin: 1, sizeMax: 1, fixedSize: true, proposedPriceCents: 500,
+      proposedFrequency: 'shop', frequencyNote: '', assetFormat: 'glb',
+      assetFilename: 'chair.glb', assetSize: 3, assetSummary: { parts: 1 },
+      hasPreview: false, termsVersion: '2026-11-24', termsAcceptedAt: ctx.now,
+      status: 'approved', approvedItem: { name: 'Wave Chair' },
+      approvedPriceCents: 500, forSale: true, approvedFrequency: 'shop',
+      productId: 'item_wavechair', itemId: 'wavechair', replacementFilename: null,
+      adminNote: '', salesCount: 7, totalCreditEarnedCents: 1050,
+      reviewedBy: 'admin@test', reviewedAt: ctx.now + 10_000, createdAt: ctx.now,
+    };
+    fake.docs.set('itemSubmissions/sub1', sub);
+    fake.docs.set('itemSubmissions/sub2', { ...sub, id: 'sub2', status: 'pending', productId: null, itemId: null, createdAt: ctx.now + 5000, salesCount: 0 });
+    fake.docs.set('submissionProductIds/item_wavechair', { owner: 'sub1' });
+    fake.docs.set('submissionProductIds/item_stale', { owner: 'gone' });
+    fake.docs.set('itemSubmissions/sub1/priceHistory/0001700000010000_1', { changedAt: ctx.now + 10_000, legacyId: 1, priceCents: 500 });
+    fake.docs.set('itemSubmissions/sub1/priceHistory/0001700000020000_2', { changedAt: ctx.now + 20_000, legacyId: 2, priceCents: null });
+
+    expect(await store.catalog.offerForProduct(ctx, { productId: 'item_wavechair', itemId: 'wavechair' }))
+      .toMatchObject({ id: 'sub1', submitter_user_id: 'creator', approved_price_cents: 500, status: 'approved' });
+    expect(await store.catalog.offerForProduct(ctx, { productId: 'item_wavechair', itemId: 'other' })).toBeNull();
+    expect((await store.catalog.offers(ctx)).map((o) => o.id)).toEqual(['sub1']);
+    expect(await store.catalog.offerById(ctx, { submissionId: 'sub1' })).toMatchObject({ product_id: 'item_wavechair' });
+    expect(await store.catalog.priceAt(ctx, { submissionId: 'sub1', purchasedAt: ctx.now + 15_000 })).toBe(500);
+    expect(await store.catalog.priceAt(ctx, { submissionId: 'sub1', purchasedAt: ctx.now + 25_000 })).toBe(0);
+    expect(await store.catalog.creatorForItem(ctx, { itemId: 'wavechair' })).toEqual({ name: 'Maker', priceCents: 500 });
+    const mine = await store.catalog.creatorSubmissions(ctx, { userId: 'creator' });
+    expect(mine.map((r) => r.id)).toEqual(['sub2', 'sub1']);
+    expect(mine[1]).toMatchObject({ approved_name: 'Wave Chair', sales_count: 7, total_credit_earned_cents: 1050 });
+    expect((await store.catalog.adminSubmissions(ctx, { status: 'pending', offset: 0 })).map((r) => r.id)).toEqual(['sub2']);
+    expect(await store.catalog.adminSubmission(ctx, { id: 'sub1' })).toMatchObject({ id: 'sub1', has_preview: false, sales_count: 7 });
+    expect(await store.catalog.submissionLink(ctx, { id: 'sub1' })).toEqual({ product_id: 'item_wavechair', item_id: 'wavechair' });
+  });
+
   it('beaches CRUD: create gates on beachCount, sentinel conflict, home flip, listMine', async () => {
     const { fake, store } = seeded();
     fake.docs.set('users/u1', { name: 'Store Tester', creditCents: 0, debtCents: 300, beachCount: 1, created_at: ctx.now });
@@ -871,6 +925,58 @@ describe('Firestore BeechStore exemplars', () => {
       .toEqual({ count: 4, average: 4.3, mine: 5 });
     expect(await store.readModels.beachRating(ctx, { beachId: 'gone' }))
       .toEqual({ count: 0, average: null, mine: null });
+  });
+
+  it('catalog: creatorForItem falls through a deleted top creator (PG JOIN parity)', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/runnerup', { name: 'Runner Up' });
+    const sub = (id: string, submitterUserId: string, reviewedAt: number, approvedPriceCents: number) => ({
+      id, submitterUserId, status: 'approved', itemId: 'wavechair',
+      productId: `item_${id}`, approvedPriceCents, forSale: true,
+      reviewedAt, createdAt: reviewedAt,
+    });
+    // Latest approval's creator is deleted; the live runner-up wins,
+    // with the runner-up's price.
+    fake.docs.set('itemSubmissions/subTop', sub('subTop', 'gone', ctx.now + 20_000, 900));
+    fake.docs.set('itemSubmissions/subNext', sub('subNext', 'runnerup', ctx.now + 10_000, 500));
+    expect(await store.catalog.creatorForItem(ctx, { itemId: 'wavechair' }))
+      .toEqual({ name: 'Runner Up', priceCents: 500 });
+    // All creators deleted: null, as PG's JOIN yields no row.
+    fake.docs.delete('users/runnerup');
+    expect(await store.catalog.creatorForItem(ctx, { itemId: 'wavechair' })).toBeNull();
+  });
+
+  it('catalog: listComments pages past deleted authors to fill 100 visible', async () => {
+    const { fake, store } = seeded();
+    // 100 newest comments are by a deleted author; 3 older visible ones
+    // sit past the first page and must still surface (PG drops the
+    // deleted author's rows before LIMIT 100).
+    for (let i = 0; i < 100; i++) {
+      await store.catalog.addComment({ now: ctx.now + 10_000 + i }, { itemId: 'rock', commentId: `ghost${i}`, userId: 'gone', userName: 'Gone', body: 'ghost' });
+    }
+    for (let i = 0; i < 3; i++) {
+      await store.catalog.addComment({ now: ctx.now + i }, { itemId: 'rock', commentId: `live${i}`, userId: 'u1', userName: 'Store Tester', body: `live ${i}` });
+    }
+    expect((await store.catalog.listComments(ctx, { itemId: 'rock' })).map((c) => c.id))
+      .toEqual(['live2', 'live1', 'live0']);
+    await expect(store.catalog.addComment(ctx, { itemId: 'a/b', commentId: 'x', userId: 'u1', userName: 'T', body: 'b' }))
+      .rejects.toBeInstanceOf(StoreError);
+  });
+
+  it('catalog: adminSubmissions caps offset, offerById null for unlinked', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('itemSubmissions/subPending', {
+      id: 'subPending', submitterUserId: 'u1', submitterBeachCode: 'ABC123',
+      name: 'Pending Chair', status: 'pending', productId: null, itemId: null,
+      proposedPriceCents: 500, proposedFrequency: 'shop', createdAt: ctx.now,
+    });
+    expect((await store.catalog.adminSubmissions(ctx, { status: 'pending', offset: 0 })).map((r) => r.id))
+      .toEqual(['subPending']);
+    // Past the read-amplification cap the queue reads as ended.
+    expect(await store.catalog.adminSubmissions(ctx, { status: 'pending', offset: 1001 })).toEqual([]);
+    // Unlinked submission is not an offer (PG returns the null-linked
+    // row; matches() rejects it either way).
+    expect(await store.catalog.offerById(ctx, { submissionId: 'subPending' })).toBeNull();
   });
 
   it('every tracked command throws NotImplementedError on Firestore too', async () => {

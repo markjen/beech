@@ -44,6 +44,24 @@
 //   { at, active } (active=false after unstar; at never moves, plan §4.6).
 //   beaches/{beachId}.stars is the tx-maintained counter (§4.4).
 // - items/{itemId}/votes/{userId}: deterministic vote doc (Appendix A).
+// - items/{itemId}/comments/{pad15(createdAt)}_{commentId}: { commentId,
+//   userId, body, createdAt } (registry docPath; wave 4 catalog). List is
+//   createdAt desc, commentId desc, cap 100; author names batch-read from
+//   users, a deleted author drops the comment (PG JOIN parity).
+// - itemSubmissions/{id}: camelCase submission doc incl. denormalized
+//   `id`, salesCount/totalCreditEarnedCents creator counters (§4.4 —
+//   maintained by royalty award/reverse, whose Firestore form is still
+//   tracked), approvedItem/assetSummary objects, hasPreview; asset/
+//   preview/replacement bytes are GCS blobs, never on the doc (registry
+//   blobColumns), which is why create/applyReview wait (stubs.ts).
+//   submissionProductIds/{productId} -> { owner: submissionId } sentinel
+//   is the offer lookup (product uniqueness is a doc ID); offers reads
+//   scan the sentinel collection (bounded by linked products) and
+//   batch-read submissions, skipping stale sentinels.
+// - itemSubmissions/{id}/priceHistory/{pad15(changedAt)}_{legacyId}:
+//   { changedAt, legacyId, priceCents } append log; priceAt is the
+//   newest revision at/before purchasedAt (legacyId breaks ties, as
+//   PG's id DESC).
 // - users/{userId}.inboxSeq / .unreadInboxCount: per-recipient monotonic
 //   sequence + unread counter (plan §3.3/§4.4). The counter EXCLUDES
 //   blocked actors' entries, matching Postgres' summary query; block/
@@ -85,8 +103,12 @@
 // beaches(stretchEndEligible, stretchKey) for shoreWalk stretch ends,
 // beaches(publicEligible, stars desc, updated_at desc, __name__ asc)
 // for publicAnchor (explicit __name__ asc, not the implicit desc),
-// beaches(owner_id) single-field for listMine/resolveMine/home flip;
-// inbox(seq desc) and notes(legacyId) are single-field. Emulator/fake
+// beaches(owner_id) single-field for listMine/resolveMine/home flip,
+// comments(createdAt desc, commentId desc), comments(userId) is
+// single-field, itemSubmissions(submitterUserId, createdAt desc, id
+// desc), itemSubmissions(status, createdAt desc, id desc),
+// itemSubmissions(itemId, status), priceHistory(changedAt desc,
+// legacyId desc); inbox(seq desc) and notes(legacyId) are single-field. Emulator/fake
 // tests do not enforce indexes — fresh indexed staging DB proves them
 // (plan §10).
 // - identities/{provider}_{hash(sub)}: { provider, sub, userId,
@@ -126,7 +148,7 @@ import { beachJson, normalizeCode, ratingShown, type NodeRow, type Side } from '
 import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { StoreError } from './types.js';
-import type { BeechStore, CommandContext, InboxEntry, InboxSummary, MyBeach, UnitOfWork } from './store.js';
+import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, MyBeach, UnitOfWork } from './store.js';
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
@@ -360,6 +382,65 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       throw mapAborted(e, what);
     }
   };
+
+
+  // --- catalog helpers (wave 4): submission doc -> snake_case row DTOs ---
+  // An unlinked submission (no product/item) is not an offer, so offerOf
+  // returns null where PG's offerById returns the row with null
+  // product_id/item_id (CreatorOffer's non-null fields are a type lie on
+  // that PG path — see store.ts). Harmless: the sole offerById caller
+  // rejects an unlinked row in matches() either way, and offers/
+  // offerForProduct only ever surface linked rows on both backends.
+  const offerOf = (d: Doc): CreatorOffer | null =>
+    d.productId && d.itemId
+      ? {
+          id: String(d.id), submitter_user_id: String(d.submitterUserId),
+          product_id: String(d.productId), item_id: String(d.itemId),
+          approved_price_cents: (d.approvedPriceCents as number | null) ?? null,
+          for_sale: Boolean(d.forSale),
+          status: d.status as CreatorOffer['status'],
+        }
+      : null;
+  const creatorSubmissionRow = (d: Doc) => ({
+    id: String(d.id), name: String(d.name), status: String(d.status),
+    approved_name: ((d.approvedItem as Doc | null)?.name as string | undefined) ?? null,
+    approved_price_cents: (d.approvedPriceCents as number | null) ?? null,
+    for_sale: Boolean(d.forSale),
+    approved_frequency: (d.approvedFrequency as string | null) ?? null,
+    sales_count: Number(d.salesCount ?? 0),
+    total_credit_earned_cents: Number(d.totalCreditEarnedCents ?? 0),
+    created_at: String(d.createdAt),
+  });
+  const adminSubmissionRow = (d: Doc) => ({
+    id: String(d.id), name: String(d.name), status: String(d.status),
+    submitter_beach_code: String(d.submitterBeachCode),
+    proposed_price_cents: Number(d.proposedPriceCents),
+    proposed_frequency: String(d.proposedFrequency),
+    created_at: String(d.createdAt),
+  });
+  const adminSubmissionDetail = (d: Doc): AdminSubmissionDetail => ({
+    ...adminSubmissionRow(d),
+    slug: String(d.slug), description: String(d.description ?? ''),
+    behavior: String(d.behavior), size_min: Number(d.sizeMin), size_max: Number(d.sizeMax),
+    fixed_size: Boolean(d.fixedSize), frequency_note: String(d.frequencyNote ?? ''),
+    asset_format: String(d.assetFormat), asset_filename: String(d.assetFilename),
+    asset_size: Number(d.assetSize),
+    asset_summary: (d.assetSummary as Record<string, unknown>) ?? {},
+    has_preview: Boolean(d.hasPreview), terms_version: String(d.termsVersion),
+    terms_accepted_at: String(d.termsAcceptedAt),
+    approved_price_cents: (d.approvedPriceCents as number | null) ?? null,
+    for_sale: Boolean(d.forSale),
+    approved_frequency: (d.approvedFrequency as string | null) ?? null,
+    approved_item: (d.approvedItem as Record<string, unknown> | null) ?? null,
+    product_id: (d.productId as string | null) ?? null,
+    item_id: (d.itemId as string | null) ?? null,
+    replacement_filename: (d.replacementFilename as string | null) ?? null,
+    admin_note: (d.adminNote as string | null) ?? null,
+    sales_count: Number(d.salesCount ?? 0),
+    total_credit_earned_cents: Number(d.totalCreditEarnedCents ?? 0),
+    reviewed_by: (d.reviewedBy as string | null) ?? null,
+    reviewed_at: d.reviewedAt == null ? null : String(d.reviewedAt),
+  });
 
   const store: BeechStore = {
     accounts: {
@@ -1351,6 +1432,179 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return (await get(blocksCol(userId).doc(actorId))).exists;
       },
     } as BeechStore['comms'],
+
+    catalog: {
+      ...stubArea('catalog', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      listComments: async (_ctx: CommandContext, { itemId }: { itemId: string }) => {
+        if (!validId(itemId)) return [];
+        // PG's JOIN drops deleted-author comments before LIMIT 100, so
+        // page past dropped rows until 100 visible comments or the end
+        // (same paging shape as comms.inbox past blocked actors).
+        // Author existence/name is cached across pages: one batch read
+        // per page for authors not seen yet.
+        const names = new Map<string, string | null>();
+        const out: { id: string; userId: string; name: string; body: string; createdAt: number }[] = [];
+        const base = () => db.collection('items').doc(itemId).collection('comments')
+          .orderBy('createdAt', 'desc').orderBy('commentId', 'desc');
+        let q = base().limit(100);
+        for (;;) {
+          const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+          if (!snap.docs.length) break;
+          const rows = snap.docs.map((d) => d.data() as Doc);
+          const unseen = [...new Set(rows.map((r) => String(r.userId)).filter((id) => validId(id) && !names.has(id)))];
+          if (unseen.length) {
+            const authors = ambientTx
+              ? await ambientTx.getAll(...unseen.map((id) => userRef(id)))
+              : await db.getAll(...unseen.map((id) => userRef(id)));
+            // Deleted author: PG's JOIN drops the comment; match it.
+            authors.forEach((d, i) => names.set(unseen[i], d.exists ? String((d.data() as Doc).name ?? '') : null));
+          }
+          for (const r of rows) {
+            const name = names.get(String(r.userId));
+            if (name == null) continue;
+            out.push({
+              id: String(r.commentId), userId: String(r.userId),
+              name: name || 'Someone',
+              body: String(r.body), createdAt: Number(r.createdAt),
+            });
+            if (out.length >= 100) return out;
+          }
+          if (snap.docs.length < 100) break;
+          q = base().startAfter(snap.docs[snap.docs.length - 1]).limit(100);
+        }
+        return out;
+      },
+      addComment: async (ctx: CommandContext, { itemId, commentId, userId, userName, body }: { itemId: string; commentId: string; userId: string; userName: string; body: string }) => {
+        if (!validId(itemId)) throw new StoreError('conflict', 'catalog.addComment item id is not a document id');
+        const ref = db.collection('items').doc(itemId).collection('comments')
+          .doc(`${String(ctx.now).padStart(15, '0')}_${commentId}`);
+        const data = { commentId, userId, body, createdAt: ctx.now };
+        if (ambientTx) ambientTx.set(ref, data); else await ref.set(data);
+        return { id: commentId, userId, name: userName || 'Someone', body, createdAt: ctx.now };
+      },
+      myCommentIds: async (_ctx: CommandContext, { itemId, userId }: { itemId: string; userId: string }) => {
+        if (!validId(itemId)) return [];
+        const q = db.collection('items').doc(itemId).collection('comments').where('userId', '==', userId);
+        const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+        return snap.docs.map((d) => String((d.data() as Doc).commentId));
+      },
+      deleteComment: async (_ctx: CommandContext, { itemId, commentId, userId }: { itemId: string; commentId: string; userId: string }) => {
+        if (!validId(itemId)) return false;
+        return runTx('catalog.deleteComment', async (tx) => {
+          const q = db.collection('items').doc(itemId).collection('comments').where('commentId', '==', commentId).limit(1);
+          const snap = await tx.get(q);
+          const doc = snap.docs[0];
+          if (!doc || (doc.data() as Doc).userId !== userId) return false;
+          tx.delete(doc.ref);
+          return true;
+        });
+      },
+      creatorForItem: async (_ctx: CommandContext, { itemId }: { itemId: string }) => {
+        const q = db.collection('itemSubmissions').where('itemId', '==', itemId).where('status', '==', 'approved');
+        const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+        // Bounded by submissions naming this item; PG ordering
+        // (reviewed_at DESC NULLS LAST, created_at DESC) in memory —
+        // Firestore orderBy would exclude null reviewedAt docs.
+        const rows = snap.docs.map((d) => d.data() as Doc).sort((x, y) => {
+          const rx = (x.reviewedAt as number | null) ?? null;
+          const ry = (y.reviewedAt as number | null) ?? null;
+          if (rx === null && ry !== null) return 1;
+          if (rx !== null && ry === null) return -1;
+          if (rx !== null && ry !== null && rx !== ry) return ry - rx;
+          return Number(y.createdAt) - Number(x.createdAt);
+        });
+        if (!rows.length) return null;
+        // PG's JOIN drops deleted creators before LIMIT 1, so fall
+        // through the sorted rows to the first whose creator still
+        // exists (batch-read the distinct submitters, as listComments
+        // batch-reads authors).
+        const submitterIds = [...new Set(rows.map((r) => String(r.submitterUserId)).filter(validId))];
+        const creators = submitterIds.length
+          ? ambientTx
+            ? await ambientTx.getAll(...submitterIds.map((id) => userRef(id)))
+            : await db.getAll(...submitterIds.map((id) => userRef(id)))
+          : [];
+        const names = new Map(creators.filter((d) => d.exists).map((d) => [d.id, String((d.data() as Doc).name ?? '')]));
+        for (const row of rows) {
+          const name = names.get(String(row.submitterUserId));
+          if (name === undefined) continue; // deleted creator
+          return {
+            name: name || 'Someone',
+            priceCents: (row.approvedPriceCents as number | null) ?? null,
+          };
+        }
+        return null;
+      },
+      creatorSubmissions: async (_ctx: CommandContext, { userId }: { userId: string }) => {
+        const q = db.collection('itemSubmissions').where('submitterUserId', '==', userId)
+          .orderBy('createdAt', 'desc').orderBy('id', 'desc').limit(50);
+        const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+        return snap.docs.map((d) => creatorSubmissionRow(d.data() as Doc));
+      },
+      adminSubmissions: async (_ctx: CommandContext, { status, offset }: { status: string; offset: number }) => {
+        // Firestore has no cheap OFFSET: limit(offset + 26) reads (and
+        // bills) every skipped doc, and offset is admin-supplied, so cap
+        // the scan at 1000 skipped docs (40 admin pages). Past the cap
+        // the queue reads as ended — a divergence from PG's LIMIT 26
+        // OFFSET, accepted until the command takes a cursor instead.
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1000) return [];
+        const q = db.collection('itemSubmissions').where('status', '==', status)
+          .orderBy('createdAt', 'desc').orderBy('id', 'desc').limit(offset + 26);
+        const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+        return snap.docs.slice(offset).map((d) => adminSubmissionRow(d.data() as Doc));
+      },
+      adminSubmission: async (_ctx: CommandContext, { id }: { id: string }) => {
+        if (!validId(id)) return null;
+        const doc = await get(db.collection('itemSubmissions').doc(id));
+        return doc.exists ? adminSubmissionDetail(doc.data() as Doc) : null;
+      },
+      submissionLink: async (_ctx: CommandContext, { id }: { id: string }) => {
+        if (!validId(id)) return null;
+        // In an ambient tx this read is the lock (contention serializes
+        // the review); standalone it matches PG's autocommit FOR UPDATE.
+        const doc = await get(db.collection('itemSubmissions').doc(id));
+        if (!doc.exists) return null;
+        const d = doc.data() as Doc;
+        return { product_id: (d.productId as string | null) ?? null, item_id: (d.itemId as string | null) ?? null };
+      },
+      offers: async () => {
+        const sentinels = ambientTx
+          ? await ambientTx.get(db.collection('submissionProductIds'))
+          : await db.collection('submissionProductIds').get();
+        if (!sentinels.docs.length) return [];
+        const refs = sentinels.docs.map((d) => db.collection('itemSubmissions').doc(String((d.data() as Doc).owner)));
+        const docs = ambientTx ? await ambientTx.getAll(...refs) : await db.getAll(...refs);
+        const out: CreatorOffer[] = [];
+        docs.forEach((doc, i) => {
+          if (!doc.exists) return; // stale sentinel
+          const offer = offerOf(doc.data() as Doc);
+          if (offer && offer.product_id === sentinels.docs[i].id) out.push(offer);
+        });
+        return out;
+      },
+      offerForProduct: async (_ctx: CommandContext, { productId, itemId }: { productId: string; itemId: string }) => {
+        if (!validId(productId)) return null;
+        const sentinel = await get(db.collection('submissionProductIds').doc(productId));
+        const owner = sentinel.data()?.owner as string | undefined;
+        if (!owner) return null;
+        const doc = await get(db.collection('itemSubmissions').doc(owner));
+        if (!doc.exists) return null;
+        const offer = offerOf(doc.data() as Doc);
+        return offer && offer.product_id === productId && offer.item_id === itemId ? offer : null;
+      },
+      offerById: async (_ctx: CommandContext, { submissionId }: { submissionId: string }) => {
+        if (!validId(submissionId)) return null;
+        const doc = await get(db.collection('itemSubmissions').doc(submissionId));
+        return doc.exists ? offerOf(doc.data() as Doc) : null;
+      },
+      priceAt: async (_ctx: CommandContext, { submissionId, purchasedAt }: { submissionId: string; purchasedAt: number }) => {
+        if (!validId(submissionId)) return 0;
+        const q = db.collection('itemSubmissions').doc(submissionId).collection('priceHistory')
+          .where('changedAt', '<=', purchasedAt).orderBy('changedAt', 'desc').orderBy('legacyId', 'desc').limit(1);
+        const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+        return (snap.docs[0]?.data() as Doc | undefined)?.priceCents as number | null ?? 0;
+      },
+    } as unknown as Catalog,
     readModels: {
       ...stubArea('readModels', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       // Point read of the deterministic vote doc; slash/empty ids read

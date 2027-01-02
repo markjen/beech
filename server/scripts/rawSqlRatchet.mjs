@@ -31,14 +31,17 @@
 // Wave 4 (beaches CRUD + shoreWalk) extracted 25 (allowance/count/
 // homeOf/mine, myBeaches, create/patch/delete, public anchor,
 // ratingOf/isNewAccount/mine-rating, visit tx x4, shore
-// linked/nextStretch x5): 435. When extraction PRs lower the count,
-// lower BASELINE in the same PR.
+// linked/nextStretch x5): 435. Wave 4 (catalog/submissions) extracted 20
+// (comments x4, creatorForItem, submission create x3, creator/admin
+// list+detail, review link+apply x5, offers/offer x2, offerById, price
+// history): 415. When extraction PRs lower the count, lower BASELINE in
+// the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 435;
+export const BASELINE = 415;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 

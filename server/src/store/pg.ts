@@ -11,8 +11,9 @@
 // appendInbox/foldDay/block/unblock/listBlocks/isBlocked/reportNote),
 // wave 3 economy/money (economy.giftItem/tradeIn,
 // money.clawBack/claimCreditPurchase/creditPurchaseReceipt — pgEconomy.ts),
-// and wave 4 accounts/auth (identity/session/profile/link-code/edit-session
-// — pgAccounts.ts), whose call sites are migrated. Everything else
+// wave 4 accounts/auth (identity/session/profile/link-code/edit-session
+// — pgAccounts.ts) and wave 4 catalog (comments/submissions/offers/price
+// history — pgCatalog.ts), whose call sites are migrated. Everything else
 // throws NotImplementedError;
 // NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
 
@@ -37,6 +38,7 @@ import {
   pgResolveMine, pgShoreWalk, pgUpdateMine, pgVisitBeach,
 } from './pgBeaches.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
+import { pgCatalog } from './pgCatalog.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
 // Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
@@ -380,6 +382,7 @@ export function createPgStore(db: Db): BeechStore {
         (await db.query('SELECT 1 FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [userId, actorId], 'comms.isBlocked')).length > 0,
       visitBeach: (ctx, a) => pgVisitBeach(db, ctx, a, (tx) => createPgStore(tx)),
     } as BeechStore['comms'],
+    catalog: pgCatalog(db),
     readModels: {
       ...stubArea('readModels'),
       // Verbatim from itemCatalog.voteCounts.

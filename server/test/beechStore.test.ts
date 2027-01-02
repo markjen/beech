@@ -156,11 +156,11 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 111 declared - 61
+    // declared-but-untracked command fails this test. 126 declared - 76
     // implemented = 50 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
-      MerchStore: 'merch', Pets: 'pets', Comms: 'comms', ReadModels: 'readModels',
+      MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
       AdminQueries: 'admin',
     };
     const src = readFileSync(new URL('../src/store/store.ts', import.meta.url), 'utf8');
@@ -195,8 +195,14 @@ describe('BeechStore exemplars (Postgres)', () => {
       'beaches.resolveMine', 'beaches.linkedNeighbor',
       'readModels.shoreWalk', 'readModels.publicAnchor',
       'readModels.beachRating', 'comms.visitBeach', 'accounts.isNewAccount',
+      'catalog.listComments', 'catalog.addComment', 'catalog.myCommentIds',
+      'catalog.deleteComment', 'catalog.creatorForItem',
+      'catalog.createSubmission', 'catalog.creatorSubmissions',
+      'catalog.adminSubmissions', 'catalog.adminSubmission',
+      'catalog.submissionLink', 'catalog.applyReview', 'catalog.offers',
+      'catalog.offerForProduct', 'catalog.offerById', 'catalog.priceAt',
     ];
-    expect(declared.length).toBe(111);
+    expect(declared.length).toBe(126);
     expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(50);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
@@ -930,5 +936,85 @@ describe('raw-SQL ratchet', () => {
     // BASELINE in the same PR, leaving room for regrowth.
     const { total } = countRawSqlSites() as { total: number };
     expect(total).toBe(BASELINE);
+  });
+});
+
+describe('BeechStore wave 4 catalog/submissions (Postgres)', () => {
+  const item = {
+    name: 'Wave Chair', slug: 'wave-chair', description: '', behavior: 'fixed',
+    sizeMin: 1, sizeMax: 1, fixedSize: true, frequencyNote: '',
+  };
+  const create = (store: ReturnType<typeof createPgStore>, id: string, userId: string, now: number) =>
+    store.catalog.createSubmission({ now }, {
+      id, userId, item, priceCents: 500, frequency: 'shop',
+      asset: { format: 'glb', filename: 'chair.glb', mime: 'model/gltf-binary', bytes: new Uint8Array([1, 2, 3]), summary: { parts: 1 } },
+      preview: null, termsVersion: '2026-11-24',
+    });
+
+  it('comments: add/list newest-first, my ids, author-only delete', async () => {
+    const store = createPgStore(db);
+    const author = await seedUser();
+    const other = await seedUser();
+    const c1 = randomUUID();
+    const c2 = randomUUID();
+    await store.catalog.addComment({ now: ctx.now }, { itemId: 'rock', commentId: c1, userId: author, userName: 'Store Tester', body: 'first' });
+    await store.catalog.addComment({ now: ctx.now + 1000 }, { itemId: 'rock', commentId: c2, userId: other, userName: 'Store Tester', body: 'second' });
+    const listed = await store.catalog.listComments(ctx, { itemId: 'rock' });
+    expect(listed.map((c) => c.id)).toEqual([c2, c1]);
+    expect(await store.catalog.myCommentIds(ctx, { itemId: 'rock', userId: author })).toEqual([c1]);
+    expect(await store.catalog.deleteComment(ctx, { itemId: 'rock', commentId: c1, userId: other })).toBe(false);
+    expect(await store.catalog.deleteComment(ctx, { itemId: 'rock', commentId: 'not-a-uuid', userId: author })).toBe(false);
+    expect(await store.catalog.deleteComment(ctx, { itemId: 'rock', commentId: c1, userId: author })).toBe(true);
+  });
+
+  it('submission lifecycle: create, review approve, offers, priceAt, lists, creatorForItem', async () => {
+    const store = createPgStore(db);
+    const creator = await seedUser();
+    const id = randomUUID();
+    expect(await create(store, id, randomUUID(), ctx.now)).toBe('no-user');
+    expect(await create(store, id, creator, ctx.now)).toBe('created');
+    expect(await store.catalog.submissionLink(ctx, { id })).toEqual({ product_id: null, item_id: null });
+    expect((await store.catalog.adminSubmissions(ctx, { status: 'pending', offset: 0 })).some((r) => r.id === id)).toBe(true);
+    const detail = await store.catalog.adminSubmission(ctx, { id });
+    expect(detail).toMatchObject({ id, name: 'Wave Chair', asset_size: 3, has_preview: false, sales_count: 0 });
+
+    const outcome = await store.catalog.applyReview({ now: ctx.now + 10_000 }, {
+      id, actor: 'admin@test', adminNote: '',
+      decision: {
+        status: 'approved', item, priceCents: 500, forSale: true, frequency: 'shop',
+        productId: 'item_wavechair', itemId: 'wavechair', replacement: null,
+      },
+    });
+    expect(outcome).toBe('applied');
+    expect(await store.catalog.offerForProduct(ctx, { productId: 'item_wavechair', itemId: 'wavechair' }))
+      .toMatchObject({ id, submitter_user_id: creator, approved_price_cents: 500, for_sale: true, status: 'approved' });
+    expect((await store.catalog.offers(ctx)).some((o) => o.id === id)).toBe(true);
+    expect(await store.catalog.offerById(ctx, { submissionId: id })).toMatchObject({ product_id: 'item_wavechair' });
+    expect(await store.catalog.priceAt(ctx, { submissionId: id, purchasedAt: ctx.now + 20_000 })).toBe(500);
+    expect(await store.catalog.priceAt(ctx, { submissionId: id, purchasedAt: ctx.now })).toBe(0);
+    expect(await store.catalog.creatorForItem(ctx, { itemId: 'wavechair' })).toEqual({ name: 'Store Tester', priceCents: 500 });
+    const mine = await store.catalog.creatorSubmissions(ctx, { userId: creator });
+    expect(mine[0]).toMatchObject({ id, status: 'approved', approved_name: 'Wave Chair', sales_count: 0 });
+
+    // Second submission linking the same product loses the unique race.
+    const id2 = randomUUID();
+    expect(await create(store, id2, creator, ctx.now + 30_000)).toBe('created');
+    expect(await store.catalog.applyReview({ now: ctx.now + 40_000 }, {
+      id: id2, actor: 'admin@test', adminNote: '',
+      decision: {
+        status: 'approved', item, priceCents: 500, forSale: true, frequency: 'shop',
+        productId: 'item_wavechair', itemId: 'wavechair', replacement: null,
+      },
+    })).toBe('product-taken');
+  });
+
+  it('createSubmission enforces the 10/day limit under the submitter lock', async () => {
+    const store = createPgStore(db);
+    const creator = await seedUser();
+    for (let i = 0; i < 10; i++) {
+      expect(await create(store, randomUUID(), creator, ctx.now + i)).toBe('created');
+    }
+    expect(await create(store, randomUUID(), creator, ctx.now + 100)).toBe('rate-limited');
+    expect(await create(store, randomUUID(), creator, ctx.now + 86_400_001)).toBe('created');
   });
 });

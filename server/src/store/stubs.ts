@@ -5,7 +5,7 @@
 
 import { NotImplementedError } from './types.js';
 
-export const AREAS = ['accounts', 'beaches', 'economy', 'money', 'merch', 'pets', 'comms', 'readModels', 'admin'] as const;
+export const AREAS = ['accounts', 'beaches', 'economy', 'money', 'merch', 'pets', 'comms', 'catalog', 'readModels', 'admin'] as const;
 export type Area = (typeof AREAS)[number];
 
 /** Commands declared in store.ts but not yet implemented on any backend. */
@@ -78,6 +78,16 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // sentinel shapes committed together (plan §4.2, Appendix B).
   'money.claimCreditPurchase',
   'money.creditPurchaseReceipt',
+  // Wave 4 catalog: reads/comments/offers landed on Firestore shapes
+  // (items/{id}/comments, itemSubmissions docs, submissionProductIds
+  // sentinel, priceHistory append log). Create/review write asset and
+  // replacement blobs, which belong in GCS (registry blobColumns), and
+  // review must maintain the sentinel + priceHistory atomically with
+  // the submission doc; that write shape is not committed yet. The
+  // 10/day submission limit also needs its counter shape (a query
+  // count inside the tx is not a serialization point on Firestore).
+  'catalog.createSubmission',
+  'catalog.applyReview',
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;

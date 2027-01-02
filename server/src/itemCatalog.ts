@@ -16,7 +16,6 @@
 
 import { HTTPException } from 'hono/http-exception';
 
-import type { Db } from './db.js';
 import { productById, type Product } from './products.js';
 import { GRAB_CHANCE, POOLS, type Rarity } from './pulls.js';
 import { VENDING_SETS } from './vending.js';
@@ -172,29 +171,14 @@ export function sizeText(item: CatalogItem): string {
 
 // ------------------------------------------------------------ votes & comments
 
-export interface ItemComment {
-  id: string;
-  userId: string;
-  name: string;
-  body: string;
-  createdAt: number;
-}
+export type { ItemComment } from './store/store.js';
+import type { ItemComment } from './store/store.js';
 
 export const COMMENT_MAX = 1000;
 
-// Item votes live behind BeechStore (readModels.voteCount/myVote/
-// toggleVote, Firestore migration #330); comments stay here until their
-// extraction wave.
-
-export async function listComments(db: Db, itemId: string): Promise<ItemComment[]> {
-  const rows = await db.query<{ id: string; user_id: string; name: string; body: string; created_at: string }>(
-    `SELECT c.id, c.user_id, u.name, c.body, c.created_at FROM item_comments c
-       JOIN users u ON u.id = c.user_id WHERE c.item_id = $1
-      ORDER BY c.created_at DESC, c.id DESC LIMIT 100`,
-    [itemId],
-  );
-  return rows.map((r) => ({ id: r.id, userId: r.user_id, name: r.name || 'Someone', body: r.body, createdAt: Number(r.created_at) }));
-}
+// Item votes/comments/creator lookup live behind BeechStore
+// (readModels.voteCount/myVote/toggleVote, catalog.*Comment*,
+// catalog.creatorForItem; Firestore migration #330 wave 4).
 
 export function commentBody(body: unknown): string {
   if (typeof body !== 'string') throw new HTTPException(400, { message: 'Write a comment.' });
@@ -202,47 +186,6 @@ export function commentBody(body: unknown): string {
   if (!text) throw new HTTPException(400, { message: 'Write a comment.' });
   if (text.length > COMMENT_MAX) throw new HTTPException(400, { message: `Keep comments to ${COMMENT_MAX} characters.` });
   return text;
-}
-
-export async function addComment(db: Db, itemId: string, userId: string, userName: string, body: string, now: number): Promise<ItemComment> {
-  const id = crypto.randomUUID();
-  await db.query('INSERT INTO item_comments (id, item_id, user_id, body, created_at) VALUES ($1, $2, $3, $4, $5)', [id, itemId, userId, body, now]);
-  return { id, userId, name: userName || 'Someone', body, createdAt: now };
-}
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export async function myCommentIds(db: Db, itemId: string, userId: string): Promise<string[]> {
-  const rows = await db.query<{ id: string }>(
-    'SELECT id FROM item_comments WHERE item_id = $1 AND user_id = $2',
-    [itemId, userId],
-  );
-  return rows.map((r) => r.id);
-}
-
-/** Delete a comment. Only its author can (admin delete isn't available from
-    the game server — admin identity lives in the separate admin console). */
-export async function deleteComment(db: Db, itemId: string, commentId: string, userId: string): Promise<boolean> {
-  if (!UUID_RE.test(commentId)) return false;
-  const rows = await db.query(
-    'DELETE FROM item_comments WHERE id = $1 AND item_id = $2 AND user_id = $3 RETURNING id',
-    [commentId, itemId, userId],
-  );
-  return rows.length > 0;
-}
-
-/** The community member whose approved submission became this catalog item,
-    if any — the person who earns creator credit when it sells. */
-export async function creatorForItem(db: Db, itemId: string): Promise<{ name: string; priceCents: number | null } | null> {
-  const rows = await db.query<{ name: string; approved_price_cents: number | null }>(
-    `SELECT u.name, s.approved_price_cents FROM item_submissions s
-       JOIN users u ON u.id = s.submitter_user_id
-      WHERE s.item_id = $1 AND s.status = 'approved'
-      ORDER BY s.reviewed_at DESC NULLS LAST, s.created_at DESC LIMIT 1`,
-    [itemId],
-  );
-  if (!rows[0]) return null;
-  return { name: rows[0].name || 'Someone', priceCents: rows[0].approved_price_cents };
 }
 
 // ------------------------------------------------------------ pages

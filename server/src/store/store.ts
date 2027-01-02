@@ -41,7 +41,8 @@
 // listMine/allowance/count/resolveMine/linkedNeighbor,
 // readModels.shoreWalk/publicAnchor/beachRating, comms.visitBeach and
 // accounts.isNewAccount (Firestore gaps tracked in stubs.ts where the
-// cascade saga / inventory-lot shapes are not yet committed). The rest throw
+// cascade saga / inventory-lot shapes are not yet committed); wave 4
+// (catalog) adds comments/submissions/offers/price-history below. The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -545,6 +546,130 @@ export interface Comms {
   pushCandidates(ctx: CommandContext, a: { limit: number }): Promise<UserId[]>;
 }
 
+
+/** One item comment as the catalog page serves it. */
+export interface ItemComment {
+  id: string;
+  userId: UserId;
+  name: string;
+  body: string;
+  createdAt: number;
+}
+
+/** A creator offer row: the submission linked to a shop product, with the
+    fields pricing/royalty decisions read. Snake_case mirrors the Postgres
+    row (and the admin/creator JSON built from these rows) so extraction
+    changes no wire shape; the Firestore doc is camelCase and maps here.
+    Caveat: product_id/item_id are non-null only for a linked submission.
+    PG's offerById returns an unlinked submission's row with nulls in
+    both fields despite this type; Firestore's offerById returns null
+    for it instead. The sole caller rejects unlinked rows either way. */
+export interface CreatorOffer {
+  id: string;
+  submitter_user_id: UserId;
+  product_id: string;
+  item_id: string;
+  approved_price_cents: number | null;
+  for_sale: boolean;
+  status: 'approved' | 'pending' | 'rejected';
+}
+
+/** Creator's own submission list row (sales/royalty counters included —
+    this is the creator-facing sales history read). */
+export interface CreatorSubmissionRow {
+  id: string; name: string; status: string; approved_name: string | null;
+  approved_price_cents: number | null; for_sale: boolean;
+  approved_frequency: string | null; sales_count: number;
+  total_credit_earned_cents: number; created_at: string;
+}
+
+export interface AdminSubmissionRow {
+  id: string; name: string; status: string; submitter_beach_code: string;
+  proposed_price_cents: number; proposed_frequency: string; created_at: string;
+}
+
+/** Full admin detail row (asset/preview bytes never cross; has_preview
+    stands in, file download stays a separate read). */
+export interface AdminSubmissionDetail extends AdminSubmissionRow {
+  slug: string; description: string; behavior: string;
+  size_min: number; size_max: number; fixed_size: boolean;
+  frequency_note: string; asset_format: string; asset_filename: string;
+  asset_size: number; asset_summary: Record<string, unknown>;
+  has_preview: boolean; terms_version: string; terms_accepted_at: string;
+  approved_price_cents: number | null; for_sale: boolean;
+  approved_frequency: string | null; approved_item: Record<string, unknown> | null;
+  product_id: string | null; item_id: string | null;
+  replacement_filename: string | null; admin_note: string | null;
+  sales_count: number; total_credit_earned_cents: number;
+  reviewed_by: string | null; reviewed_at: string | null;
+}
+
+export interface SubmissionItemFields {
+  name: string; slug: string; description: string; behavior: string;
+  sizeMin: number; sizeMax: number; fixedSize: boolean; frequencyNote: string;
+}
+
+export type CreateSubmissionResult = 'created' | 'no-user' | 'rate-limited';
+export type ReviewSubmissionResult = 'applied' | 'product-taken';
+
+export interface Catalog {
+  /** Newest 100 comments; a deleted author's comments drop out (PG JOIN).
+      0 writes. */
+  listComments(ctx: CommandContext, a: { itemId: string }): Promise<ItemComment[]>;
+  /** Write-set bound: 1 comment. Caller mints commentId (purity). */
+  addComment(ctx: CommandContext, a: { itemId: string; commentId: string; userId: UserId; userName: string; body: string }): Promise<ItemComment>;
+  /** Ids of this user's comments on the item (delete-button marks). */
+  myCommentIds(ctx: CommandContext, a: { itemId: string; userId: UserId }): Promise<string[]>;
+  /** Author-only delete. Write-set bound: <=1 comment delete. */
+  deleteComment(ctx: CommandContext, a: { itemId: string; commentId: string; userId: UserId }): Promise<boolean>;
+  /** Community creator behind a catalog item, latest approval wins. */
+  creatorForItem(ctx: CommandContext, a: { itemId: string }): Promise<{ name: string; priceCents: number | null } | null>;
+  /** Submit an item: submitter row locked, 10/day limit, one insert.
+      Asset/preview bytes arrive parsed; on Firestore they belong in GCS
+      (registry blobColumns), so that form waits (stubs.ts).
+      Write-set bound: 1 submission. */
+  createSubmission(ctx: CommandContext, a: {
+    id: string; userId: UserId; item: SubmissionItemFields; priceCents: number;
+    frequency: string; asset: { format: string; filename: string; mime: string; bytes: Uint8Array; summary: unknown };
+    preview: { mime: string; bytes: Uint8Array } | null; termsVersion: string;
+  }): Promise<CreateSubmissionResult>;
+  /** Creator's submissions, newest first, cap 50, with sales counters. */
+  creatorSubmissions(ctx: CommandContext, a: { userId: UserId }): Promise<CreatorSubmissionRow[]>;
+  /** Admin queue page (26 rows; caller slices 25 + more flag). */
+  adminSubmissions(ctx: CommandContext, a: { status: string; offset: number }): Promise<AdminSubmissionRow[]>;
+  adminSubmission(ctx: CommandContext, a: { id: string }): Promise<AdminSubmissionDetail | null>;
+  /** The product/item link a review must preserve, row locked for the
+      ambient transaction (validation reads it, applyReview writes).
+      Null = no such submission. */
+  submissionLink(ctx: CommandContext, a: { id: string }): Promise<{ product_id: string | null; item_id: string | null } | null>;
+  /** Apply an admin decision + price-history append. Caller validated
+      the form against submissionLink in the same transaction.
+      'product-taken' = unique product link lost a race (409 today).
+      Write-set bound: 1 submission + <=1 price-history row (+ Firestore
+      submissionProductIds sentinel, whose maintenance shape lands with
+      this command's Firestore form, stubs.ts). */
+  applyReview(ctx: CommandContext, a: {
+    id: string; actor: string; adminNote: string;
+    decision:
+      | { status: 'rejected'; hadProduct: boolean }
+      | { status: 'approved'; item: SubmissionItemFields; priceCents: number | null;
+          forSale: boolean; frequency: string; productId: string | null; itemId: string | null;
+          replacement: { filename: string; bytes: Uint8Array } | null };
+  }): Promise<ReviewSubmissionResult>;
+  /** Every product-linked offer (shop listing pricing). 0 writes;
+      bounded by linked products. */
+  offers(ctx: CommandContext): Promise<CreatorOffer[]>;
+  /** Offer linked to a product+item; `lock` takes the row lock inside
+      the caller's transaction (price/creator can't change under a
+      claim). On Firestore the ambient-transaction read is the lock. */
+  offerForProduct(ctx: CommandContext, a: { productId: string; itemId: string; lock?: boolean }): Promise<CreatorOffer | null>;
+  /** Offer by submission id (checkout award path), locked as above. */
+  offerById(ctx: CommandContext, a: { submissionId: string; lock?: boolean }): Promise<CreatorOffer | null>;
+  /** Price in force at purchasedAt from price history; 0 = none/free.
+      Append-log read, newest revision at/before the purchase. */
+  priceAt(ctx: CommandContext, a: { submissionId: string; purchasedAt: number }): Promise<number>;
+}
+
 export interface ReadModels {
   leaderboard(ctx: CommandContext, a: { board: 'all' | 'rising'; limit: number; viewerId: UserId }): Promise<PageResult<Dto>>;
   /** Walk up to count beaches each way from `from` (nearest first,
@@ -604,6 +729,7 @@ export interface UnitOfWork {
   merch: MerchStore;
   pets: Pets;
   comms: Comms;
+  catalog: Catalog;
 }
 
 export interface BeechStore extends UnitOfWork {

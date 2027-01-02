@@ -326,6 +326,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'creator_price_history',
     target: 'itemSubmissions/{id}/priceHistory/{ts_id}',
     docPath: (r) => `itemSubmissions/${str(r, 'submission_id')}/priceHistory/${logId(r, 'changed_at')}`,
+    notes: 'doc fields { changedAt, legacyId (numeric id, tie-break), priceCents }; catalog.priceAt reads newest at/before purchase (wave 4)',
   }),
   M({
     table: 'item_submissions',
@@ -336,6 +337,7 @@ export const MAPPERS: TableMapper[] = [
       return pid ? [{ path: `submissionProductIds/${pid}`, owner: str(r, 'id') }] : [];
     },
     blobColumns: ['asset_bytes', 'preview_bytes', 'replacement_bytes'],
+    notes: 'camelCase doc incl. denormalized id, salesCount/totalCreditEarnedCents counters, hasPreview; sentinel doc is { owner: submissionId } (catalog.offers/offerForProduct, wave 4)',
   }),
   M({
     table: 'item_submission_sessions',
@@ -351,6 +353,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'item_comments',
     target: 'items/{itemId}/comments/{ts_uuid}',
     docPath: (r) => `items/${str(r, 'item_id')}/comments/${padTs(r)}_${str(r, 'id')}`,
+    notes: 'doc fields { commentId, userId, body, createdAt }; catalog.*Comment* (wave 4)',
   }),
   M({ table: 'beach_pets', target: 'beaches/{id}/pet/current', docPath: (r) => `beaches/${str(r, 'beach_id')}/pet/current` }),
   M({

@@ -42,18 +42,13 @@ import {
   catalogItemById,
   catalogItemsByGroup,
   commentBody,
-  addComment,
-  creatorForItem,
-  deleteComment,
   howToGet,
-  listComments,
-  myCommentIds,
   RARITY_LABEL,
 } from './itemCatalog.js';
 import { createRateLimiter, logEvent } from './observability.js';
 import { BEACH, NODE, imageVersion, normalizeCode, shoreGraph, type NodeRow, type Step } from './shore.js';
 import { createPgStore } from './store/pg.js';
-import { createItemSubmission, creatorSubmissions, limitUpload, multipart, requireSubmissionSession } from './itemSubmissions.js';
+import { createItemSubmission, limitUpload, multipart, requireSubmissionSession } from './itemSubmissions.js';
 import { assetExample, assetSchema } from './submissionAssets.js';
 import { connectContent, specContent, submissionContent } from './submissionPage.js';
 import { accountContent } from './accountPage.js';
@@ -839,7 +834,7 @@ ${
   app.get('/submit/items', submissionSession, async (c) => {
     const user = c.get('submitter');
     const [submissions, credit] = await Promise.all([
-      creatorSubmissions(db, user.id),
+      store.catalog.creatorSubmissions({ now: now() }, { userId: user.id }),
       db.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [user.id]),
     ]);
     return c.json({ user: { name: user.name }, submissions, creditCents: credit[0]?.credit_cents ?? 0 });
@@ -847,7 +842,7 @@ ${
   app.post('/submit/items', submissionSession, limitUpload, async (c) => {
     const user = c.get('submitter');
     if (!uploads(user.id)) return c.json({ error: 'Too many attempts. Try again in a minute.' }, 429, { 'Retry-After': '60' });
-    const id = await createItemSubmission(db, user.id, await multipart(c.req.raw), now());
+    const id = await createItemSubmission(store, user.id, await multipart(c.req.raw), now());
     return c.json({ id, status: 'pending' }, 201);
   });
 
@@ -920,7 +915,7 @@ ${
   app.get('/items/:id{[a-z0-9-]+}', async (c) => {
     const item = catalogItemById(c.req.param('id'));
     if (!item) return itemNotFound(c);
-    const [votes, creator, comments] = await Promise.all([store.readModels.voteCount({ now: now() }, { itemId: item.id }), creatorForItem(db, item.id), listComments(db, item.id)]);
+    const [votes, creator, comments] = await Promise.all([store.readModels.voteCount({ now: now() }, { itemId: item.id }), store.catalog.creatorForItem({ now: now() }, { itemId: item.id }), store.catalog.listComments({ now: now() }, { itemId: item.id })]);
     const url = abs(c, `/items/${item.id}`);
     const main =
       catalogDetailHtml({ item, votes, creator, comments }, itemLinks, game) +
@@ -967,7 +962,7 @@ ${
     const item = catalogItemById(c.req.param('id'));
     if (!item) return c.json({ error: 'No such item.' }, 404);
     const user = c.get('submitter');
-    return c.json({ mine: await myCommentIds(db, item.id, user.id) });
+    return c.json({ mine: await store.catalog.myCommentIds({ now: now() }, { itemId: item.id, userId: user.id }) });
   });
   app.post('/items/:id{[a-z0-9-]+}/comments', submissionSession, async (c) => {
     const item = catalogItemById(c.req.param('id'));
@@ -976,14 +971,14 @@ ${
     if (!commentLimiter(user.id)) return c.json({ error: 'Slow down a little.' }, 429, { 'Retry-After': '60' });
     const body = (await c.req.json().catch(() => null)) as { text?: unknown } | null;
     const text = commentBody(body?.text);
-    const comment = await addComment(db, item.id, user.id, user.name, text, now());
+    const comment = await store.catalog.addComment({ now: now() }, { itemId: item.id, commentId: crypto.randomUUID(), userId: user.id, userName: user.name, body: text });
     return c.json({ comment }, 201);
   });
   app.delete('/items/:id{[a-z0-9-]+}/comments/:commentId', submissionSession, async (c) => {
     const item = catalogItemById(c.req.param('id'));
     if (!item) return c.json({ error: 'No such item.' }, 404);
     const user = c.get('submitter');
-    const ok = await deleteComment(db, item.id, c.req.param('commentId'), user.id);
+    const ok = await store.catalog.deleteComment({ now: now() }, { itemId: item.id, commentId: c.req.param('commentId'), userId: user.id });
     if (!ok) return c.json({ error: 'No such comment.' }, 404);
     return c.json({ deleted: true });
   });
