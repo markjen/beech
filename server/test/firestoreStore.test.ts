@@ -46,6 +46,8 @@ class FakeQuery {
     // FieldPath.documentId() is the only FieldPath the exemplars use.
     const name = typeof field === 'string' ? field : '__name__';
     return new FakeQuery(this.db, this.path, [...this.orders, { field: name, dir }], this.max, this.cursorId, this.filters);
+  orderBy(field: string, dir: 'asc' | 'desc' = 'asc') {
+    return new FakeQuery(this.db, this.path, [...this.orders, { field, dir }], this.max, this.cursorId, this.filters);
   }
   where(field: string, op: string, value: unknown) {
     return new FakeQuery(this.db, this.path, this.orders, this.max, this.cursorId, [
@@ -107,6 +109,18 @@ class FakeQuery {
         if (!this.orders.some((o) => o.field === '__name__')) {
           const d = cmp(x.id, y.id);
           return this.orders[this.orders.length - 1].dir === 'desc' ? -d : d;
+      // Fake-only divergence: a doc missing the orderBy field sorts as 0
+      // here, while real Firestore orderBy excludes such docs entirely.
+      // Don't write a test that relies on missing-field docs appearing.
+      // String fields compare as strings (commentId/id tie-breaks).
+      docs.sort((x, y) => {
+        for (const { field: f, dir } of this.orders) {
+          const xv = x.data()?.[f];
+          const yv = y.data()?.[f];
+          const d = typeof xv === 'string' || typeof yv === 'string'
+            ? String(xv ?? '').localeCompare(String(yv ?? ''))
+            : Number(xv ?? 0) - Number(yv ?? 0);
+          if (d) return dir === 'desc' ? -d : d;
         }
         return 0;
       });
@@ -765,6 +779,59 @@ describe('Firestore BeechStore exemplars', () => {
       { userId: 'u-nits', token: 'edit-nits', touch: true },
     );
     expect(fake.docs.get('users/u-nits/private/editSession')).toMatchObject({ lastSeenAt: ctx.now + 9000 });
+
+  it('catalog comments: add/list newest-first, deleted author drops, author-only delete', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/u2', { name: 'Second' });
+    await store.catalog.addComment({ now: ctx.now }, { itemId: 'rock', commentId: 'c1', userId: 'u1', userName: 'Store Tester', body: 'first' });
+    await store.catalog.addComment({ now: ctx.now + 1000 }, { itemId: 'rock', commentId: 'c2', userId: 'u2', userName: 'Second', body: 'second' });
+    await store.catalog.addComment({ now: ctx.now + 2000 }, { itemId: 'rock', commentId: 'c3', userId: 'gone', userName: 'Gone', body: 'ghost' });
+    const listed = await store.catalog.listComments(ctx, { itemId: 'rock' });
+    expect(listed.map((c) => c.id)).toEqual(['c2', 'c1']);
+    expect(listed[0]).toMatchObject({ name: 'Second', body: 'second' });
+    expect(await store.catalog.myCommentIds(ctx, { itemId: 'rock', userId: 'u1' })).toEqual(['c1']);
+    expect(await store.catalog.deleteComment(ctx, { itemId: 'rock', commentId: 'c1', userId: 'u2' })).toBe(false);
+    expect(await store.catalog.deleteComment(ctx, { itemId: 'rock', commentId: 'c1', userId: 'u1' })).toBe(true);
+    expect((await store.catalog.listComments(ctx, { itemId: 'rock' })).map((c) => c.id)).toEqual(['c2']);
+  });
+
+  it('catalog submissions/offers/priceAt read the committed doc shapes', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/creator', { name: 'Maker' });
+    const sub = {
+      id: 'sub1', submitterUserId: 'creator', submitterBeachCode: 'ABC123',
+      name: 'Wave Chair', slug: 'wave-chair', description: '', behavior: 'fixed',
+      sizeMin: 1, sizeMax: 1, fixedSize: true, proposedPriceCents: 500,
+      proposedFrequency: 'shop', frequencyNote: '', assetFormat: 'glb',
+      assetFilename: 'chair.glb', assetSize: 3, assetSummary: { parts: 1 },
+      hasPreview: false, termsVersion: '2026-11-24', termsAcceptedAt: ctx.now,
+      status: 'approved', approvedItem: { name: 'Wave Chair' },
+      approvedPriceCents: 500, forSale: true, approvedFrequency: 'shop',
+      productId: 'item_wavechair', itemId: 'wavechair', replacementFilename: null,
+      adminNote: '', salesCount: 7, totalCreditEarnedCents: 1050,
+      reviewedBy: 'admin@test', reviewedAt: ctx.now + 10_000, createdAt: ctx.now,
+    };
+    fake.docs.set('itemSubmissions/sub1', sub);
+    fake.docs.set('itemSubmissions/sub2', { ...sub, id: 'sub2', status: 'pending', productId: null, itemId: null, createdAt: ctx.now + 5000, salesCount: 0 });
+    fake.docs.set('submissionProductIds/item_wavechair', { owner: 'sub1' });
+    fake.docs.set('submissionProductIds/item_stale', { owner: 'gone' });
+    fake.docs.set('itemSubmissions/sub1/priceHistory/0001700000010000_1', { changedAt: ctx.now + 10_000, legacyId: 1, priceCents: 500 });
+    fake.docs.set('itemSubmissions/sub1/priceHistory/0001700000020000_2', { changedAt: ctx.now + 20_000, legacyId: 2, priceCents: null });
+
+    expect(await store.catalog.offerForProduct(ctx, { productId: 'item_wavechair', itemId: 'wavechair' }))
+      .toMatchObject({ id: 'sub1', submitter_user_id: 'creator', approved_price_cents: 500, status: 'approved' });
+    expect(await store.catalog.offerForProduct(ctx, { productId: 'item_wavechair', itemId: 'other' })).toBeNull();
+    expect((await store.catalog.offers(ctx)).map((o) => o.id)).toEqual(['sub1']);
+    expect(await store.catalog.offerById(ctx, { submissionId: 'sub1' })).toMatchObject({ product_id: 'item_wavechair' });
+    expect(await store.catalog.priceAt(ctx, { submissionId: 'sub1', purchasedAt: ctx.now + 15_000 })).toBe(500);
+    expect(await store.catalog.priceAt(ctx, { submissionId: 'sub1', purchasedAt: ctx.now + 25_000 })).toBe(0);
+    expect(await store.catalog.creatorForItem(ctx, { itemId: 'wavechair' })).toEqual({ name: 'Maker', priceCents: 500 });
+    const mine = await store.catalog.creatorSubmissions(ctx, { userId: 'creator' });
+    expect(mine.map((r) => r.id)).toEqual(['sub2', 'sub1']);
+    expect(mine[1]).toMatchObject({ approved_name: 'Wave Chair', sales_count: 7, total_credit_earned_cents: 1050 });
+    expect((await store.catalog.adminSubmissions(ctx, { status: 'pending', offset: 0 })).map((r) => r.id)).toEqual(['sub2']);
+    expect(await store.catalog.adminSubmission(ctx, { id: 'sub1' })).toMatchObject({ id: 'sub1', has_preview: false, sales_count: 7 });
+    expect(await store.catalog.submissionLink(ctx, { id: 'sub1' })).toEqual({ product_id: 'item_wavechair', item_id: 'wavechair' });
   });
 
   it('beaches CRUD: create gates on beachCount, sentinel conflict, home flip, listMine', async () => {

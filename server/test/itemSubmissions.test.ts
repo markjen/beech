@@ -10,6 +10,7 @@ import { productById } from '../src/products.js';
 import { createRootApp } from '../src/rootApp.js';
 import { ASSET_LIMIT, assetExample } from '../src/submissionAssets.js';
 import { signWebhook } from '../src/xsolla.js';
+import { createPgStore } from '../src/store/pg.js';
 import { openTestDb } from './testDb.js';
 
 const adminToken = 'test-admin-token';
@@ -255,9 +256,9 @@ it('reverses a refund of an old native purchase once, and a later sale pays the 
   const purchaseId = await seedNativePurchase('apple', 'live-receipt', 'Production', nativeBoughtAt);
   // a sandbox receipt buys the item but earns the creator nothing
   await seedNativePurchase('apple', 'sandbox-receipt', 'Sandbox', nativeBoughtAt);
-  const offer = await creatorOffer(db, productById('item_lighthouse')!);
+  const offer = await creatorOffer(createPgStore(db), Date.now(), productById('item_lighthouse')!);
   expect(offer).toBeDefined();
-  expect(await nativeSalePrice(db, offer!.id, nativeBoughtAt)).toBe(500);
+  expect(await nativeSalePrice(createPgStore(db), Date.now(), offer!.id, nativeBoughtAt)).toBe(500);
   await awardCreatorCredit(db, {
     offer: offer!, buyer: buyer.id, purchaseRef: `store:${purchaseId}`, storePurchaseId: purchaseId, paidCents: 500, now,
   });
@@ -272,7 +273,7 @@ it('reverses a refund of an old native purchase once, and a later sale pays the 
   // 60 back against the debt
   nativeBoughtAt = now;
   const googleId = await seedNativePurchase('google', 'google-order', 'Production', nativeBoughtAt);
-  expect(await nativeSalePrice(db, offer!.id, nativeBoughtAt)).toBe(200);
+  expect(await nativeSalePrice(createPgStore(db), Date.now(), offer!.id, nativeBoughtAt)).toBe(200);
   await awardCreatorCredit(db, {
     offer: offer!, buyer: buyer.id, purchaseRef: `store:${googleId}`, storePurchaseId: googleId, paidCents: 200, now,
   });

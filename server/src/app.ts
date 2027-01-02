@@ -3099,7 +3099,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   };
 
   app.get('/store/products', async (c) => {
-    const price = await creatorOffers(db);
+    const price = await creatorOffers(store, clock());
     return c.json({
       products: PRODUCTS.flatMap((p) => {
         if (p.bucksOnly) return [];
@@ -3113,10 +3113,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   });
 
   /** what each offer costs now, in beech bucks (null: not for sale) */
-  const offerPrices = async (q: Db = db): Promise<Map<string, number | null>> => {
+  const offerPrices = async (): Promise<Map<string, number | null>> => {
     const out = new Map<string, number | null>();
     for (const p of PRODUCTS) {
-      const cents = offerCents(p, await creatorOffer(q, p));
+      const cents = offerCents(p, await creatorOffer(store, clock(), p));
       out.set(p.id, cents === null ? null : centsToBucks(cents));
     }
     return out;
@@ -3184,12 +3184,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         await grantPurchase(tx, { userId: me, purchaseId: granted[0].purchase_id, product: product!, now });
       }
       if (granted.length && v.store !== 'dev' && v.environment.toLowerCase() === 'production') {
-        const offer = await creatorOffer(tx, product!, true);
+        const offer = await creatorOffer(createPgStore(tx), now, product!, true);
         if (offer) {
           const purchaseId = granted[0].purchase_id;
           await awardCreatorCredit(tx, {
             offer, buyer: me, purchaseRef: `store:${purchaseId}`, storePurchaseId: purchaseId,
-            paidCents: await nativeSalePrice(tx, offer.id, v.purchasedAt), now,
+            paidCents: await nativeSalePrice(createPgStore(tx), now, offer.id, v.purchasedAt), now,
           });
         }
       }
@@ -3320,7 +3320,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         promoResult = 'bonusCents' in got ? `bonus:${got.bonusCents}` : `no_bonus:${got.error}`;
       }
       if (rows.length && o.creator_submission_id && !testPayment && !o.sandbox) {
-        await awardCheckoutCreatorCredit(tx, {
+        await awardCheckoutCreatorCredit(createPgStore(tx), tx, {
           submissionId: o.creator_submission_id, product, buyer: o.user_id, storePurchaseId: rows[0].purchase_id,
           paidCents: Number(o.amount_cents), now,
         });
@@ -3379,7 +3379,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       promo = normalizePromoCode(promoCode);
       bonus = await promoPreview(me, promo, product!, now);
     }
-    const offer = await creatorOffer(db, product!);
+    const offer = await creatorOffer(store, clock(), product!);
     const amount = salePriceCents(product!, offer) ?? fail(404, 'that product is not for sale');
     // a free item has nothing to pay: it's claimed through /store/credit-purchase
     if (amount === 0) fail(400, 'that one is free: claim it in the shop');
@@ -3548,7 +3548,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       promo = normalizePromoCode(promoCode);
       bonus = await promoPreview(me, promo, product!, now);
     }
-    const offer = await creatorOffer(db, product!);
+    const offer = await creatorOffer(store, clock(), product!);
     const amount = salePriceCents(product!, offer) ?? fail(404, 'that product is not for sale');
     // a free item has nothing to pay: it's claimed through /store/credit-purchase
     if (amount === 0) fail(400, 'that one is free: claim it in the shop');
@@ -3701,7 +3701,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (!steamId) fail(400, 'sign in through Steam to buy with Steam Wallet');
 
     const now = clock();
-    const offer = await creatorOffer(db, product!);
+    const offer = await creatorOffer(store, clock(), product!);
     const amountCents = salePriceCents(product!, offer) ?? fail(404, 'that product is not for sale');
     if (amountCents === 0) fail(400, 'that one is free: claim it in the shop');
     const inserted = await db.query<{ order_id: string }>(
@@ -3779,7 +3779,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       const appliedPromo: { code: string; bonusBucks: number } | null = null;
       if (rows.length) await grantPurchase(tx, { userId: me, purchaseId: rows[0].purchase_id, product, now });
       if (rows.length && o!.creator_submission_id && !o!.sandbox) {
-        await awardCheckoutCreatorCredit(tx, {
+        await awardCheckoutCreatorCredit(createPgStore(tx), tx, {
           submissionId: o!.creator_submission_id, product, buyer: me, storePurchaseId: rows[0].purchase_id,
           paidCents: Number(o!.amount_cents), now,
         });
@@ -3948,7 +3948,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const { productId, promoCode } = await body<{ productId?: string; promoCode?: string }>(c);
     const product = productById(productId ?? '');
     if (!product) fail(404, 'no such product');
-    const priceCents = offerCents(product!, await creatorOffer(db, product!)) ?? fail(404, 'that product is not for sale');
+    const priceCents = offerCents(product!, await creatorOffer(store, clock(), product!)) ?? fail(404, 'that product is not for sale');
     if (promoCode) fail(400, NO_DISCOUNTS);
     return c.json({
       product: product!.id,
@@ -3995,7 +3995,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       // offers locked so price/creator can't change under the claim
       const priced: { product: Product; quantity: number; cents: number; offer: Awaited<ReturnType<typeof creatorOffer>> }[] = [];
       for (const l of lines) {
-        const offer = await creatorOffer(tx, l.product, true);
+        const offer = await creatorOffer(createPgStore(tx), now, l.product, true);
         const cents = offerCents(l.product, offer) ?? fail(404, `${l.product.name} is not for sale`);
         priced.push({ ...l, cents, offer });
       }
