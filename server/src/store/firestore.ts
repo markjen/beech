@@ -1,6 +1,6 @@
 // Firestore BeechStore exemplars (plan §12 Stage 1, tracking issue #330):
-// the same three commands as pg.ts — beaches.byCode (shore read),
-// money.balance, money.credit (debt-first credit + ledger) — implemented
+// beaches.byCode/byId (shore reads), money.balance, money.credit
+// (debt-first credit + ledger) — implemented
 // against real Firestore document shapes from plan §4, everything else a
 // tracked NotImplemented. No call sites use this yet; it exists to prove
 // feasibility (parity, worst-case fan-out, contention, latency) on the
@@ -33,7 +33,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DocumentReference, Firestore, Transaction } from '@google-cloud/firestore';
 import { normalizeCode, type NodeRow } from '../shore.js';
-import { stubArea } from './stubs.js';
+import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { StoreError } from './types.js';
 import type { BeechStore, UnitOfWork } from './store.js';
 
@@ -63,8 +63,26 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
 
   const get = async (ref: DocumentReference) => (ambientTx ? ambientTx.get(ref) : ref.get());
 
+  const beachRow = (id: string, d: Record<string, unknown>, codeFallback = ''): NodeRow => ({
+    id,
+    name: String(d.name ?? ''),
+    beach_name: String(d.beach_name ?? ''),
+    owner_id: String(d.owner_id ?? ''),
+    code: String(d.code ?? codeFallback),
+    created_at: String(d.created_at ?? ''),
+    location: (d.location as string | null) ?? null,
+    updated_at: (d.updated_at as string | null) ?? null,
+    version: (d.version as string | number) ?? 0,
+    on_shore: Boolean(d.on_shore),
+    saved: Boolean(d.saved),
+    pier: Boolean(d.pier),
+    sections: (d.sections as string | null) ?? null,
+    rating_count: (d.rating_count as string | number) ?? 0,
+    rating_avg: (d.rating_avg as string | number | null) ?? null,
+  });
+
   const store: BeechStore = {
-    accounts: stubArea('accounts') as unknown as BeechStore['accounts'],
+    accounts: stubArea('accounts', FIRESTORE_NOT_IMPLEMENTED_COMMANDS) as unknown as BeechStore['accounts'],
     beaches: {
       ...stubArea('beaches'),
       // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads
@@ -86,27 +104,14 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         const doc = ambientTx
           ? await readBoth(get)
           : await db.runTransaction((tx) => readBoth((ref) => tx.get(ref)), { readOnly: true });
-        if (!doc) return null;
+        if (!doc || !doc.exists) return null;
+        return beachRow(doc.id, doc.data() as Record<string, unknown>, code);
+      },
+      // Point read of beaches/{beachId}; same projection as byCode.
+      byId: async (_ctx, { beachId }) => {
+        const doc = await get(db.collection('beaches').doc(beachId));
         if (!doc.exists) return null;
-        const d = doc.data() as Record<string, unknown>;
-        const row: NodeRow = {
-          id: doc.id,
-          name: String(d.name ?? ''),
-          beach_name: String(d.beach_name ?? ''),
-          owner_id: String(d.owner_id ?? ''),
-          code: String(d.code ?? code),
-          created_at: String(d.created_at ?? ''),
-          location: (d.location as string | null) ?? null,
-          updated_at: (d.updated_at as string | null) ?? null,
-          version: (d.version as string | number) ?? 0,
-          on_shore: Boolean(d.on_shore),
-          saved: Boolean(d.saved),
-          pier: Boolean(d.pier),
-          sections: (d.sections as string | null) ?? null,
-          rating_count: (d.rating_count as string | number) ?? 0,
-          rating_avg: (d.rating_avg as string | number | null) ?? null,
-        };
-        return row;
+        return beachRow(doc.id, doc.data() as Record<string, unknown>);
       },
     } as BeechStore['beaches'],
     economy: stubArea('economy') as unknown as BeechStore['economy'],
@@ -188,7 +193,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],
     comms: stubArea('comms') as unknown as BeechStore['comms'],
-    readModels: stubArea('readModels') as unknown as BeechStore['readModels'],
+    readModels: stubArea('readModels', FIRESTORE_NOT_IMPLEMENTED_COMMANDS) as unknown as BeechStore['readModels'],
     admin: stubArea('admin') as unknown as BeechStore['admin'],
     // One runTransaction; the callback may re-run under contention, so it
     // obeys the purity contract in store.ts. Nested transact joins the

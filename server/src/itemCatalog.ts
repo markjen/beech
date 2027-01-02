@@ -187,13 +187,6 @@ export async function voteCount(db: Db, itemId: string): Promise<number> {
   return Number(rows[0]?.n ?? 0);
 }
 
-export async function voteCounts(db: Db): Promise<Record<string, number>> {
-  const rows = await db.query<{ item_id: string; n: string }>('SELECT item_id, COUNT(*) AS n FROM item_votes GROUP BY item_id');
-  const out: Record<string, number> = {};
-  for (const r of rows) out[r.item_id] = Number(r.n);
-  return out;
-}
-
 export async function myVote(db: Db, itemId: string, userId: string): Promise<boolean> {
   const rows = await db.query('SELECT 1 FROM item_votes WHERE item_id = $1 AND user_id = $2', [itemId, userId]);
   return rows.length > 0;

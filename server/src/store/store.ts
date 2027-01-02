@@ -27,11 +27,14 @@
 //   commit. Merge/delete/system fan-out are sagas with 'in-progress'
 //   outcomes Postgres never returns — a named leak, not a hidden one.
 //
-// Status: skeleton. Only the exemplar commands in pg.ts are implemented;
-// the rest throw NotImplementedError and are tracked in
-// NOT_IMPLEMENTED_COMMANDS (pg.ts). Call sites migrate aggregate by
-// aggregate in later PRs; the raw-SQL ratchet (scripts/rawSqlRatchet.mjs)
-// keeps the un-migrated count from growing.
+// Status: Stage 3 extraction wave 1 (reads): beaches.byCode/byId,
+// money.balance/credit, accounts.sessionUser, readModels.voteCounts are
+// implemented on Postgres with call sites migrated; the rest throw
+// NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
+// (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
+// Postgres form landed before their Firestore shape exists. The raw-SQL
+// ratchet (scripts/rawSqlRatchet.mjs) keeps the un-migrated count from
+// growing and drops by exactly the migrated count each wave.
 
 import type { BeachId, CommandContext, Page, PageResult, UserId, WithEffects } from './types.js';
 import type { DbStatsSnapshot } from '../observability.js';
@@ -44,10 +47,19 @@ export { NotImplementedError, StoreError, type StoreErrorKind } from './types.js
     records so the taxonomy compiles without inventing shapes. */
 export type Dto = Record<string, unknown>;
 
+export interface SessionUser {
+  id: UserId;
+  name: string;
+  /** epoch ms; the caller decides expiry against its clock, as today */
+  expiresAt: number;
+}
+
 export interface Accounts {
   findByIdentity(ctx: CommandContext, a: { provider: string; sub: string }): Promise<Dto | null>;
   createWithHomeBeach(ctx: CommandContext, a: { id: UserId; provider: string; sub: string; name: string; neighborCode: string; email: string | null }): Promise<'created' | 'identity-taken'>;
-  sessionUser(ctx: CommandContext, a: { tokenHash: string }): Promise<Dto | null>;
+  /** Privacy-authoritative (plan §2.7): PG-served until cutover.
+      Write-set bound: 0 writes; reads ≤1 session + its user. */
+  sessionUser(ctx: CommandContext, a: { tokenHash: string }): Promise<SessionUser | null>;
   startSession(ctx: CommandContext, a: { userId: UserId; tokenHash: string; ttlMs: number }): Promise<void>;
   endSession(ctx: CommandContext, a: { tokenHash: string }): Promise<void>;
   attachIdentity(ctx: CommandContext, a: { userId: UserId; provider: string; sub: string }): Promise<'attached' | 'already-mine' | 'owned-by-other'>;
@@ -63,6 +75,7 @@ export interface Beaches {
   /** Shore read exemplar (pg.ts): beach node by its 6-char shore code.
       Write-set bound: 0 writes; reads ≤1 beach. */
   byCode(ctx: CommandContext, a: { code: string }): Promise<NodeRow | null>;
+  /** Same projection as byCode, by beach id. 0 writes; reads ≤1 beach. */
   byId(ctx: CommandContext, a: { beachId: BeachId }): Promise<NodeRow | null>;
   loadSand(ctx: CommandContext, a: { beachId: BeachId }): Promise<Dto | null>;
   saveSand(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; editToken: string; sand: Uint8Array; items: Record<string, number>; objects: number }): Promise<'saved' | 'fenced' | 'over-bag' | 'not-found'>;
@@ -158,6 +171,8 @@ export interface ReadModels {
   shoreWalk(ctx: CommandContext, a: { fromCode?: string; dir: Side; count: number; publicOnly: boolean }): Promise<Dto[]>;
   shoreList(ctx: CommandContext, a: { sort: 'top' | 'rising' | 'new'; page: Page }): Promise<PageResult<Dto>>;
   searchBeaches(ctx: CommandContext, a: { query: string; page: Page }): Promise<PageResult<Dto>>;
+  /** Item vote totals for the catalog. 0 writes; PG aggregates item_votes,
+      Firestore form is a maintained counter (not yet shaped, stubs.ts). */
   voteCounts(ctx: CommandContext): Promise<Record<string, number>>;
 }
 

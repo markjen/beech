@@ -10,11 +10,11 @@ export type Area = (typeof AREAS)[number];
 
 /** Commands declared in store.ts but not yet implemented on any backend. */
 export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
-  'accounts.findByIdentity', 'accounts.createWithHomeBeach', 'accounts.sessionUser',
+  'accounts.findByIdentity', 'accounts.createWithHomeBeach',
   'accounts.startSession', 'accounts.endSession', 'accounts.attachIdentity',
   'accounts.claimEditSession', 'accounts.planMerge', 'accounts.executeMerge',
   'accounts.deleteAccount',
-  'beaches.byId', 'beaches.loadSand', 'beaches.saveSand', 'beaches.takeLease',
+  'beaches.loadSand', 'beaches.saveSand', 'beaches.takeLease',
   'beaches.linkNeighbors', 'beaches.star', 'beaches.unstar', 'beaches.listMine',
   'beaches.checkpoints', 'beaches.putCheckpoint', 'beaches.castleDesigns',
   'beaches.putCastleDesign',
@@ -33,15 +33,27 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'comms.notifyPrefs', 'comms.setNotifyPrefs', 'comms.claimPush',
   'comms.completePush', 'comms.pushCandidates',
   'readModels.leaderboard', 'readModels.shoreWalk', 'readModels.shoreList',
-  'readModels.searchBeaches', 'readModels.voteCounts',
+  'readModels.searchBeaches',
   'admin.stats', 'admin.searchUsers', 'admin.userLedger', 'admin.audit',
+];
+
+/** Implemented on Postgres (call sites migrated) but not yet on Firestore,
+    with the reason each waits. Firestore stubs throw for these too; the
+    list shrinks as their document shapes land (plan §4). */
+export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
+  // Session lookup is privacy-authoritative (§2.7) and stays PG-served
+  // until cutover; no sessions/{tokenHash} shape is committed yet.
+  'accounts.sessionUser',
+  // Needs the maintained per-item counter shape (§4.6), not a scan of
+  // vote docs; lands with the read-model counters.
+  'readModels.voteCounts',
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;
 
-export function stubArea(area: Area): Record<string, AnyFn> {
+export function stubArea(area: Area, extra: readonly string[] = []): Record<string, AnyFn> {
   const out: Record<string, AnyFn> = {};
-  for (const cmd of NOT_IMPLEMENTED_COMMANDS) {
+  for (const cmd of [...NOT_IMPLEMENTED_COMMANDS, ...extra]) {
     if (cmd.startsWith(`${area}.`)) {
       out[cmd.slice(area.length + 1)] = () => Promise.reject(new NotImplementedError(cmd));
     }

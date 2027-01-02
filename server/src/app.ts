@@ -117,6 +117,7 @@ import {
   type VerifiedIdentity,
 } from './auth.js';
 import { toBytes, type Db } from './db.js';
+import { createPgStore } from './store/pg.js';
 import { executeAccountMerge, planAccountMerge } from './accountMerge.js';
 import { BEACH, NODE, PIER_SITE, SIDES, beachJson, isPublic, normalizeCode, ratingShown, shoreGraph, type NodeRow, type Side } from './shore.js';
 import {
@@ -336,6 +337,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const app = new Hono<Env>();
   // the sea keeps working while nobody has a beach open (docs/LIVE_SIM.md)
   const liveClock = () => cfg.now?.() ?? Date.now();
+  // BeechStore boundary (Firestore migration #330): extracted reads go
+  // through here; Postgres-served until cutover (plan §2.7, §12 Stage 3).
+  const store = createPgStore(db);
+  const sctx = () => ({ now: liveClock() });
   const live = createLiveBeaches(db, liveClock, cfg.live ?? liveConfig(), (e) => logEvent(String(e.event), e));
 
   // Request logging (httpLogger) is mounted once, on the root app in
@@ -462,12 +467,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const m = /^Bearer\s+(\S+)$/.exec(c.req.header('Authorization') ?? '');
     if (!m) fail(401, 'sign in first');
     const tokenHash = await hashToken(m![1]);
-    const rows = await db.query<User & { expires_at: string }>(
-      'SELECT u.id, u.name, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1',
-      [tokenHash],
-    );
-    const row = rows[0];
-    if (!row || Number(row.expires_at) < (cfg.now ?? Date.now)()) fail(401, 'session expired, sign in again');
+    const row = await store.accounts.sessionUser(sctx(), { tokenHash });
+    if (!row || row.expiresAt < (cfg.now ?? Date.now)()) fail(401, 'session expired, sign in again');
     c.set('user', { id: row!.id, name: row!.name });
     c.set('tokenHash', tokenHash);
     await next();
@@ -1440,7 +1441,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   };
   const opposite = (s: Side): Side => (s === 'left' ? 'right' : 'left');
 
-  const { nodeById, nodeByCode, linked, walk } = shoreGraph(db);
+  const { nodeById, nodeByCode, linked, walk } = shoreGraph(db, store.beaches, liveClock);
 
   /**
    * Link `b` onto `a`'s `side` (and `a` onto `b`'s other side). One
@@ -1888,12 +1889,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         set: { week: set.week, name: set.name },
       });
     }
-    const [me_] = await db.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [c.get('user').id]);
+    const me_ = await store.money.balance(sctx(), { userId: c.get('user').id });
     return c.json({
       pools,
       nextFree: daily && daily.at > now ? daily.at : now,
       /** your beech bucks, so the machines can show the price against your balance */
-      bucks: centsToBucks(Number(me_?.credit_cents ?? 0)),
+      bucks: centsToBucks(me_.creditCents),
     });
   });
 
@@ -2074,8 +2075,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     });
     if (!paid) {
       await unique.release();
-      const [bal] = await db.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [me]);
-      const have = centsToBucks(Number(bal?.credit_cents ?? 0));
+      const bal = await store.money.balance(sctx(), { userId: me });
+      const have = centsToBucks(bal.creditCents);
       return c.json({ error: `not enough beech bucks: ${price} needed, ${have} in your balance`, bucks: have, price }, 402);
     }
     // the free go is untouched by a paid try: its next time is unchanged
@@ -3127,7 +3128,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const room = target !== null || count < allowed;
     const prices = await offerPrices();
     const basket = copyBasket(fit.short, !room && count < BEACH_CAP, (p) => prices.get(p.id) ?? null);
-    const [me_] = await db.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [me]);
+    const me_ = await store.money.balance(sctx(), { userId: me });
     return c.json({
       code: src.code,
       name: src.name,
@@ -3144,7 +3145,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       allowance: allowed,
       beaches: count,
       basket,
-      bucks: centsToBucks(Number(me_?.credit_cents ?? 0)),
+      bucks: centsToBucks(me_.creditCents),
     });
   });
 

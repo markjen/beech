@@ -13,14 +13,16 @@
 // the Firestore copy, plan §8), never imported by the server runtime
 // (guarded in test/migrate.test.ts) and never extracted behind BeechStore.
 // Baseline measured
-// 2027-01-01 at e683811: 544. When extraction PRs lower the count, lower
-// BASELINE in the same PR.
+// 2027-01-01 at e683811: 544. Stage 3 wave 1 (reads) extracted 7 sites
+// (accounts.sessionUser, money.balance x3, beaches.byId/byCode via
+// shoreGraph, readModels.voteCounts): 537. When extraction PRs lower the
+// count, lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 544;
+export const BASELINE = 537;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
