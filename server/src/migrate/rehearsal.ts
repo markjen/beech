@@ -79,13 +79,18 @@ export const TTL_POLICIES: { collectionGroup: string; field: string; purpose: st
  *  identities(userId), accountLinkCodes(userId),
  *  itemSubmissionSessions(expiresAt), neighborRequests(fromBeach),
  *  neighborRequests(toBeach), events(createdAt),
- *  CG private(claimId) stale-claim candidates. */
+ *  CG private(claimId) stale-claim candidates, comments(userId),
+ *  comments(commentId), and the admin orderBy lists
+ *  giftCards(issuedAt desc), promoCodes(createdAt desc),
+ *  systemMessages(createdAt desc), adminAudit(createdAt desc). */
 export const SINGLE_FIELD_INDEX_NOTES: string[] = [
   'inbox(seq desc)', 'notes(legacyId)', 'beaches(owner_id)',
   'identities(userId)', 'accountLinkCodes(userId)',
   'itemSubmissionSessions(expiresAt)', 'neighborRequests(fromBeach)',
   'neighborRequests(toBeach)', 'events(createdAt)',
-  'CG private(claimId)',
+  'CG private(claimId)', 'comments(userId)', 'comments(commentId)',
+  'giftCards(issuedAt desc)', 'promoCodes(createdAt desc)',
+  'systemMessages(createdAt desc)', 'adminAudit(createdAt desc)',
 ];
 
 export const REHEARSAL_PROJECT = 'beech-staging';
@@ -128,7 +133,13 @@ export function assertRehearsalCloudGuard(args: {
  *  creation is async: poll each index to READY before migrating —
  *  a query against a building index fails FAILED_PRECONDITION, which
  *  is the proof working as intended, not a migrator bug. */
-export function rehearsalCloudPlan(database: string): string[][] {
+export function rehearsalCloudPlan(
+  database: string,
+  // Resolved by the driver relative to itself, never the operator's
+  // cwd: a plan run from the repo root must not create the DB/indexes
+  // and then fail to find the migrator (partial staging mutation).
+  migratorPath = 'scripts/migrate-to-firestore.mjs',
+): string[][] {
   const plan: string[][] = [
     ['gcloud', 'services', 'enable', 'firestore.googleapis.com', `--project=${REHEARSAL_PROJECT}`],
     [
@@ -161,9 +172,9 @@ export function rehearsalCloudPlan(database: string): string[][] {
     // Synthetic-source write+verify (empty PGlite source when
     // DATABASE_URL is unset). A fixture-seeded or snapshot source is
     // the operator's explicit DATABASE_URL + SOURCE_SNAPSHOT choice.
-    ['node', 'scripts/migrate-to-firestore.mjs', '--write',
+    ['node', migratorPath, '--write',
       `--project=${REHEARSAL_PROJECT}`, `--database=${database}`, '--wipe-first'],
-    ['node', 'scripts/migrate-to-firestore.mjs', '--verify',
+    ['node', migratorPath, '--verify',
       `--project=${REHEARSAL_PROJECT}`, `--database=${database}`],
   );
   return plan;

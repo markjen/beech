@@ -6,6 +6,7 @@ import {
   TTL_POLICIES,
   assertRehearsalCloudGuard,
   rehearsalCloudPlan,
+  SINGLE_FIELD_INDEX_NOTES,
 } from '../src/migrate/index.js';
 
 describe('rehearsal index/TTL manifest', () => {
@@ -74,5 +75,15 @@ describe('rehearsal cloud plan', () => {
     }
     const cg = flat.filter((c) => c.includes('--query-scope=collection-group'));
     expect(cg).toHaveLength(2);
+    // Driver-resolved migrator path is used verbatim (cwd-independent).
+    const abs = rehearsalCloudPlan('fs-rehearsal-20270102', '/abs/server/scripts/migrate-to-firestore.mjs');
+    expect(abs.at(-2)?.[1]).toBe('/abs/server/scripts/migrate-to-firestore.mjs');
+    expect(abs.at(-1)?.[1]).toBe('/abs/server/scripts/migrate-to-firestore.mjs');
+    // Load-bearing single-field notes cover comments + admin lists.
+    for (const note of ['comments(userId)', 'giftCards(issuedAt desc)',
+      'promoCodes(createdAt desc)', 'systemMessages(createdAt desc)',
+      'adminAudit(createdAt desc)']) {
+      expect(SINGLE_FIELD_INDEX_NOTES).toContain(note);
+    }
   });
 });

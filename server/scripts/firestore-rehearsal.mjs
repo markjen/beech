@@ -19,6 +19,7 @@
 //
 // Usage: npm run build && node scripts/firestore-rehearsal.mjs [--local]
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createPgliteDb } from '../build/db.js';
 import { migrate } from '../build/migrations.js';
@@ -32,6 +33,17 @@ import { migrateCopy } from '../build/migrate/write.js';
 import { redactedReport, verifyMigration } from '../build/migrate/verify.js';
 
 const argv = process.argv.slice(2);
+// Refuse unknown flags like the migrator CLI: a typo'd --clodu must
+// not silently fall through to the local rehearsal.
+const KNOWN_FLAGS = new Set(['--local', '--plan', '--cloud', '--execute-cloud']);
+const KNOWN_OPTS = ['--database=', '--project='];
+for (const arg of argv) {
+  if (!KNOWN_FLAGS.has(arg) && !KNOWN_OPTS.some((o) => arg.startsWith(o))) {
+    console.error(`unknown argument: ${arg}`);
+    process.exit(2);
+  }
+}
+const MIGRATOR_PATH = fileURLToPath(new URL('./migrate-to-firestore.mjs', import.meta.url));
 const flag = (name) => argv.includes(name);
 const opt = (name) => argv.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1);
 
@@ -127,7 +139,7 @@ async function localRehearsal() {
 }
 
 function cloudPlan(database) {
-  for (const cmd of rehearsalCloudPlan(database)) console.log(cmd.join(' '));
+  for (const cmd of rehearsalCloudPlan(database, MIGRATOR_PATH)) console.log(cmd.join(' '));
 }
 
 async function main() {
@@ -148,7 +160,7 @@ async function main() {
       console.error('plan only — nothing mutated. See docs/FIRESTORE_REHEARSAL.md');
       return;
     }
-    for (const cmd of rehearsalCloudPlan(database)) {
+    for (const cmd of rehearsalCloudPlan(database, MIGRATOR_PATH)) {
       console.error(`+ ${cmd.join(' ')}`);
       execFileSync(cmd[0], cmd.slice(1), { stdio: 'inherit' });
     }

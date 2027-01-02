@@ -45,6 +45,7 @@ enforce them, §10) or same-region latency.
 ## 1. Plan the cloud rehearsal
 
 ```
+cd server   # driver resolves the migrator relative to itself either way
 node scripts/firestore-rehearsal.mjs --plan --database=fs-rehearsal-20270102
 ```
 
