@@ -1251,7 +1251,8 @@ const MIGRATIONS: string[] = [
   // queue membership, key = the tick's range/order column, so an idle tick
   // reads only rows in that queue. merch_orders_work is kept for now,
   // but no status-only lookup remains in the codebase — every merch query
-  // is PK- or queue-shaped — so it is likely dead weight; dropping it is
+  // is PK-, payment-intent-, or queue-shaped — so it is likely dead
+  // weight; dropping it is
   // a separate, separately verified decision, not part of this migration.
   `
   CREATE INDEX merch_orders_sending ON merch_orders (claimed_at) WHERE status = 'sending';
