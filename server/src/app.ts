@@ -1445,38 +1445,16 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const { nodeById, nodeByCode, linked, walk } = shoreGraph(db, store.beaches, liveClock);
 
   /**
-   * Link `b` onto `a`'s `side` (and `a` onto `b`'s other side). One
-   * transaction holding both beaches' locks: the callers' checks run before
-   * it, so two beaches already linked (an accept and an ask crossing) would
-   * otherwise end up neighbors on both sides (specs/tla/Neighbors.tla,
-   * LinkedOnce). The table's keys catch a side taken in the meantime.
+   * Link `b` onto `a`'s `side` (and `a` onto `b`'s other side) via
+   * beaches.linkNeighbors: one transaction holding both beaches' locks,
+   * because the callers' checks run before it and two beaches already
+   * linked (an accept and an ask crossing) would otherwise end up
+   * neighbors on both sides (specs/tla/Neighbors.tla, LinkedOnce).
    */
   const link = async (a: string, side: Side, b: string) => {
-    const now = Date.now();
-    await db.withTransaction(async (tx) => {
-      // in id order, so two links between the same beaches can't deadlock
-      for (const id of [a, b].sort()) await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [id]);
-      const paired = await tx.query('SELECT 1 FROM neighbors WHERE beach_id = $1 AND neighbor_beach_id = $2', [a, b]);
-      if (paired.length) fail(409, 'you’re already neighbors');
-      try {
-        await tx.query(
-          `WITH l1 AS (INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($1, $2, $3, $5) RETURNING 1),
-                l2 AS (INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($3, $4, $1, $5) RETURNING 1)
-           SELECT (SELECT COUNT(*) FROM l1) + (SELECT COUNT(*) FROM l2) AS n`,
-          [a, side, b, opposite(side), now],
-        );
-      } catch (e) {
-        if ((e as { code?: string }).code === '23505') fail(409, 'that side was just taken');
-        throw e;
-      }
-      // requests that can't happen any more: these two, and anyone else asking for the sides now taken
-      await tx.query(
-        `DELETE FROM neighbor_requests
-          WHERE (from_beach = $1 AND (side = $2 OR to_beach = $3)) OR (from_beach = $3 AND (side = $4 OR to_beach = $1))
-             OR (to_beach = $1 AND side = $4) OR (to_beach = $3 AND side = $2)`,
-        [a, side, b, opposite(side)],
-      );
-    });
+    const outcome = await store.beaches.linkNeighbors({ now: Date.now() }, { a, side, b });
+    if (outcome === 'already') fail(409, 'you’re already neighbors');
+    if (outcome === 'taken') fail(409, 'that side was just taken');
   };
 
   app.get('/neighbors', requireUser, async (c) => {
@@ -1716,12 +1694,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // ---------------------------------------------------------------- favorites
   const clock = () => cfg.now?.() ?? Date.now();
   app.get('/favorites', requireUser, async (c) => {
-    const rows = await db.query<NodeRow>(
-      `SELECT ${NODE}
-         FROM favorites f JOIN ${BEACH} ON b.id = f.beach_id
-        WHERE f.user_id = $1 ORDER BY f.created_at DESC LIMIT 200`,
-      [c.get('user').id],
-    );
+    const rows = await store.beaches.listFavorites(sctx(), { userId: c.get('user').id });
     return c.json({ favorites: rows.map(shoreJson) });
   });
 
@@ -1731,25 +1704,19 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (who.owner_id === c.get('user').id) fail(400, "that's your own beach");
     const at = clock();
     // star_first remembers the first time, so un-starring and starring again
-    // doesn't count as a new star on the rising board
-    // a first-ever star from this person also tells the owner, folded into
-    // one inbox row per beach per day (not from someone they've blocked)
-    await db.query(
-      `WITH f AS (INSERT INTO favorites (user_id, beach_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING),
-            s AS (INSERT INTO star_first (user_id, beach_id, at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1)
-       INSERT INTO inbox (user_id, kind, actor_id, beach_id, day, created_at)
-       SELECT $4, 'star', $1, $2, $5, $3 FROM s
-        WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = $4 AND blocked_id = $1)
-       ON CONFLICT (user_id, kind, beach_id, day) WHERE day IS NOT NULL
-       DO UPDATE SET id = EXCLUDED.id, count = inbox.count + 1, actor_id = EXCLUDED.actor_id, created_at = EXCLUDED.created_at, read_at = NULL`,
-      [c.get('user').id, who.id, at, who.owner_id, utcDay(at)],
+    // doesn't count as a new star on the rising board; a first-ever star
+    // also tells the owner, folded into one inbox row per beach per day
+    // (not from someone they've blocked) — beaches.star, one statement.
+    await store.beaches.star(
+      { now: at },
+      { userId: c.get('user').id, beachId: who.id, ownerId: who.owner_id, day: utcDay(at) },
     );
     return c.json({ favorite: shoreJson(who) });
   });
 
   app.delete('/favorites/:code', requireUser, async (c) => {
     const who = await byCode(c.req.param('code') ?? '');
-    if (who) await db.query('DELETE FROM favorites WHERE user_id = $1 AND beach_id = $2', [c.get('user').id, who.id]);
+    if (who) await store.beaches.unstar(sctx(), { userId: c.get('user').id, beachId: who.id });
     return c.body(null, 204);
   });
 

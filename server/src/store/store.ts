@@ -27,9 +27,10 @@
 //   commit. Merge/delete/system fan-out are sagas with 'in-progress'
 //   outcomes Postgres never returns — a named leak, not a hidden one.
 //
-// Status: Stage 3 extraction wave 1 (reads): beaches.byCode/byId,
-// money.balance/credit, accounts.sessionUser, readModels.voteCounts are
-// implemented on Postgres with call sites migrated; the rest throw
+// Status: Stage 3 extraction waves 1-2: beaches.byCode/byId/star/unstar/
+// listFavorites/linkNeighbors, money.balance/credit, accounts.sessionUser,
+// readModels.voteCounts/voteCount/myVote/toggleVote are implemented on
+// Postgres with call sites migrated; the rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -80,9 +81,27 @@ export interface Beaches {
   loadSand(ctx: CommandContext, a: { beachId: BeachId }): Promise<Dto | null>;
   saveSand(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; editToken: string; sand: Uint8Array; items: Record<string, number>; objects: number }): Promise<'saved' | 'fenced' | 'over-bag' | 'not-found'>;
   takeLease(ctx: CommandContext, a: { beachId: BeachId; holder: string; force: boolean }): Promise<{ ok: true; expiresAt: number } | { ok: false }>;
-  linkNeighbors(ctx: CommandContext, a: { fromBeach: BeachId; side: Side; toCode: string }): Promise<'linked' | 'asked' | 'blocked' | 'taken'>;
+  /** Atomic mutual link step (the ask/accept/block checks stay in the
+      handler, as today): both beaches locked in id order, paired check,
+      both neighbor rows, obsolete requests deleted — one transaction.
+      'already' = already neighbors (either side); 'taken' = a side was
+      taken in the meantime (unique violation). Write-set bound: 2 neighbor
+      rows + request deletions (bounded by requests naming these two
+      beaches/sides; the Firestore form waits on that cleanup shape,
+      stubs.ts). Reads: 2 beach locks + paired check. */
+  linkNeighbors(ctx: CommandContext, a: { a: BeachId; side: Side; b: BeachId }): Promise<'linked' | 'already' | 'taken'>;
+  /** Star incl. star_first + folded owner inbox row, one statement;
+      re-star is a no-op and never re-notifies (fold only on first-ever
+      star, suppressed when the owner blocked the starrer). `day` is the
+      caller's UTC day string for the fold key. Write-set bound: ≤3 writes
+      (favorite + star_first + ≤1 inbox fold). */
   star(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; ownerId: UserId; day: string }): Promise<void>;
+  /** Remove the favorite; star_first stays (re-star is not new).
+      Write-set bound: ≤1 favorite delete (+ Firestore starFirst active
+      flag + beach stars counter, same tx). */
   unstar(ctx: CommandContext, a: { userId: UserId; beachId: BeachId }): Promise<void>;
+  /** Starred beaches, newest star first, cap 200. 0 writes. */
+  listFavorites(ctx: CommandContext, a: { userId: UserId }): Promise<NodeRow[]>;
   listMine(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
   checkpoints(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
   putCheckpoint(ctx: CommandContext, a: { userId: UserId; slot: 'auto' | 'tide' | 'named'; checkpoint: Dto }): Promise<'stored' | 'full' | 'name-taken'>;
@@ -174,6 +193,17 @@ export interface ReadModels {
   /** Item vote totals for the catalog. 0 writes; PG aggregates item_votes,
       Firestore form is a maintained counter (not yet shaped, stubs.ts). */
   voteCounts(ctx: CommandContext): Promise<Record<string, number>>;
+  /** One item's vote total. 0 writes; PG counts item_votes, Firestore
+      form is items/{id}.voteCount once its writer lands (stubs.ts). */
+  voteCount(ctx: CommandContext, a: { itemId: string }): Promise<number>;
+  /** Whether this user voted for the item. 0 writes; Firestore point
+      read items/{id}/votes/{userId}. */
+  myVote(ctx: CommandContext, a: { itemId: string; userId: UserId }): Promise<boolean>;
+  /** Toggle one user's vote; returns voted-after. Write-set bound:
+      ≤1 vote row. Concurrent toggles collapse on Postgres today;
+      Firestore would serialize them — D12 undecided, so the Firestore
+      form waits (stubs.ts). */
+  toggleVote(ctx: CommandContext, a: { itemId: string; userId: UserId }): Promise<boolean>;
 }
 
 export interface AdminQueries {

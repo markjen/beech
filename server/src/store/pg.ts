@@ -4,16 +4,18 @@
 //
 // Implemented: the Stage 1 exemplars (beaches.byCode, money.balance,
 // money.credit — the debt-first credit CTE from bucksDb.creditBalance,
-// balance+ledger in one statement) plus Stage 3 wave 1 reads
-// (beaches.byId, accounts.sessionUser, readModels.voteCounts), whose call
-// sites are migrated. Everything else throws NotImplementedError;
+// balance+ledger in one statement), Stage 3 wave 1 reads (beaches.byId,
+// accounts.sessionUser, readModels.voteCounts), and wave 2 beaches/social
+// (beaches.star/unstar/listFavorites/linkNeighbors, readModels.voteCount/
+// myVote/toggleVote), whose call sites are migrated. Everything else
+// throws NotImplementedError;
 // NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
 
 import type { Db } from '../db.js';
 import { BEACH, NODE, normalizeCode, type NodeRow } from '../shore.js';
 import { stubArea } from './stubs.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
-import type { BeechStore, UnitOfWork } from './store.js';
+import type { BeechStore, CommandContext, UnitOfWork } from './store.js';
 
 export function createPgStore(db: Db): BeechStore {
   const store: BeechStore = {
@@ -43,6 +45,94 @@ export function createPgStore(db: Db): BeechStore {
       // Verbatim from shoreGraph().nodeById (shore.ts).
       byId: async (_ctx, { beachId }) =>
         (await db.query<NodeRow>(`SELECT ${NODE} FROM ${BEACH} WHERE b.id = $1`, [beachId], 'shore.nodeById'))[0] ?? null,
+      // Verbatim from PUT /favorites/:code (app.ts): favorite + star_first
+      // + folded owner inbox row in one statement. ctx.now is the caller's
+      // clock reading (was `at`), day its UTC fold key.
+      star: async (ctx, { userId, beachId, ownerId, day }) => {
+        await db.query(
+          `WITH f AS (INSERT INTO favorites (user_id, beach_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING),
+                s AS (INSERT INTO star_first (user_id, beach_id, at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1)
+           INSERT INTO inbox (user_id, kind, actor_id, beach_id, day, created_at)
+           SELECT $4, 'star', $1, $2, $5, $3 FROM s
+            WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = $4 AND blocked_id = $1)
+           ON CONFLICT (user_id, kind, beach_id, day) WHERE day IS NOT NULL
+           DO UPDATE SET id = EXCLUDED.id, count = inbox.count + 1, actor_id = EXCLUDED.actor_id, created_at = EXCLUDED.created_at, read_at = NULL`,
+          [userId, beachId, ctx.now, ownerId, day],
+          'beaches.star',
+        );
+      },
+      // Verbatim from DELETE /favorites/:code (app.ts).
+      unstar: async (_ctx, { userId, beachId }) => {
+        await db.query('DELETE FROM favorites WHERE user_id = $1 AND beach_id = $2', [userId, beachId], 'beaches.unstar');
+      },
+      // Verbatim from GET /favorites (app.ts).
+      listFavorites: async (_ctx, { userId }) =>
+        db.query<NodeRow>(
+          `SELECT ${NODE}
+             FROM favorites f JOIN ${BEACH} ON b.id = f.beach_id
+            WHERE f.user_id = $1 ORDER BY f.created_at DESC LIMIT 200`,
+          [userId],
+          'beaches.listFavorites',
+        ),
+      // Verbatim from link() (app.ts), with its two fail(409)s returned as
+      // outcomes for the handler to map back to the same messages. One
+      // transaction holding both beaches' locks in id order, so an accept
+      // and an ask crossing can't end up neighbors on both sides
+      // (specs/tla/Neighbors.tla, LinkedOnce); the table's keys catch a
+      // side taken in the meantime. Nested transact joins the ambient tx.
+      linkNeighbors: async (ctx, { a, side, b }) => {
+        const opposite = side === 'left' ? 'right' : 'left';
+        // 'already' throws inside the tx (as fail(409) did) and maps to
+        // its outcome outside; it writes nothing before the throw, so a
+        // composed ambient tx is left healthy. 'taken' is handled at the
+        // savepoint below.
+        const outcome = (o: 'already') => Object.assign(new Error(o), { outcome: o });
+        try {
+          return await db.withTransaction(async (tx) => {
+            for (const id of [a, b].sort()) await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [id], 'beaches.linkNeighbors');
+            const paired = await tx.query('SELECT 1 FROM neighbors WHERE beach_id = $1 AND neighbor_beach_id = $2', [a, b], 'beaches.linkNeighbors');
+            if (paired.length) throw outcome('already');
+            // Savepoint around the paired insert: a unique violation
+            // aborts the whole transaction in Postgres, so without it a
+            // 'taken' outcome swallowed under transact would leave the
+            // ambient tx poisoned (25P02 on the next query, or COMMIT
+            // silently rolling back the outer writes). Rolling back to
+            // the savepoint un-aborts it, so 'taken' returns as an
+            // outcome and outer writes survive; standalone, the tx then
+            // commits having written nothing.
+            await tx.query('SAVEPOINT beech_link_neighbors', [], 'beaches.linkNeighbors');
+            try {
+              await tx.query(
+                `WITH l1 AS (INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($1, $2, $3, $5) RETURNING 1),
+                      l2 AS (INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($3, $4, $1, $5) RETURNING 1)
+                 SELECT (SELECT COUNT(*) FROM l1) + (SELECT COUNT(*) FROM l2) AS n`,
+                [a, side, b, opposite, ctx.now],
+                'beaches.linkNeighbors',
+              );
+            } catch (e) {
+              if ((e as { code?: string }).code !== '23505') throw e;
+              await tx.query('ROLLBACK TO SAVEPOINT beech_link_neighbors', [], 'beaches.linkNeighbors');
+              await tx.query('RELEASE SAVEPOINT beech_link_neighbors', [], 'beaches.linkNeighbors');
+              return 'taken' as const;
+            }
+            await tx.query('RELEASE SAVEPOINT beech_link_neighbors', [], 'beaches.linkNeighbors');
+            // requests that can't happen any more: these two, and anyone else
+            // asking for the sides now taken
+            await tx.query(
+              `DELETE FROM neighbor_requests
+                WHERE (from_beach = $1 AND (side = $2 OR to_beach = $3)) OR (from_beach = $3 AND (side = $4 OR to_beach = $1))
+                   OR (to_beach = $1 AND side = $4) OR (to_beach = $3 AND side = $2)`,
+              [a, side, b, opposite],
+              'beaches.linkNeighbors',
+            );
+            return 'linked' as const;
+          });
+        } catch (e) {
+          const o = (e as { outcome?: 'already' }).outcome;
+          if (o) return o;
+          throw e;
+        }
+      },
     } as BeechStore['beaches'],
     economy: stubArea('economy') as unknown as BeechStore['economy'],
     money: {
@@ -99,6 +189,28 @@ export function createPgStore(db: Db): BeechStore {
         for (const r of rows) out[r.item_id] = Number(r.n);
         return out;
       },
+      // Verbatim from itemCatalog.voteCount.
+      voteCount: async (_ctx: CommandContext, { itemId }: { itemId: string }) => {
+        const rows = await db.query<{ n: string }>('SELECT COUNT(*) AS n FROM item_votes WHERE item_id = $1', [itemId], 'readModels.voteCount');
+        return Number(rows[0]?.n ?? 0);
+      },
+      // Verbatim from itemCatalog.myVote.
+      myVote: async (_ctx: CommandContext, { itemId, userId }: { itemId: string; userId: string }) => {
+        const rows = await db.query('SELECT 1 FROM item_votes WHERE item_id = $1 AND user_id = $2', [itemId, userId], 'readModels.myVote');
+        return rows.length > 0;
+      },
+      // Verbatim from itemCatalog.toggleVote, incl. its transaction (and
+      // today's concurrent-toggle collapse; see store.ts D12 note).
+      toggleVote: async (ctx: CommandContext, { itemId, userId }: { itemId: string; userId: string }) =>
+        db.withTransaction(async (tx) => {
+          const [existing] = await tx.query('SELECT 1 FROM item_votes WHERE item_id = $1 AND user_id = $2', [itemId, userId], 'readModels.toggleVote');
+          if (existing) {
+            await tx.query('DELETE FROM item_votes WHERE item_id = $1 AND user_id = $2', [itemId, userId], 'readModels.toggleVote');
+            return false;
+          }
+          await tx.query('INSERT INTO item_votes (item_id, user_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [itemId, userId, ctx.now], 'readModels.toggleVote');
+          return true;
+        }),
     } as unknown as BeechStore['readModels'],
     admin: stubArea('admin') as unknown as BeechStore['admin'],
     // One Postgres transaction; nested transact joins it (db.withTransaction

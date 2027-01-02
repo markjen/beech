@@ -182,28 +182,9 @@ export interface ItemComment {
 
 export const COMMENT_MAX = 1000;
 
-export async function voteCount(db: Db, itemId: string): Promise<number> {
-  const rows = await db.query<{ n: string }>('SELECT COUNT(*) AS n FROM item_votes WHERE item_id = $1', [itemId]);
-  return Number(rows[0]?.n ?? 0);
-}
-
-export async function myVote(db: Db, itemId: string, userId: string): Promise<boolean> {
-  const rows = await db.query('SELECT 1 FROM item_votes WHERE item_id = $1 AND user_id = $2', [itemId, userId]);
-  return rows.length > 0;
-}
-
-/** Toggle one person's vote for an item. Returns whether they voted after the toggle. */
-export async function toggleVote(db: Db, itemId: string, userId: string, now: number): Promise<boolean> {
-  return db.withTransaction(async (tx) => {
-    const [existing] = await tx.query('SELECT 1 FROM item_votes WHERE item_id = $1 AND user_id = $2', [itemId, userId]);
-    if (existing) {
-      await tx.query('DELETE FROM item_votes WHERE item_id = $1 AND user_id = $2', [itemId, userId]);
-      return false;
-    }
-    await tx.query('INSERT INTO item_votes (item_id, user_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [itemId, userId, now]);
-    return true;
-  });
-}
+// Item votes live behind BeechStore (readModels.voteCount/myVote/
+// toggleVote, Firestore migration #330); comments stay here until their
+// extraction wave.
 
 export async function listComments(db: Db, itemId: string): Promise<ItemComment[]> {
   const rows = await db.query<{ id: string; user_id: string; name: string; body: string; created_at: string }>(

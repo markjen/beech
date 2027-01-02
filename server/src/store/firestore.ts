@@ -1,6 +1,7 @@
 // Firestore BeechStore exemplars (plan §12 Stage 1, tracking issue #330):
 // beaches.byCode/byId (shore reads), money.balance, money.credit
-// (debt-first credit + ledger) — implemented
+// (debt-first credit + ledger), plus wave 2 beaches.unstar/listFavorites
+// and readModels.myVote where shapes are committed — implemented
 // against real Firestore document shapes from plan §4, everything else a
 // tracked NotImplemented. No call sites use this yet; it exists to prove
 // feasibility (parity, worst-case fan-out, contention, latency) on the
@@ -14,6 +15,10 @@
 // - users/{userId}: { creditCents, debtCents } — the money mutex doc.
 // - users/{userId}/creditLedger/{createdAtMs padded}_{hash}: append log,
 //   ID-ordered scans chronological (plan §4.1).
+// - users/{userId}/favorites/{beachId}: { createdAt }; starFirst/{beachId}:
+//   { at, active } (active=false after unstar; at never moves, plan §4.6).
+//   beaches/{beachId}.stars is the tx-maintained counter (§4.4).
+// - items/{itemId}/votes/{userId}: deterministic vote doc (Appendix A).
 // - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
 //   written in the same transaction as the balance/ledger mutation when
 //   the caller supplies ctx.requestId, bound to actor + operation +
@@ -35,7 +40,7 @@ import type { DocumentReference, Firestore, Transaction } from '@google-cloud/fi
 import { normalizeCode, type NodeRow } from '../shore.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { StoreError } from './types.js';
-import type { BeechStore, UnitOfWork } from './store.js';
+import type { BeechStore, CommandContext, UnitOfWork } from './store.js';
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
@@ -84,7 +89,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
   const store: BeechStore = {
     accounts: stubArea('accounts', FIRESTORE_NOT_IMPLEMENTED_COMMANDS) as unknown as BeechStore['accounts'],
     beaches: {
-      ...stubArea('beaches'),
+      ...stubArea('beaches', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads
       // in ONE read-only transaction (or the ambient tx), so a rename/
       // re-code between the reads cannot pair a stale sentinel with a
@@ -115,6 +120,63 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         const doc = await get(db.collection('beaches').doc(beachId));
         if (!doc.exists) return null;
         return beachRow(doc.id, doc.data() as Record<string, unknown>);
+      },
+      // Delete the favorite, flip starFirst.active off (at preserved),
+      // decrement the beach stars counter — one tx, reads first. Counter
+      // moves only when a favorite actually existed, so a repeat unstar
+      // is a no-op exactly as on Postgres. Write set: <=3 docs.
+      unstar: async (_ctx, { userId, beachId }) => {
+        if (!userId || userId.includes('/') || !beachId || beachId.includes('/')) return;
+        const favRef = userRef(userId).collection('favorites').doc(beachId);
+        const firstRef = userRef(userId).collection('starFirst').doc(beachId);
+        const beachRef = db.collection('beaches').doc(beachId);
+        const apply = async (tx: Transaction): Promise<void> => {
+          const [fav, first, beach] = await tx.getAll(favRef, firstRef, beachRef);
+          if (fav.exists) tx.delete(favRef);
+          if (first.exists && (first.data() as { active?: boolean }).active !== false) {
+            tx.update(firstRef, { active: false });
+          }
+          if (fav.exists && beach.exists) {
+            // No clamp at 0: the counter is exact, and a negative value
+            // is drift reconciliation must see, not silently mask.
+            const stars = Number((beach.data() as { stars?: number }).stars ?? 0);
+            tx.update(beachRef, { stars: stars - 1 });
+          }
+        };
+        if (ambientTx) return apply(ambientTx);
+        try {
+          await db.runTransaction(apply);
+        } catch (e) {
+          throw mapAborted(e, 'beaches.unstar');
+        }
+      },
+      // Favorites newest-first (cap 200, as PG), beach docs batch-read in
+      // favorite order; a favorite whose beach is gone is skipped (PG's
+      // JOIN drops it the same way). PG applies LIMIT 200 after the JOIN,
+      // so page through favorites until 200 existing beaches are
+      // collected or favorites run out — capping the favorites read at
+      // 200 first would return fewer than PG when a gone beach sits in
+      // the newest 200.
+      listFavorites: async (_ctx, { userId }) => {
+        if (!userId || userId.includes('/')) return [];
+        const rows: NodeRow[] = [];
+        let q = userRef(userId).collection('favorites').orderBy('createdAt', 'desc').limit(200);
+        for (;;) {
+          const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+          if (!snap.docs.length) break;
+          const refs = snap.docs.map((d) => db.collection('beaches').doc(d.id));
+          const docs = ambientTx ? await ambientTx.getAll(...refs) : await db.getAll(...refs);
+          for (const d of docs) {
+            if (d.exists && rows.length < 200) rows.push(beachRow(d.id, d.data() as Record<string, unknown>));
+          }
+          if (rows.length >= 200 || snap.docs.length < 200) break;
+          q = userRef(userId)
+            .collection('favorites')
+            .orderBy('createdAt', 'desc')
+            .startAfter(snap.docs[snap.docs.length - 1])
+            .limit(200);
+        }
+        return rows;
       },
     } as BeechStore['beaches'],
     economy: stubArea('economy') as unknown as BeechStore['economy'],
@@ -196,7 +258,16 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],
     comms: stubArea('comms') as unknown as BeechStore['comms'],
-    readModels: stubArea('readModels', FIRESTORE_NOT_IMPLEMENTED_COMMANDS) as unknown as BeechStore['readModels'],
+    readModels: {
+      ...stubArea('readModels', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      // Point read of the deterministic vote doc; slash/empty ids read
+      // as no vote, matching PG's no-row result.
+      myVote: async (_ctx: CommandContext, { itemId, userId }: { itemId: string; userId: string }) => {
+        if (!itemId || itemId.includes('/') || !userId || userId.includes('/')) return false;
+        const doc = await get(db.collection('items').doc(itemId).collection('votes').doc(userId));
+        return doc.exists;
+      },
+    } as unknown as BeechStore['readModels'],
     admin: stubArea('admin') as unknown as BeechStore['admin'],
     // One runTransaction; the callback may re-run under contention, so it
     // obeys the purity contract in store.ts. Nested transact joins the

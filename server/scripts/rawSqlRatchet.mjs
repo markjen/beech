@@ -15,14 +15,16 @@
 // Baseline measured
 // 2027-01-01 at e683811: 544. Stage 3 wave 1 (reads) extracted 7 sites
 // (accounts.sessionUser, money.balance x3, beaches.byId/byCode via
-// shoreGraph, readModels.voteCounts): 537. When extraction PRs lower the
-// count, lower BASELINE in the same PR.
+// shoreGraph, readModels.voteCounts): 537. Wave 2 (beaches/social)
+// extracted 12 (beaches.star/unstar/listFavorites, beaches.linkNeighbors
+// x4, readModels.voteCount/myVote/toggleVote x3): 525. When extraction
+// PRs lower the count, lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 537;
+export const BASELINE = 525;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 

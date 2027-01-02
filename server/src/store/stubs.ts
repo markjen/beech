@@ -15,7 +15,7 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'accounts.claimEditSession', 'accounts.planMerge', 'accounts.executeMerge',
   'accounts.deleteAccount',
   'beaches.loadSand', 'beaches.saveSand', 'beaches.takeLease',
-  'beaches.linkNeighbors', 'beaches.star', 'beaches.unstar', 'beaches.listMine',
+  'beaches.listMine',
   'beaches.checkpoints', 'beaches.putCheckpoint', 'beaches.castleDesigns',
   'beaches.putCastleDesign',
   'economy.inventory', 'economy.claimPull', 'economy.claimPaidPull',
@@ -47,6 +47,22 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // Needs the maintained per-item counter shape (§4.6), not a scan of
   // vote docs; lands with the read-model counters.
   'readModels.voteCounts',
+  // favorites/starFirst shapes are committed, but star also writes the
+  // folded owner inbox row; the inbox per-recipient sequence + unread
+  // counter shape lands with the comms extraction, and a fold doc
+  // without its sequence would be a second shape to migrate.
+  'beaches.star',
+  // neighborSlots sentinels are committed, but the obsolete-request
+  // cleanup is an unbounded fan-out (any number of requests naming the
+  // taken sides) and the beach-doc neighbor denorm fields land with
+  // shoreWalk; both need their shape decided together.
+  'beaches.linkNeighbors',
+  // items/{id}.voteCount counter (§4.4) has no writer until toggleVote's
+  // Firestore form lands; reading an unmaintained counter would lie.
+  'readModels.voteCount',
+  // Firestore transactions serialize concurrent toggles where Postgres
+  // collapses them today; that is decision D12, not yet taken.
+  'readModels.toggleVote',
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;

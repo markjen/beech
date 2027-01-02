@@ -33,11 +33,49 @@ class FakeDocRef {
   }
 }
 
-class FakeCollectionRef {
+class FakeQuery {
   constructor(
-    private db: FakeFirestore,
-    private path: string,
+    protected db: FakeFirestore,
+    protected path: string,
+    private field?: string,
+    private dir: 'asc' | 'desc' = 'asc',
+    private max?: number,
+    private cursorId?: string,
   ) {}
+  orderBy(field: string, dir: 'asc' | 'desc' = 'asc') {
+    return new FakeQuery(this.db, this.path, field, dir, this.max, this.cursorId);
+  }
+  limit(n: number) {
+    return new FakeQuery(this.db, this.path, this.field, this.dir, n, this.cursorId);
+  }
+  startAfter(doc: { id: string }) {
+    return new FakeQuery(this.db, this.path, this.field, this.dir, this.max, doc.id);
+  }
+  async get() {
+    const prefix = `${this.path}/`;
+    let docs = [...this.db.docs.entries()]
+      .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
+      .map(([p]) => this.db.snapshot(p));
+    if (this.field) {
+      const f = this.field;
+      // Fake-only divergence: a doc missing the orderBy field sorts as 0
+      // here, while real Firestore orderBy excludes such docs entirely.
+      // Don't write a test that relies on missing-field docs appearing.
+      docs.sort((x, y) => {
+        const d = Number(x.data()?.[f] ?? 0) - Number(y.data()?.[f] ?? 0);
+        return this.dir === 'desc' ? -d : d;
+      });
+    }
+    if (this.cursorId !== undefined) {
+      const at = docs.findIndex((d) => d.id === this.cursorId);
+      docs = at >= 0 ? docs.slice(at + 1) : [];
+    }
+    if (this.max !== undefined) docs = docs.slice(0, this.max);
+    return { docs };
+  }
+}
+
+class FakeCollectionRef extends FakeQuery {
   doc(id: string): FakeDocRef {
     return new FakeDocRef(this.db, `${this.path}/${id}`);
   }
@@ -45,9 +83,14 @@ class FakeCollectionRef {
 
 class FakeTx {
   writes = new Map<string, Data>();
+  deletes = new Set<string>();
   constructor(private db: FakeFirestore) {}
-  async get(ref: FakeDocRef) {
-    return this.db.snapshot(ref.path);
+  async get(ref: FakeDocRef | FakeQuery) {
+    return ref instanceof FakeQuery ? ref.get() : this.db.snapshot(ref.path);
+  }
+  delete(ref: FakeDocRef) {
+    this.writes.delete(ref.path);
+    this.deletes.add(ref.path);
   }
   async getAll(...refs: FakeDocRef[]) {
     return refs.map((r) => this.db.snapshot(r.path));
@@ -73,6 +116,9 @@ class FakeFirestore {
   collection(name: string): FakeCollectionRef {
     return new FakeCollectionRef(this, name);
   }
+  async getAll(...refs: FakeDocRef[]) {
+    return refs.map((r) => this.snapshot(r.path));
+  }
   snapshot(path: string) {
     const data = this.docs.get(path);
     return {
@@ -93,6 +139,7 @@ class FakeFirestore {
     }
     const tx = new FakeTx(this);
     const result = await fn(tx);
+    for (const path of tx.deletes) this.docs.delete(path);
     for (const [path, data] of tx.writes) this.docs.set(path, data);
     return result;
   }
@@ -269,6 +316,65 @@ describe('Firestore BeechStore exemplars', () => {
       openFirestoreFromEnv({ FIRESTORE_PROJECT_ID: 'beech-prod', FIRESTORE_DATABASE_ID: 'x' }),
     ).rejects.toThrow(/beech-prod/);
     await expect(openFirestoreFromEnv({})).rejects.toThrow(/FIRESTORE_PROJECT_ID/);
+  });
+
+  it('unstar deletes favorite, flips starFirst.active, decrements stars once', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('beaches/b1', { ...fake.docs.get('beaches/b1'), stars: 3 });
+    fake.docs.set('users/u1/favorites/b1', { createdAt: ctx.now });
+    fake.docs.set('users/u1/starFirst/b1', { at: ctx.now - 1000, active: true });
+    await store.beaches.unstar(ctx, { userId: 'u1', beachId: 'b1' });
+    expect(fake.docs.has('users/u1/favorites/b1')).toBe(false);
+    // at preserved: re-star is not a new star (plan §4.6).
+    expect(fake.docs.get('users/u1/starFirst/b1')).toEqual({ at: ctx.now - 1000, active: false });
+    expect(fake.docs.get('beaches/b1')?.stars).toBe(2);
+    // Repeat unstar is a no-op; counter does not drift down.
+    await store.beaches.unstar(ctx, { userId: 'u1', beachId: 'b1' });
+    expect(fake.docs.get('beaches/b1')?.stars).toBe(2);
+    // Slash ids are a no-op, never a path traversal.
+    await store.beaches.unstar(ctx, { userId: 'u1', beachId: 'b1/extra' });
+    expect(fake.docs.get('beaches/b1')?.stars).toBe(2);
+    // Counter drift is not clamped: favorite exists but stars is 0, so
+    // unstar leaves -1 for reconciliation to see.
+    fake.docs.set('beaches/b1', { ...fake.docs.get('beaches/b1'), stars: 0 });
+    fake.docs.set('users/u1/favorites/b1', { createdAt: ctx.now });
+    await store.beaches.unstar(ctx, { userId: 'u1', beachId: 'b1' });
+    expect(fake.docs.get('beaches/b1')?.stars).toBe(-1);
+  });
+
+  it('listFavorites is newest-star first and skips gone beaches', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('beaches/b2', { ...fake.docs.get('beaches/b1'), code: 'B2CODE', beach_name: 'Second' });
+    fake.docs.set('users/u1/favorites/b1', { createdAt: ctx.now });
+    fake.docs.set('users/u1/favorites/b2', { createdAt: ctx.now + 1000 });
+    fake.docs.set('users/u1/favorites/gone', { createdAt: ctx.now + 2000 });
+    const rows = await store.beaches.listFavorites(ctx, { userId: 'u1' });
+    expect(rows.map((r) => r.id)).toEqual(['b2', 'b1']);
+    expect(await store.beaches.listFavorites(ctx, { userId: 'nobody' })).toEqual([]);
+  });
+
+  it('listFavorites pages past gone beaches to fill the 200 cap, like PG LIMIT after JOIN', async () => {
+    const { fake, store } = seeded();
+    // 201 favorites: the newest beach is gone, 200 existing behind it.
+    // Capping the favorites read at 200 before skipping gone beaches
+    // would return 199; PG returns all 200 existing.
+    for (let i = 0; i < 200; i++) {
+      fake.docs.set(`beaches/fav${i}`, { code: `FAV${i}` });
+      fake.docs.set(`users/u1/favorites/fav${i}`, { createdAt: ctx.now + i });
+    }
+    fake.docs.set('users/u1/favorites/gone', { createdAt: ctx.now + 1000 });
+    const rows = await store.beaches.listFavorites(ctx, { userId: 'u1' });
+    expect(rows).toHaveLength(200);
+    expect(rows[0].id).toBe('fav199');
+    expect(rows[rows.length - 1].id).toBe('fav0');
+  });
+
+  it('myVote point-reads the deterministic vote doc', async () => {
+    const { fake, store } = seeded();
+    expect(await store.readModels.myVote(ctx, { itemId: 'shell', userId: 'u1' })).toBe(false);
+    fake.docs.set('items/shell/votes/u1', { createdAt: ctx.now });
+    expect(await store.readModels.myVote(ctx, { itemId: 'shell', userId: 'u1' })).toBe(true);
+    expect(await store.readModels.myVote(ctx, { itemId: 'shell/extra', userId: 'u1' })).toBe(false);
   });
 
   it('every tracked command throws NotImplementedError on Firestore too', async () => {
