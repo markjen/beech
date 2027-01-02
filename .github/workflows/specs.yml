@@ -24,3 +24,7 @@ jobs:
           key: tla2tools-1.7.4
       - name: Model-check every spec (specs/tla/check.sh)
         run: specs/tla/check.sh
+      # The Firestore primitive specs are small; also check their naive
+      # forms find their bugs, so the counterexamples stay real.
+      - name: Model-check Firestore naive forms (--bugs)
+        run: specs/tla/check.sh --bugs FirestoreTx FirestoreSpend
