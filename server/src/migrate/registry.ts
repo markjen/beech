@@ -375,6 +375,18 @@ export const MAPPERS: TableMapper[] = [
     notes: 'merge job/progress record (migration 61, plan §5.1); id is the link-code hash, state/step are the saga cursor; no FKs, survives absorbed deletion. users.mergeState + sessionGeneration are the freeze fence',
   }),
   M({
+    table: 'shadow_stream',
+    target: 'shadowMeta/stream (target-side progress; source counter not copied)',
+    docPath: () => 'shadowMeta/stream',
+    notes: 'transactional commit-order counter + snapshot boundary/pause (migration 62, plan §7.1); dark until SHADOW_STREAM enablement; backfill seeds target appliedSeq at boundary_seq',
+  }),
+  M({
+    table: 'shadow_commands',
+    target: 'shadowReceipts/{paddedSeq} (receipts only; journal stays in Postgres)',
+    docPath: (r) => `shadowReceipts/${String(r.seq).padStart(12, '0')}`,
+    notes: 'command journal recorded in the primary tx (migration 62, plan §7.1); canonical redacted inputs + digests; redacted shadow is validation-only, never promoted (§9)',
+  }),
+  M({
     table: 'creator_royalties',
     target: 'creatorRoyalties/{hash(purchaseRef)} + royaltyStorePurchases sentinel',
     docPath: (r) => `creatorRoyalties/${sha256(str(r, 'purchase_ref'))}`,
