@@ -13,6 +13,8 @@
 // save/editor + inventory reads (loadSand/saveSand/saveSections/lease/
 // section+pier counts, inventory/tradeBag/ownedCounts/itemsElsewhere/placedShort)
 // — implemented
+// merch queue (claim/complete/fail + tick sweep) and admin audit/note
+// suspension — implemented
 // against real Firestore document shapes from plan §4, everything else a
 // tracked NotImplemented. No call sites use this yet; it exists to prove
 // feasibility (parity, worst-case fan-out, contention, latency) on the
@@ -114,7 +116,11 @@
 // single-field, itemSubmissions(submitterUserId, createdAt desc, id
 // desc), itemSubmissions(status, createdAt desc, id desc),
 // itemSubmissions(itemId, status), priceHistory(changedAt desc,
-// legacyId desc); inbox(seq desc) and notes(legacyId) are single-field. Emulator/fake
+// legacyId desc), merchOrders(status, paidAt) for the paid queue,
+// merchOrders(status, claimedAt) for stale-claim recovery,
+// merchOrders(status, confirmedAt, sentAt) for unconfirmed sends,
+// notes(fromId, hiddenAt) for suspension hide; inbox(seq desc) and
+// notes(legacyId) are single-field. Emulator/fake
 // tests do not enforce indexes — fresh indexed staging DB proves them
 // (plan §10).
 // - identities/{provider}_{hash(sub)}: { provider, sub, userId,
@@ -155,6 +161,35 @@
 //   foundAt } joins in by point read. Placed counts come from beach
 //   docs (items map, pier_attached, sections string), so pier/section
 //   writers must maintain those denorms in-tx (registry notes).
+// - merchOrders/{orderId}: camelCase order doc { status, userId,
+//   stripeSession, paymentIntent, subtotalCents, shippingCents,
+//   totalCents, taxCents, email, recipient, claim, claimedAt,
+//   printfulId, tracking, createdAt, paidAt, sentAt, confirmedAt,
+//   shippedAt, refundedAt } (registry target; wave 5 queue). The claim
+//   lease is claim+claimedAt on the doc: claimForSend stamps both in
+//   the tx that flips paid->sending, markSent must present the claim,
+//   recoverStaleClaims clears it once stale. Lines are
+//   merchOrders/{id}/lines/{legacyId} { legacyId, product, label,
+//   choice, parts, quantity, unitCents, beachName, printKey } —
+//   design bytes are a GCS blob (registry blobColumns), which is why
+//   createOrder/ownBeaches/printDesign wait (stubs.ts).
+//   merchPaymentIntents/{sha256(paymentIntent)} -> { orderId } sentinel
+//   (written by markPaid in the same tx) is the refund lookup;
+//   merchStripeSessions/printKeys sentinels land with createOrder.
+//   Field-presence obligation: unconfirmedSends queries
+//   confirmedAt == null and paidQueue orderBy(paidAt) — Firestore
+//   equality/orderBy exclude docs missing the field, so the migrator
+//   (and createOrder when it lands) must write explicit nulls for
+//   unset paidAt/confirmedAt (and the other lifecycle stamps), never
+//   omit them, or paid/unconfirmed orders silently vanish from ticks.
+// - adminAudit/{logId}: append log { actor, action, targetType,
+//   targetId, detail, createdAt } (registry target; wave 5 admin).
+//   users/{userId}.notesSuspendedUntil (epoch ms | null) is the note
+//   suspension flag — privacy-authoritative, maintained in-tx with its
+//   audit line; notes/{noteId}.hiddenAt is the hide stamp. The hide
+//   sweep queries hiddenAt == null, which excludes docs missing the
+//   field — the migrator and every note writer must write explicit
+//   hiddenAt: null for visible notes, never omit it.
 // - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
 //   written in the same transaction as the balance/ledger mutation when
 //   the caller supplies ctx.requestId, bound to actor + operation +
@@ -180,7 +215,7 @@ import { firestorePayments } from './firestorePayments.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
 import { SECTION_ROWS } from '../sections.js';
-import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, InventoryRow, MyBeach, SandSave, UnitOfWork } from './store.js';
+import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, InventoryRow, MerchLineRow, MerchOrderRow, MerchStatus, MyBeach, SandSave, UnitOfWork } from './store.js';
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
@@ -571,6 +606,57 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     placed: beaches.filter((b) => b.data.pier_attached).length,
   });
 
+  // --- merch helpers (wave 5): order doc -> snake_case row DTO ---
+  const merchOrderRef = (orderId: string) => db.collection('merchOrders').doc(orderId);
+  const merchOrderRow = (id: string, d: Doc): MerchOrderRow => ({
+    id,
+    status: d.status as MerchStatus,
+    stripe_session: String(d.stripeSession ?? ''),
+    payment_intent: (d.paymentIntent as string | null) ?? null,
+    subtotal_cents: Number(d.subtotalCents ?? 0),
+    shipping_cents: Number(d.shippingCents ?? 0),
+    total_cents: (d.totalCents as number | null) ?? null,
+    email: (d.email as string | null) ?? null,
+    recipient: (d.recipient as Record<string, unknown> | null) ?? null,
+    claim: (d.claim as string | null) ?? null,
+    tracking: (d.tracking as MerchOrderRow['tracking']) ?? null,
+    created_at: String(d.createdAt ?? ''),
+  });
+  const merchLineRow = (d: Doc): MerchLineRow => ({
+    id: String(d.legacyId ?? ''),
+    product: String(d.product ?? ''),
+    label: String(d.label ?? ''),
+    choice: (d.choice as Record<string, unknown>) ?? {},
+    parts: (d.parts as Record<string, Record<string, unknown>> | null) ?? null,
+    quantity: Number(d.quantity ?? 0),
+    unit_cents: Number(d.unitCents ?? 0),
+    beach_name: (d.beachName as string | null) ?? null,
+    print_key: (d.printKey as string | null) ?? null,
+  });
+  const merchLinesOf = async (orderId: string): Promise<MerchLineRow[]> => {
+    const snap = await queryGet(merchOrderRef(orderId).collection('lines').orderBy('legacyId', 'asc'));
+    return snap.docs.map((d) => merchLineRow(d.data() as Doc));
+  };
+  /** Conditional order transition in one tx (the PG UPDATE ... WHERE
+      status ... RETURNING shape): read the doc, decide, write — a
+      racing transition serializes on the doc and the loser re-reads
+      the winner's status and no-ops, exactly the PG row lock. */
+  const merchTransition = async (
+    what: string,
+    orderId: string,
+    decide: (d: Doc) => { patch: Doc; extra?: (tx: Transaction) => void } | null,
+  ): Promise<boolean> => {
+    if (!validId(orderId)) return false;
+    return runTx(what, async (tx) => {
+      const doc = await tx.get(merchOrderRef(orderId));
+      if (!doc.exists) return false;
+      const step = decide(doc.data() as Doc);
+      if (!step) return false;
+      tx.update(merchOrderRef(orderId), step.patch);
+      step.extra?.(tx);
+      return true;
+    });
+  };
 
   const store: BeechStore = {
     accounts: {
@@ -1511,7 +1597,132 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // gift cards. Settle/revoke are tracked gaps (stubs.ts).
       ...firestorePayments(db, { ambientTx, runTx, get, userRef, sha256, logId }),
     } as BeechStore['money'],
-    merch: stubArea('merch') as unknown as BeechStore['merch'],
+    merch: {
+      ...stubArea('merch', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      // Shore token -> item-submission session -> account session ->
+      // user, both unexpired; a dangling link reads as null (PG JOIN).
+      shoreUser: async (ctx: CommandContext, { tokenHash }: Parameters<BeechStore['merch']['shoreUser']>[1]) => {
+        if (!validId(tokenHash)) return null;
+        const link = await get(db.collection('itemSubmissionSessions').doc(tokenHash));
+        if (!link.exists) return null;
+        const l = link.data() as Doc;
+        if (Number(l.expiresAt ?? 0) <= ctx.now || !validId(String(l.sessionHash ?? ''))) return null;
+        const session = await get(db.collection('sessions').doc(String(l.sessionHash)));
+        if (!session.exists) return null;
+        const sess = session.data() as Doc;
+        if (Number(sess.expiresAt ?? 0) <= ctx.now || !validId(String(sess.userId ?? ''))) return null;
+        const user = await get(userRef(String(sess.userId)));
+        if (!user.exists) return null;
+        // Session generation, as accounts.sessionUser: a bumped
+        // generation (merge freeze) invalidates without deleting.
+        if (Number(sess.sessionGeneration ?? 0) !== Number((user.data() as Doc).sessionGeneration ?? 0)) return null;
+        return { id: String(sess.userId), name: String((user.data() as Doc).name ?? '') };
+      },
+      // Open/expired -> paid, session must match; the payment-intent
+      // sentinel lands in the same tx so a refund lookup never sees a
+      // paid order it cannot find.
+      markPaid: async (ctx: CommandContext, a: Parameters<BeechStore['merch']['markPaid']>[1]) =>
+        merchTransition('merch.markPaid', a.orderId, (d) => {
+          if (d.stripeSession !== a.stripeSession) return null;
+          if (d.status !== 'open' && d.status !== 'expired') return null;
+          return {
+            patch: {
+              status: 'paid', paidAt: ctx.now, paymentIntent: a.paymentIntent,
+              totalCents: a.totalCents, taxCents: a.taxCents,
+              email: a.email ?? (d.email as string | null) ?? null,
+              recipient: a.recipient,
+            },
+            extra: (tx) => {
+              if (a.paymentIntent) {
+                tx.set(db.collection('merchPaymentIntents').doc(sha256(a.paymentIntent)), { orderId: a.orderId });
+              }
+            },
+          };
+        }),
+      markExpired: async (_ctx: CommandContext, { orderId, stripeSession }: Parameters<BeechStore['merch']['markExpired']>[1]) => {
+        await merchTransition('merch.markExpired', orderId, (d) =>
+          d.stripeSession === stripeSession && d.status === 'open' ? { patch: { status: 'expired' } } : null,
+        );
+      },
+      markRefunded: async (ctx: CommandContext, { orderId }: Parameters<BeechStore['merch']['markRefunded']>[1]) => {
+        let next: MerchStatus | null = null;
+        await merchTransition('merch.markRefunded', orderId, (d) => {
+          if (d.status === 'canceled' || d.status === 'refunded') return null;
+          next = d.status === 'sent' || d.status === 'shipped' ? 'refunded' : 'canceled';
+          return { patch: { status: next, refundedAt: ctx.now } };
+        });
+        return next;
+      },
+      orderIdForPaymentIntent: async (_ctx: CommandContext, { paymentIntent }: Parameters<BeechStore['merch']['orderIdForPaymentIntent']>[1]) => {
+        const doc = await get(db.collection('merchPaymentIntents').doc(sha256(paymentIntent)));
+        return doc.exists ? String((doc.data() as Doc).orderId) : null;
+      },
+      order: async (_ctx: CommandContext, { orderId }: Parameters<BeechStore['merch']['order']>[1]) => {
+        if (!validId(orderId)) return null;
+        const doc = await get(merchOrderRef(orderId));
+        if (!doc.exists) return null;
+        return { order: merchOrderRow(orderId, doc.data() as Doc), lines: await merchLinesOf(orderId) };
+      },
+      // Claim lease: paid -> sending stamping claim + claimedAt in the
+      // tx that read paid; a second claim re-reads sending and no-ops.
+      claimForSend: async (ctx: CommandContext, { orderId, claimToken }: Parameters<BeechStore['merch']['claimForSend']>[1]) => {
+        let claimed: MerchOrderRow | null = null;
+        await merchTransition('merch.claimForSend', orderId, (d) => {
+          if (d.status !== 'paid') return null;
+          claimed = merchOrderRow(orderId, { ...d, status: 'sending', claim: claimToken });
+          return { patch: { status: 'sending', claim: claimToken, claimedAt: ctx.now } };
+        });
+        return claimed;
+      },
+      orderLines: async (_ctx: CommandContext, { orderId }: Parameters<BeechStore['merch']['orderLines']>[1]) => (validId(orderId) ? merchLinesOf(orderId) : []),
+      markSent: async (ctx: CommandContext, { orderId, claimToken, printfulId }: Parameters<BeechStore['merch']['markSent']>[1]) =>
+        merchTransition('merch.markSent', orderId, (d) =>
+          d.status === 'sending' && d.claim === claimToken
+            ? { patch: { status: 'sent', sentAt: ctx.now, printfulId } }
+            : null,
+        ),
+      markConfirmed: async (ctx: CommandContext, { orderId }: Parameters<BeechStore['merch']['markConfirmed']>[1]) => {
+        await merchTransition('merch.markConfirmed', orderId, (d) =>
+          d.status === 'sent' || d.status === 'shipped' ? { patch: { confirmedAt: ctx.now } } : null,
+        );
+      },
+      markShipped: async (ctx: CommandContext, { orderId, tracking }: Parameters<BeechStore['merch']['markShipped']>[1]) => {
+        await merchTransition('merch.markShipped', orderId, (d) =>
+          d.status === 'sent' ? { patch: { status: 'shipped', shippedAt: ctx.now, tracking } } : null,
+        );
+      },
+      // Stale sending claims back to paid, claim cleared. Batched
+      // <=500 writes/tx; ambient transact takes one batch (the caller's
+      // composition bounds it), as the markRead/prune shapes do.
+      recoverStaleClaims: async (_ctx: CommandContext, { staleBefore }: Parameters<BeechStore['merch']['recoverStaleClaims']>[1]) => {
+        const recovered: string[] = [];
+        for (;;) {
+          const batch = await runTx('merch.recoverStaleClaims', async (tx) => {
+            const q = db.collection('merchOrders')
+              .where('status', '==', 'sending').where('claimedAt', '<', staleBefore).limit(499);
+            const snap = await tx.get(q);
+            for (const doc of snap.docs) tx.update(doc.ref, { status: 'paid', claim: null });
+            return snap.docs.map((d) => d.id);
+          });
+          recovered.push(...batch);
+          if (ambientTx || batch.length < 499) return recovered;
+        }
+      },
+      unconfirmedSends: async (_ctx: CommandContext, { staleBefore }: Parameters<BeechStore['merch']['unconfirmedSends']>[1]) => {
+        const snap = await queryGet(
+          db.collection('merchOrders')
+            .where('status', '==', 'sent').where('confirmedAt', '==', null)
+            .where('sentAt', '<', staleBefore).limit(20),
+        );
+        return snap.docs.map((d) => d.id);
+      },
+      paidQueue: async () => {
+        const snap = await queryGet(
+          db.collection('merchOrders').where('status', '==', 'paid').orderBy('paidAt', 'asc').limit(20),
+        );
+        return snap.docs.map((d) => d.id);
+      },
+    } as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],
     comms: {
       ...stubArea('comms', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
@@ -2028,7 +2239,83 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return { count, average: ratingShown(count, (d.rating_avg as number | null) ?? null)?.average ?? null, mine };
       },
     } as unknown as BeechStore['readModels'],
-    admin: stubArea('admin') as unknown as BeechStore['admin'],
+    admin: {
+      ...stubArea('admin', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      // Append log; id minted before the tx so a callback re-run
+      // rewrites the same doc instead of duplicating the line.
+      audit: async (ctx: CommandContext, { actor, action, targetType, targetId, detail }: { actor: string; action: string; targetType: string; targetId: string; detail: Record<string, unknown> }) => {
+        const ref = db.collection('adminAudit').doc(logId(ctx.now, randomUUID()));
+        const line = { actor, action, targetType, targetId, detail: stripUndefined(detail), createdAt: ctx.now };
+        if (ambientTx) ambientTx.set(ref, line);
+        else await ref.set(line);
+      },
+      // Suspension + hide + audit. The user doc is the serializing
+      // read set (a visit's Firestore form must read
+      // notesSuspendedUntil in its tx — shape commitment, as the PG
+      // visit checks under the user row lock). Hide drains in
+      // <=499-write batches after the suspension commits, then the
+      // audit appends with the exact total; a crash between leaves
+      // the suspension standing without its audit line — the PG form
+      // is atomic, this is the named Firestore leak until hide is
+      // bounded by a maintained counter. Ambient transact takes one
+      // hide batch and audits in the same tx (composition bounds it).
+      suspendNotes: async (ctx: CommandContext, { userId, until, hide, actor, days }: { userId: string; until: number; hide: boolean; actor: string; days: number }) => {
+        if (!validId(userId)) return 'not-found' as const;
+        const auditRef = db.collection('adminAudit').doc(logId(ctx.now, randomUUID()));
+        const auditLine = (hidden: number) => ({
+          actor, action: 'notes.suspend', targetType: 'user', targetId: userId,
+          detail: { days, until, hidden }, createdAt: ctx.now,
+        });
+        const first = await runTx('admin.suspendNotes', async (tx) => {
+          // Reads all precede writes (Firestore tx rule).
+          const user = await tx.get(userRef(userId));
+          if (!user.exists) return null;
+          const snap = hide
+            ? await tx.get(db.collection('notes')
+                .where('fromId', '==', userId).where('hiddenAt', '==', null).limit(498))
+            : null;
+          tx.update(userRef(userId), { notesSuspendedUntil: until });
+          if (!hide) {
+            tx.set(auditRef, auditLine(0));
+            return 0;
+          }
+          for (const doc of snap!.docs) tx.update(doc.ref, { hiddenAt: ctx.now });
+          if (ambientTx) tx.set(auditRef, auditLine(snap!.docs.length));
+          return snap!.docs.length;
+        });
+        if (first === null) return 'not-found' as const;
+        let hidden = first;
+        if (hide && !ambientTx) {
+          for (;;) {
+            const batch = await runTx('admin.suspendNotes', async (tx) => {
+              const snap = await tx.get(db.collection('notes')
+                .where('fromId', '==', userId).where('hiddenAt', '==', null).limit(499));
+              for (const doc of snap.docs) tx.update(doc.ref, { hiddenAt: ctx.now });
+              return snap.docs.length;
+            });
+            hidden += batch;
+            if (batch < 499) break;
+          }
+          await auditRef.set(auditLine(hidden));
+        }
+        return { hidden };
+      },
+      liftNotes: async (ctx: CommandContext, { userId, actor }: { userId: string; actor: string }) => {
+        if (!validId(userId)) return 'not-found' as const;
+        const auditRef = db.collection('adminAudit').doc(logId(ctx.now, randomUUID()));
+        const lifted = await runTx('admin.liftNotes', async (tx) => {
+          const user = await tx.get(userRef(userId));
+          if (!user.exists) return false;
+          tx.update(userRef(userId), { notesSuspendedUntil: null });
+          tx.set(auditRef, {
+            actor, action: 'notes.lift', targetType: 'user', targetId: userId,
+            detail: {}, createdAt: ctx.now,
+          });
+          return true;
+        });
+        return lifted ? ('lifted' as const) : ('not-found' as const);
+      },
+    } as unknown as BeechStore['admin'],
     // One runTransaction; the callback may re-run under contention, so it
     // obeys the purity contract in store.ts. Nested transact joins the
     // ambient transaction (pg.ts semantics).

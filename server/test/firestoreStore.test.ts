@@ -1187,3 +1187,89 @@ describe('Firestore wave 5 save/editor + inventory reads', () => {
       .toEqual({ owned: { 'section-sand': 2 }, placed: { 'section-sand': 1 } });
   });
 });
+
+describe('Firestore wave 5 merch queue + admin (fake)', () => {
+  function merchSeeded() {
+    const fake = new FakeFirestore();
+    fake.docs.set('merchOrders/o1', {
+      status: 'open', userId: 'u1', stripeSession: 'cs_1', paymentIntent: null,
+      subtotalCents: 2000, shippingCents: 500, totalCents: null, taxCents: null,
+      email: 'buyer@test', recipient: null, claim: null, claimedAt: null,
+      printfulId: null, tracking: null, createdAt: ctx.now, paidAt: null,
+      sentAt: null, confirmedAt: null, shippedAt: null, refundedAt: null,
+    });
+    fake.docs.set('merchOrders/o1/lines/1', {
+      legacyId: 1, product: 'tee', label: 'M', choice: { size: 'M' }, parts: null,
+      quantity: 1, unitCents: 2000, beachName: null, printKey: null,
+    });
+    fake.docs.set('users/u1', { name: 'Tester', sessionGeneration: 0 });
+    return { fake, store: createFirestoreStore(fake as unknown as Firestore) };
+  }
+
+  it('merch queue: paid once + intent sentinel, claim lease, mark, tick sweep, refund', async () => {
+    const { fake, store } = merchSeeded();
+    const paidArgs = {
+      orderId: 'o1', stripeSession: 'cs_1', paymentIntent: 'pi_1',
+      totalCents: 2500, taxCents: 0, email: null, recipient: { name: 'Buyer' },
+    };
+    expect(await store.merch.markPaid(ctx, { ...paidArgs, stripeSession: 'cs_wrong' })).toBe(false);
+    expect(await store.merch.markPaid(ctx, paidArgs)).toBe(true);
+    expect(await store.merch.markPaid(ctx, paidArgs)).toBe(false);
+    expect(await store.merch.orderIdForPaymentIntent(ctx, { paymentIntent: 'pi_1' })).toBe('o1');
+    expect(await store.merch.paidQueue(ctx)).toEqual(['o1']);
+    expect((await store.merch.order(ctx, { orderId: 'o1' }))?.lines).toHaveLength(1);
+
+    const claimed = await store.merch.claimForSend(ctx, { orderId: 'o1', claimToken: 'claim-a' });
+    expect(claimed).toMatchObject({ id: 'o1', status: 'sending', claim: 'claim-a' });
+    expect(await store.merch.claimForSend(ctx, { orderId: 'o1', claimToken: 'claim-b' })).toBeNull();
+    expect(await store.merch.markSent(ctx, { orderId: 'o1', claimToken: 'claim-b', printfulId: 42 })).toBe(false);
+
+    // Stale lease recovers; fresh claim completes through ship.
+    expect(await store.merch.recoverStaleClaims(ctx, { staleBefore: ctx.now + 1 })).toEqual(['o1']);
+    expect(fake.docs.get('merchOrders/o1')).toMatchObject({ status: 'paid', claim: null });
+    await store.merch.claimForSend(ctx, { orderId: 'o1', claimToken: 'claim-c' });
+    expect(await store.merch.markSent(ctx, { orderId: 'o1', claimToken: 'claim-c', printfulId: 42 })).toBe(true);
+    expect(await store.merch.unconfirmedSends(ctx, { staleBefore: ctx.now + 1 })).toEqual(['o1']);
+    await store.merch.markConfirmed(ctx, { orderId: 'o1' });
+    expect(await store.merch.unconfirmedSends(ctx, { staleBefore: ctx.now + 1 })).toEqual([]);
+    await store.merch.markShipped(ctx, { orderId: 'o1', tracking: { carrier: 'UPS', number: '1Z', url: null } });
+    expect(await store.merch.markRefunded(ctx, { orderId: 'o1' })).toBe('refunded');
+    expect(await store.merch.markRefunded(ctx, { orderId: 'o1' })).toBeNull();
+  });
+
+  it('merch expired then late paid; refund before sent cancels; shoreUser chain', async () => {
+    const { fake, store } = merchSeeded();
+    await store.merch.markExpired(ctx, { orderId: 'o1', stripeSession: 'cs_1' });
+    expect(fake.docs.get('merchOrders/o1')?.status).toBe('expired');
+    expect(await store.merch.markPaid(ctx, {
+      orderId: 'o1', stripeSession: 'cs_1', paymentIntent: null,
+      totalCents: 2000, taxCents: null, email: null, recipient: null,
+    })).toBe(true);
+    expect(await store.merch.markRefunded(ctx, { orderId: 'o1' })).toBe('canceled');
+
+    fake.docs.set('sessions/sess1', { userId: 'u1', expiresAt: ctx.now + 10_000, sessionGeneration: 0 });
+    fake.docs.set('itemSubmissionSessions/shore1', { sessionHash: 'sess1', expiresAt: ctx.now + 10_000 });
+    expect(await store.merch.shoreUser(ctx, { tokenHash: 'shore1' })).toEqual({ id: 'u1', name: 'Tester' });
+    expect(await store.merch.shoreUser({ now: ctx.now + 20_000 }, { tokenHash: 'shore1' })).toBeNull();
+  });
+
+  it('admin audit append and note suspension toggle with hide + audit', async () => {
+    const { fake, store } = merchSeeded();
+    fake.docs.set('notes/n1', { fromId: 'u1', toId: 'u2', body: 'hi', hiddenAt: null, legacyId: 1 });
+    fake.docs.set('notes/n2', { fromId: 'u1', toId: 'u2', body: 'again', hiddenAt: ctx.now - 1, legacyId: 2 });
+    const until = ctx.now + 7 * 86_400_000;
+    expect(await store.admin.suspendNotes(ctx, { userId: 'ghost', until, hide: true, actor: 'admin@test', days: 7 }))
+      .toBe('not-found');
+    expect(await store.admin.suspendNotes(ctx, { userId: 'u1', until, hide: true, actor: 'admin@test', days: 7 }))
+      .toEqual({ hidden: 1 });
+    expect(fake.docs.get('users/u1')?.notesSuspendedUntil).toBe(until);
+    expect(fake.docs.get('notes/n1')?.hiddenAt).toBe(ctx.now);
+    expect(await store.admin.liftNotes(ctx, { userId: 'u1', actor: 'admin@test' })).toBe('lifted');
+    expect(fake.docs.get('users/u1')?.notesSuspendedUntil).toBeNull();
+    const actions = [...fake.docs.entries()]
+      .filter(([p]) => p.startsWith('adminAudit/'))
+      .map(([, d]) => d.action)
+      .sort();
+    expect(actions).toEqual(['notes.lift', 'notes.suspend']);
+  });
+});

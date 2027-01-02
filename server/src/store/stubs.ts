@@ -18,8 +18,6 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'economy.recordDigFind',
   'economy.guideStep', 'economy.claimReferral',
   'money.ledger',
-  'merch.createOrder', 'merch.markPaid', 'merch.claimForSend', 'merch.markSent',
-  'merch.sweepCandidates', 'merch.order', 'merch.printDesign',
   'pets.beachPet', 'pets.feed', 'pets.adopt', 'pets.stow', 'pets.place',
   'pets.bag', 'pets.visitorFeed',
   'comms.subscribePush', 'comms.unsubscribePush',
@@ -27,7 +25,7 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'comms.completePush', 'comms.pushCandidates',
   'readModels.leaderboard', 'readModels.shoreList',
   'readModels.searchBeaches',
-  'admin.stats', 'admin.searchUsers', 'admin.userLedger', 'admin.audit',
+  'admin.stats',
 ];
 
 /** Implemented on Postgres (call sites migrated) but not yet on Firestore,
@@ -98,6 +96,23 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'money.cancelWebOrder',
   'money.settleSteamOrder',
   'money.revokePurchase',
+  // Wave 5 merch: the order queue (claim/complete/fail + tick) landed
+  // on merchOrders/{id} + lines subcollection + payment-intent
+  // sentinel. Checkout snapshots beach sand as the print design and
+  // ownBeaches/printDesign return sand/design bytes — those belong in
+  // GCS (registry blobColumns: merch-designs/{printKey}), so the three
+  // byte-carrying commands wait for the blob shape.
+  'merch.createOrder',
+  'merch.ownBeaches',
+  'merch.printDesign',
+  // Wave 5 admin: audit + note suspension landed (adminAudit append
+  // log, users/{id}.notesSuspendedUntil + notes hide). User search is
+  // substring ILIKE over name/email, which has no Firestore form —
+  // waits on the search-parity decision (searchTokens, plan §4.6).
+  // User detail joins purchases + promo/trade-in/inviter ledger
+  // enrichment; waits on the purchases shape (money settle gaps above).
+  'admin.searchUsers',
+  'admin.userDetail',
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;

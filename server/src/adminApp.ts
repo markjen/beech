@@ -236,14 +236,7 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
 
   /** an admin audit line. `detail` must never hold a gift card code. */
   const audit = async (actor: string, action: string, targetType: string, targetId: string, detail: Record<string, unknown>, tx: Db = db) => {
-    await tx.query('INSERT INTO admin_audit (actor, action, target_type, target_id, detail, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [
-      actor,
-      action,
-      targetType,
-      targetId,
-      JSON.stringify(detail),
-      clock(),
-    ]);
+    await createPgStore(tx).admin.audit({ now: clock() }, { actor, action, targetType, targetId, detail });
   };
 
   async function body<T>(c: Context): Promise<T> {
@@ -888,44 +881,7 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
     const q = (c.req.query('q') ?? '').trim().slice(0, 80);
     const limit = Math.min(100, Math.max(1, Number(c.req.query('limit') ?? 50) | 0));
     const offset = Math.min(100000, Math.max(0, Number(c.req.query('offset') ?? 0) | 0));
-    const where: string[] = [];
-    const args: unknown[] = [];
-    if (q) {
-      const code = q.toUpperCase().replace(/[^A-Z0-9]/g, '');
-      args.push(`%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
-      const like = `$${args.length}`;
-      const parts = [`u.name ILIKE ${like}`, `u.email ILIKE ${like}`];
-      if (code.length === 6) {
-        args.push(code);
-        parts.push(`EXISTS (SELECT 1 FROM beach b WHERE b.owner_id = u.id AND b.code = $${args.length})`);
-      }
-      if (UUID.test(q)) {
-        args.push(q);
-        parts.push(`u.id = $${args.length}::uuid`);
-      }
-      where.push(`(${parts.join(' OR ')})`);
-    }
-    args.push(limit + 1, offset);
-    const rows = await db.query<{
-      id: string;
-      name: string;
-      email: string | null;
-      provider: string;
-      credit_cents: number;
-      creator_credit_debt_cents: number;
-      created_at: string;
-      beaches: string;
-      purchases: string;
-    }>(
-      `SELECT u.id, u.name, u.email, u.provider, u.credit_cents, u.creator_credit_debt_cents, u.created_at,
-              (SELECT COUNT(*) FROM beach b WHERE b.owner_id = u.id) AS beaches,
-              (SELECT COUNT(*) FROM purchases p WHERE p.user_id = u.id) AS purchases
-         FROM users u
-        ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-        ORDER BY u.created_at DESC, u.id
-        LIMIT $${args.length - 1} OFFSET $${args.length}`,
-      args,
-    );
+    const rows = await createPgStore(db).admin.searchUsers({ now: clock() }, { query: q, limit, offset });
     return c.json({
       users: rows.slice(0, limit).map((u) => ({
         id: u.id,
@@ -934,8 +890,8 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
         provider: u.provider,
         bucks: centsToBucks(Number(u.credit_cents)),
         debt: centsToBucks(Number(u.creator_credit_debt_cents)),
-        beaches: Number(u.beaches),
-        purchases: Number(u.purchases),
+        beaches: u.beaches,
+        purchases: u.purchases,
         createdAt: Number(u.created_at),
       })),
       more: rows.length > limit,
@@ -945,67 +901,9 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
   api.get('/users/:id', async (c) => {
     const id = c.req.param('id');
     if (!UUID.test(id)) fail(404, 'no such user');
-    const [u] = await db.query<{
-      id: string;
-      name: string;
-      email: string | null;
-      provider: string;
-      credit_cents: number;
-      creator_credit_debt_cents: number;
-      created_at: string;
-    }>('SELECT id, name, email, provider, credit_cents, creator_credit_debt_cents, created_at FROM users WHERE id = $1', [id]);
-    if (!u) fail(404, 'no such user');
-    const [beaches, ledgerRows, purchases] = await Promise.all([
-      db.query<{ id: string; code: string; name: string; home: boolean; on_shore: boolean }>(
-        'SELECT id, code, name, home, on_shore FROM beach WHERE owner_id = $1 ORDER BY home DESC, created_at',
-        [id],
-      ),
-      db.query<{
-        id: string;
-        kind: string;
-        amount_cents: number;
-        ref: string;
-        created_at: string;
-        product_id: string | null;
-        traded: string | null;
-        who: string | null;
-      }>(
-        `SELECT l.id, l.kind, l.amount_cents, l.ref, l.created_at,
-                p.product_id,
-                (SELECT SUM(t.quantity) FROM trade_ins t
-                  WHERE l.kind = 'trade_in' AND t.user_id = l.user_id AND t.item_id = l.ref AND t.created_at = l.created_at) AS traded,
-                u2.name AS who
-           FROM credit_ledger l
-           LEFT JOIN purchases p ON l.kind IN ('pack', 'pack_refund') AND l.ref = 'purchase:' || p.id::text
-           LEFT JOIN users u2 ON l.kind = 'invite_bonus'
-                             AND u2.id::text = substring(l.ref FROM '^invited(?:_by)?:(.*)$')
-          WHERE l.user_id = $1
-          ORDER BY l.created_at DESC, l.id DESC
-          LIMIT 200`,
-        [id],
-      ),
-      db.query<{
-        id: string;
-        store: string;
-        transaction_id: string;
-        product_id: string;
-        environment: string;
-        purchased_at: string;
-        granted_at: string;
-        refunded_at: string | null;
-        promo_code: string | null;
-        bonus_cents: number | null;
-      }>(
-        `SELECT p.id, p.store, p.transaction_id, p.product_id, p.environment, p.purchased_at, p.granted_at, p.refunded_at,
-                a.code AS promo_code, a.bonus_cents
-           FROM purchases p
-           LEFT JOIN promo_uses a ON a.purchase_id = p.id
-          WHERE p.user_id = $1
-          ORDER BY p.granted_at DESC, p.id DESC
-          LIMIT 100`,
-        [id],
-      ),
-    ]);
+    const detail = await createPgStore(db).admin.userDetail({ now: clock() }, { userId: id });
+    if (!detail) fail(404, 'no such user');
+    const u = detail!.user;
     return c.json({
       user: {
         id: u!.id,
@@ -1016,8 +914,8 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
         debt: centsToBucks(Number(u!.creator_credit_debt_cents)),
         createdAt: Number(u!.created_at),
       },
-      beaches: beaches.map((b) => ({ id: b.id, code: b.code, name: b.name, home: b.home, onShore: b.on_shore })),
-      ledger: ledgerRows.map((r) => ({
+      beaches: detail!.beaches.map((b) => ({ id: b.id, code: b.code, name: b.name, home: b.home, onShore: b.on_shore })),
+      ledger: detail!.ledger.map((r) => ({
         id: Number(r.id),
         kind: r.kind,
         bucks: Math.sign(Number(r.amount_cents)) * centsToBucks(Math.abs(Number(r.amount_cents))),
@@ -1025,7 +923,7 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
         ref: r.ref,
         at: Number(r.created_at),
       })),
-      purchases: purchases.map((p) => {
+      purchases: detail!.purchases.map((p) => {
         const prod = storeProductById(p.product_id);
         return {
           id: String(p.id),
@@ -1045,6 +943,7 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
       promos: [],
     });
   });
+
 
   // Make a correction to a user's ledger (+bb adds credit paying off debt
   // first; -bb debits balance with any remainder becoming debt) or issue a
@@ -1238,24 +1137,19 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
     const now = clock();
     const until = now + Number(days) * 86400000;
     const actor = c.get('actor');
-    const hidden = await db.withTransaction(async (tx) => {
-      const u = await tx.query('UPDATE users SET notes_suspended_until = $2 WHERE id = $1 RETURNING id', [id, until]);
-      if (u.length === 0) fail(404, 'no such player');
-      const h = hide === true ? await tx.query('UPDATE notes SET hidden_at = $2 WHERE from_id = $1 AND hidden_at IS NULL RETURNING id', [id, now]) : [];
-      await audit(actor, 'notes.suspend', 'user', id, { days: Number(days), until, hidden: h.length }, tx);
-      return h.length;
-    });
-    return c.json({ id, notesSuspendedUntil: until, hidden });
+    const result = await createPgStore(db).admin.suspendNotes(
+      { now },
+      { userId: id, until, hide: hide === true, actor, days: Number(days) },
+    );
+    if (result === 'not-found') fail(404, 'no such player');
+    return c.json({ id, notesSuspendedUntil: until, hidden: (result as { hidden: number }).hidden });
   });
   api.post('/senders/:id/lift-notes', async (c) => {
     const id = c.req.param('id');
     if (!UUID_PATTERN.test(id)) fail(404, 'no such player');
     const actor = c.get('actor');
-    await db.withTransaction(async (tx) => {
-      const u = await tx.query('UPDATE users SET notes_suspended_until = NULL WHERE id = $1 RETURNING id', [id]);
-      if (u.length === 0) fail(404, 'no such player');
-      await audit(actor, 'notes.lift', 'user', id, {}, tx);
-    });
+    const result = await createPgStore(db).admin.liftNotes({ now: clock() }, { userId: id, actor });
+    if (result === 'not-found') fail(404, 'no such player');
     return c.json({ id, notesSuspendedUntil: null });
   });
 

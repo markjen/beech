@@ -44,15 +44,15 @@
 // (sendBeach load, save lease/probes/epoch/update/exists x6, overBag
 // stored/owned/elsewhere x5, sections tx x5 + sectionCounts x2,
 // pierCounts, inventory, trade-bag lots/uniques x2, liveBeach lease
-// take/give-up x2): 343. When extraction PRs lower the count, lower
-// BASELINE in
-// the same PR.
+// take/give-up x2): 343. Wave 5 (merch + admin) extracted 30
+// (merch queue/tick x21, admin search/detail/audit/suspension x9): 313.
+// When extraction PRs lower the count, lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 343;
+export const BASELINE = 313;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 

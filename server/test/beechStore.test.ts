@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 152 declared - 111
-    // implemented = 41 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 164 declared - 133
+    // implemented = 31 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -216,9 +216,17 @@ describe('BeechStore exemplars (Postgres)', () => {
       'beaches.giveUpLease', 'beaches.leaseState', 'economy.inventory',
       'economy.tradeBag', 'economy.ownedCounts', 'economy.itemsElsewhere',
       'economy.placedShort',
+      'merch.shoreUser', 'merch.ownBeaches', 'merch.createOrder',
+      'merch.markPaid', 'merch.markExpired', 'merch.markRefunded',
+      'merch.orderIdForPaymentIntent', 'merch.order', 'merch.printDesign',
+      'merch.claimForSend', 'merch.orderLines', 'merch.markSent',
+      'merch.markConfirmed', 'merch.markShipped', 'merch.recoverStaleClaims',
+      'merch.unconfirmedSends', 'merch.paidQueue',
+      'admin.searchUsers', 'admin.userDetail', 'admin.audit',
+      'admin.suspendNotes', 'admin.liftNotes',
     ];
-    expect(declared.length).toBe(152);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(41);
+    expect(declared.length).toBe(164);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(31);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -1307,5 +1315,134 @@ describe('BeechStore wave 5 save/editor + inventory reads (Postgres)', () => {
     expect(await store.economy.itemsElsewhere(ctx, { userId: owner, exceptBeachId: beach }))
       .toEqual({ chair: 2, table: 1, pier: 1, 'section-sand': 1 });
     expect(await store.beaches.pierCounts(ctx, { userId: owner })).toEqual({ owned: 2, placed: 1 });
+  });
+});
+
+describe('BeechStore wave 5 merch + admin (Postgres)', () => {
+  const line = {
+    product: 'tee', label: 'M', choice: { size: 'M' }, parts: null,
+    quantity: 1, unitCents: 2000, beachId: null, printKey: null,
+  };
+
+  it('merch queue: checkout, paid once, claim lease, mark, confirm, ship, tick sweep', async () => {
+    const store = createPgStore(db);
+    const id = randomUUID();
+    expect(await store.merch.createOrder(ctx, {
+      id, userId: null, stripeSession: `cs_${id}`, lines: [line],
+      subtotalCents: 2000, shippingCents: 500, email: 'buyer@test',
+    })).toBe('created');
+    const got = await store.merch.order(ctx, { orderId: id });
+    expect(got?.order).toMatchObject({ id, status: 'open', subtotal_cents: 2000 });
+    expect(got?.lines).toHaveLength(1);
+    expect(await store.merch.order(ctx, { orderId: randomUUID() })).toBeNull();
+
+    // Paid only from open/expired with the matching session, once.
+    const paidArgs = {
+      orderId: id, stripeSession: `cs_${id}`, paymentIntent: `pi_${id}`,
+      totalCents: 2500, taxCents: 0, email: null, recipient: { name: 'Buyer' },
+    };
+    expect(await store.merch.markPaid(ctx, { ...paidArgs, stripeSession: 'cs_wrong' })).toBe(false);
+    expect(await store.merch.markPaid(ctx, paidArgs)).toBe(true);
+    expect(await store.merch.markPaid(ctx, paidArgs)).toBe(false);
+    expect(await store.merch.orderIdForPaymentIntent(ctx, { paymentIntent: `pi_${id}` })).toBe(id);
+    expect(await store.merch.paidQueue(ctx)).toContain(id);
+
+    // Claim lease: one claimant, mark must present the claim.
+    const claimToken = randomUUID();
+    const claimed = await store.merch.claimForSend(ctx, { orderId: id, claimToken });
+    expect(claimed).toMatchObject({ id, status: 'sending', claim: claimToken });
+    expect(await store.merch.claimForSend(ctx, { orderId: id, claimToken: randomUUID() })).toBeNull();
+    expect(await store.merch.orderLines(ctx, { orderId: id })).toHaveLength(1);
+    expect(await store.merch.markSent(ctx, { orderId: id, claimToken: randomUUID(), printfulId: 42 })).toBe(false);
+
+    // Stale claim recovers to paid; a fresh claim then completes.
+    expect(await store.merch.recoverStaleClaims(ctx, { staleBefore: ctx.now + 1 })).toContain(id);
+    expect((await store.merch.order(ctx, { orderId: id }))?.order).toMatchObject({ status: 'paid', claim: null });
+    const claim2 = randomUUID();
+    await store.merch.claimForSend(ctx, { orderId: id, claimToken: claim2 });
+    expect(await store.merch.markSent(ctx, { orderId: id, claimToken: claim2, printfulId: 42 })).toBe(true);
+    expect(await store.merch.unconfirmedSends(ctx, { staleBefore: ctx.now + 1 })).toContain(id);
+    await store.merch.markConfirmed(ctx, { orderId: id });
+    expect(await store.merch.unconfirmedSends(ctx, { staleBefore: ctx.now + 1 })).not.toContain(id);
+    await store.merch.markShipped(ctx, { orderId: id, tracking: { carrier: 'UPS', number: '1Z', url: null } });
+    expect((await store.merch.order(ctx, { orderId: id }))?.order.status).toBe('shipped');
+
+    // Refund after sent -> refunded, and only once.
+    expect(await store.merch.markRefunded(ctx, { orderId: id })).toBe('refunded');
+    expect(await store.merch.markRefunded(ctx, { orderId: id })).toBeNull();
+  });
+
+  it('merch checkout with a beach not owned rolls the whole order back; expired/refund-before-sent', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beachId = randomUUID();
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, sand, created_at) VALUES ($1, $2, 'MRCH01', 'Print', true, $3, $4)",
+      [beachId, owner, Buffer.from([1, 2, 3]), ctx.now],
+    );
+    expect((await store.merch.ownBeaches(ctx, { userId: owner })).map((b) => b.id)).toContain(beachId);
+
+    const id = randomUUID();
+    const beachLine = { ...line, beachId, printKey: 'a'.repeat(32) };
+    expect(await store.merch.createOrder(ctx, {
+      id, userId: await seedUser(), stripeSession: `cs_${id}`, lines: [beachLine],
+      subtotalCents: 2000, shippingCents: 0, email: null,
+    })).toBe('beach-not-yours');
+    expect(await store.merch.order(ctx, { orderId: id })).toBeNull();
+
+    expect(await store.merch.createOrder(ctx, {
+      id, userId: owner, stripeSession: `cs_${id}`, lines: [beachLine],
+      subtotalCents: 2000, shippingCents: 0, email: null,
+    })).toBe('created');
+    expect(await store.merch.printDesign(ctx, { printKey: 'a'.repeat(32) })).toMatchObject({ product: 'tee' });
+    await store.merch.markExpired(ctx, { orderId: id, stripeSession: `cs_${id}` });
+    expect((await store.merch.order(ctx, { orderId: id }))?.order.status).toBe('expired');
+    // Expired can still complete (late payment), then refund cancels.
+    expect(await store.merch.markPaid(ctx, {
+      orderId: id, stripeSession: `cs_${id}`, paymentIntent: null,
+      totalCents: 2000, taxCents: null, email: null, recipient: null,
+    })).toBe(true);
+    expect(await store.merch.markRefunded(ctx, { orderId: id })).toBe('canceled');
+  });
+
+  it('merch.shoreUser resolves the session chain and honors expiry', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)',
+      ['merch-sess', user, ctx.now, ctx.now + 10_000]);
+    await db.query('INSERT INTO item_submission_sessions (token_hash, session_hash, expires_at) VALUES ($1, $2, $3)',
+      ['merch-shore', 'merch-sess', ctx.now + 10_000]);
+    expect(await store.merch.shoreUser(ctx, { tokenHash: 'merch-shore' })).toEqual({ id: user, name: 'Store Tester' });
+    expect(await store.merch.shoreUser({ now: ctx.now + 20_000 }, { tokenHash: 'merch-shore' })).toBeNull();
+    expect(await store.merch.shoreUser(ctx, { tokenHash: 'nope' })).toBeNull();
+  });
+
+  it('admin search/detail/audit and note suspension toggle with audit', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    await store.money.credit(ctx, { userId: user, cents: 700, kind: 'pack', ref: 'admin-test' });
+    const found = await store.admin.searchUsers(ctx, { query: user, limit: 10, offset: 0 });
+    expect(found.map((u) => u.id)).toContain(user);
+    const detail = await store.admin.userDetail(ctx, { userId: user });
+    expect(detail?.user).toMatchObject({ id: user, credit_cents: 700 });
+    expect(detail?.ledger[0]).toMatchObject({ kind: 'pack', amount_cents: 700 });
+    expect(await store.admin.userDetail(ctx, { userId: randomUUID() })).toBeNull();
+
+    const other = await seedUser();
+    await db.query('INSERT INTO notes (from_id, to_id, body, created_at) VALUES ($1, $2, $3, $4)',
+      [user, other, 'hello', ctx.now]);
+    const until = ctx.now + 7 * 86_400_000;
+    expect(await store.admin.suspendNotes(ctx, { userId: randomUUID(), until, hide: true, actor: 'admin@test', days: 7 }))
+      .toBe('not-found');
+    expect(await store.admin.suspendNotes(ctx, { userId: user, until, hide: true, actor: 'admin@test', days: 7 }))
+      .toEqual({ hidden: 1 });
+    const [row] = await db.query<{ notes_suspended_until: string }>(
+      'SELECT notes_suspended_until FROM users WHERE id = $1', [user]);
+    expect(Number(row.notes_suspended_until)).toBe(until);
+    expect(await store.admin.liftNotes(ctx, { userId: user, actor: 'admin@test' })).toBe('lifted');
+    expect(await store.admin.liftNotes(ctx, { userId: randomUUID(), actor: 'admin@test' })).toBe('not-found');
+    const audits = await db.query<{ action: string }>(
+      "SELECT action FROM admin_audit WHERE target_id = $1 ORDER BY id", [user]);
+    expect(audits.map((a) => a.action)).toEqual(['notes.suspend', 'notes.lift']);
   });
 });
