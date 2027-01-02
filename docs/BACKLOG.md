@@ -215,14 +215,25 @@ The single list of what's left to do, for the owner and for agents.
   migrations runner is now explicitly ratchet-excluded as offline
   schema tooling: **ratchet 0**. Firestore saga steps (merge +
   delete + fan-out) remain tracked gaps in stubs.ts.
+- [x] **Firestore gaps wave: leaderboard/votes/link/allowance**
+  (2027-01-02): inventory in [FIRESTORE_GAPS.md](FIRESTORE_GAPS.md) —
+  53 Firestore gaps grouped by blocker; closed 8 bounded ones
+  (leaderboard velocity writers + `expireRisingStars` expiry job,
+  vote counter trio, link/unlink neighbor denorms, allowance lots;
+  migrator derived pass + verifier cover the new counters).
+  Remaining 45: saga mechanism (6), inventory-lot grant shape (17),
+  GCS blob shape (10), search/counters/admin reads (12).
+  Caveat: expiry caller wiring pending with shadow/cutover jobs —
+  `expireRisingStars` has no tick caller yet, so recentStars does
+  not self-maintain until that lands.
 - [ ] **Shadow stream enablement** (mechanism + bounded writer
   participation landed dark, migration 62, `server/src/store/shadow.ts`):
   `SHADOW_STREAM` defaults off; gift/trade-in/credit-shop buy/star/
   visit journal through `withShadowCommand` at their app.ts call
   sites only when the flag is explicitly on (snapshot pause answers
   503 retryable). Coverage inventory in
-  `server/src/store/shadowCoverage.ts`: all 262 commands classified
-  5 participating / 122 read-only / 135 gap writers with reasons
+  `server/src/store/shadowCoverage.ts`: all 263 commands classified
+  5 participating / 122 read-only / 136 gap writers with reasons
   (86 not-yet-wired, 12 external-effect, 10 saga, 9 secret-bearing,
   8 blob, 5 composition, 3 read-with-side-effect, 2 dev-only),
   asserted complete in `server/test/shadowWiring.test.ts`; dispatch

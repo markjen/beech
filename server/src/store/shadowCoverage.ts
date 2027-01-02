@@ -1,5 +1,5 @@
 // Shadow writer-participation coverage (plan §7.1, #330): every one of
-// the 262 declared BeechStore commands classified as participating
+// the 263 declared BeechStore commands classified as participating
 // (journaled through withShadowCommand at its serving call site),
 // read-only (no mutation to journal; read-compare is §7.2), or gap
 // (a writer that does not participate yet, with the reason). The
@@ -96,6 +96,7 @@ export const SHADOW_GAP_REASONS: Readonly<Record<string, string>> = {
   'economy.devGrantItem': 'dev-only writer',
   'economy.pullHistory': 'read with write side-effect (trim/ensure/touch)',
   'merch.claimForSend': 'saga/multi-transaction drain (§5)',
+  'readModels.expireRisingStars': 'Firestore-only maintenance job (PG no-op; journal at shadow wiring)',
   'merch.createOrder': 'blob/sand bytes (GCS shape first)',
   'merch.markConfirmed': 'external provider effect outside tx',
   'merch.markPaid': 'external provider effect outside tx',

@@ -1374,7 +1374,8 @@ the entity; reconciler-verified.
 `merchOrders(status,createdAt)`, `merchOrders(status,claimedAt)`,
 `merchOrders(userId,createdAt desc)`,
 `pushSubscriptions(userId,createdAt desc)`, `pushSubscriptions(sessionHash)`,
-CG `inbox(pushedAt,kind)`, CG `starFirst(active,at)`, CG `ratings(raterId)`,
+CG `inbox(pushedAt,kind)`, CG `starFirst(active,at)`,
+CG `starFirst(velocityCounted,at)` (expireRisingStars), CG `ratings(raterId)`,
 CG `copies(copierId)`, CG `votes(userId)`, CG `comments(userId)`,
 subcollection `inbox(seq desc)`, `pulls(pool,createdAt)`,
 `castleDesigns(updatedAt desc,name)`. Generated from query inventory;

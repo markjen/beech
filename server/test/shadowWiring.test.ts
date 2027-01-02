@@ -1,5 +1,5 @@
 // Shadow writer participation (plan §7.1, #330): coverage inventory
-// completeness over all 262 commands, dispatch table routing, the
+// completeness over all 263 commands, dispatch table routing, the
 // bounded first set journaling through the real serving routes when
 // SHADOW_STREAM is on, dark-by-default, snapshot-pause 503, and a
 // synthetic counter-contention measurement.
@@ -53,14 +53,14 @@ describe('shadow coverage inventory', () => {
       }
       for (const m of block.matchAll(/^ {2}(\w+)\(/gm)) declared.push(`${area}.${m[1]}`);
     }
-    expect(declared.length).toBe(262);
+    expect(declared.length).toBe(263);
     const counts = { participating: 0, 'read-only': 0, gap: 0 };
     for (const cmd of declared) {
       const cov = shadowCoverage(cmd);
       counts[cov.status]++;
       if (cov.status === 'gap') expect(cov.reason.length, cmd).toBeGreaterThan(0);
     }
-    expect(counts).toEqual({ participating: 5, 'read-only': 122, gap: 135 });
+    expect(counts).toEqual({ participating: 5, 'read-only': 122, gap: 136 });
     // No stale entries: every classified name is a declared command,
     // and participating/read-only never overlap.
     for (const cmd of [...SHADOW_PARTICIPATING_COMMANDS, ...SHADOW_READ_ONLY_COMMANDS,

@@ -55,8 +55,9 @@
 // (gameplay) adds the pets aggregate (beach pet/bond/feed/adopt/
 // stow/place/bag/visitor-feed/snack toss + return, treat
 // consume/grant — pgPets.ts + firestorePets.ts) and
-// readModels.leaderboard on Postgres (its Firestore form waits on
-// the event-driven velocity writers + expiry job, stubs.ts); wave 7
+// readModels.leaderboard (Firestore velocity writers + expiry job
+// landed in the gaps wave, with vote counter, link/unlink denorms,
+// allowance); wave 7
 // (push + live + shore) adds subscribe/unsubscribe, notify prefs,
 // the claim/recheck/complete claim-token steps + tick candidates,
 // live-sim catch-up/here/viewed/status, and shore lists/search/
@@ -564,8 +565,9 @@ export interface Beaches {
       'already' = already neighbors (either side); 'taken' = a side was
       taken in the meantime (unique violation). Write-set bound: 2 neighbor
       rows + request deletions (bounded by requests naming these two
-      beaches/sides; the Firestore form waits on that cleanup shape,
-      stubs.ts). Reads: 2 beach locks + paired check. */
+      beaches/sides; Firestore deletes <=498 in the link tx and drains
+      any remainder in <=499 batches after commit, ambient composition
+      over the cap throws retryable). Reads: 2 beach locks + paired check. */
   linkNeighbors(ctx: CommandContext, a: { a: BeachId; side: Side; b: BeachId }): Promise<'linked' | 'already' | 'taken'>;
   /** Star incl. star_first + folded owner inbox row, one statement;
       re-star is a no-op and never re-notifies (fold only on first-ever
@@ -743,9 +745,8 @@ export interface Beaches {
   declineNeighborRequest(ctx: CommandContext, a: { fromBeach: BeachId; toBeach: BeachId }): Promise<void>;
   /** Move away: delete both ends of the link on `side` + take back
       my request for that side. Write-set bound (PG): <=2 neighbor
-      rows + <=1 request. Firestore form waits with linkNeighbors
-      on the denorm/slot/stretch maintenance landing together
-      (stubs.ts). */
+      rows + <=1 request. Firestore clears both neighbor denorms +
+      stretchEndEligible in the same tx. */
   unlinkNeighbor(ctx: CommandContext, a: { beachId: BeachId; side: Side }): Promise<void>;
   /** Rotate a beach's shore code (caller minted the candidate and
       retries collisions, as today — a taken code throws). When the
@@ -1821,10 +1822,8 @@ export interface ReadModels {
       aggregate verbatim today; the Firestore form reads maintained
       beaches/{id}.{stars,recentStars,velocity,velocityAt} counters —
       star/unstar maintain them in-tx on star changes and a bounded
-      expiry job removes stars crossing the 7-day window, decay
-      applied at display from velocityAt. Those writers do not exist
-      yet, so the Firestore form is a tracked gap (stubs.ts) rather
-      than a read of unmaintained counters. 0 writes. */
+      expiry job (expireRisingStars) removes stars crossing the 7-day
+      window, decay applied at display from velocityAt. 0 writes. */
   leaderboard(ctx: CommandContext, a: { board: 'all' | 'rising'; limit: number; viewerId: UserId }): Promise<LeaderboardEntry[]>;
   /** Walk up to count beaches each way from `from` (nearest first,
       alternating sides): linked neighbors, then past a stretch's end
@@ -1886,19 +1885,27 @@ export interface ReadModels {
       (guide catalog), itemId -> finder name. 0 writes. */
   uniqueFinders(ctx: CommandContext): Promise<Record<string, string>>;
   /** Item vote totals for the catalog. 0 writes; PG aggregates item_votes,
-      Firestore form is a maintained counter (not yet shaped, stubs.ts). */
+      Firestore reads items/{id}.voteCount (toggleVote maintains it). */
   voteCounts(ctx: CommandContext): Promise<Record<string, number>>;
   /** One item's vote total. 0 writes; PG counts item_votes, Firestore
-      form is items/{id}.voteCount once its writer lands (stubs.ts). */
+      form is items/{id}.voteCount, maintained by toggleVote. */
   voteCount(ctx: CommandContext, a: { itemId: string }): Promise<number>;
   /** Whether this user voted for the item. 0 writes; Firestore point
       read items/{id}/votes/{userId}. */
   myVote(ctx: CommandContext, a: { itemId: string; userId: UserId }): Promise<boolean>;
   /** Toggle one user's vote; returns voted-after. Write-set bound:
-      ≤1 vote row. Concurrent toggles collapse on Postgres today;
-      Firestore would serialize them — D12 undecided, so the Firestore
-      form waits (stubs.ts). */
+      ≤1 vote row (+ Firestore voteCount counter, same tx). Concurrent
+      toggles collapse on Postgres today; Firestore serializes them
+      (each toggle flips) — D12: the serialized form is implemented
+      behind the dark backend, cutover decision still Mark's. */
   toggleVote(ctx: CommandContext, a: { itemId: string; userId: UserId }): Promise<boolean>;
+  /** Bounded expiry job for the rising board: remove velocity/recent
+      contributions of active first-stars that crossed the 7-day window
+      (Firestore beaches/{id}.{recentStars,velocity} counters; Postgres
+      aggregates at read time, so its form is a no-op returning 0).
+      Returns stars expired this run; call until it returns < limit.
+      Write-set bound: <= limit starFirst docs + their beach docs. */
+  expireRisingStars(ctx: CommandContext, a: { limit: number }): Promise<number>;
 }
 
 /** Admin user-search row, snake_case mirroring Postgres; beaches/
@@ -2108,9 +2115,8 @@ export interface AdminQueries {
       Write-set bound: 1 beach + <=1 user + code sentinels. */
   setBeachCode(ctx: CommandContext, a: { beachId: BeachId; code: string; home: boolean; ownerId: UserId }): Promise<void>;
   /** Part two neighbors (both link ends); false = no neighbor on
-      that side. Firestore form waits on the neighbor denorm +
-      neighborSlots shape landing with linkNeighbors (stubs.ts).
-      Write-set bound: <=2 link rows/docs. */
+      that side. Firestore clears both neighbor denorms +
+      stretchEndEligible in the same tx. Write-set bound: <=2 docs. */
   unlinkBeach(ctx: CommandContext, a: { beachId: BeachId; side: 'left' | 'right' }): Promise<boolean>;
   /** A beach's raw sand bytes for the clear flow's inspect step;
       null = no such beach. Bytes live in beaches/{id}/sand/current

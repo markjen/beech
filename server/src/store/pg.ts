@@ -506,6 +506,8 @@ export function createPgStore(db: Db): BeechStore {
       publicAnchor: () => pgPublicAnchor(db),
       beachRating: (_ctx: CommandContext, a: { beachId: string; raterId?: string }) => pgBeachRating(db, a),
       leaderboard: (ctx: CommandContext, a: Parameters<BeechStore['readModels']['leaderboard']>[1]) => pgLeaderboard(db, ctx, a),
+      // Postgres aggregates velocity at read time; nothing to expire.
+      expireRisingStars: async () => 0,
     } as unknown as BeechStore['readModels'],
     admin: { ...pgAdmin(db), deleteBeach: (ctx, a) => pgDeleteBeach(db)(ctx, a), sendSystemMessage: (ctx, a) => pgSendSystemMessage(db)(ctx, a) },
     // One Postgres transaction; nested transact joins it (db.withTransaction

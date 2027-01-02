@@ -157,9 +157,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 262 declared -
-    // 262 implemented = 0 tracked (§5.4 deletion/system-message sagas
-    // landed last: deleteAccount/deleteBeach/sendSystemMessage);
+    // declared-but-untracked command fails this test. 263 declared -
+    // 263 implemented = 0 tracked (gaps wave added expireRisingStars);
     // update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
@@ -234,7 +233,7 @@ describe('BeechStore exemplars (Postgres)', () => {
       'pets.updateBeachAppearance', 'pets.updateBagAppearance',
       'pets.setHome', 'pets.recentFeeders', 'pets.hasVisitorFedToday',
       'pets.countConsumable', 'pets.consumeItem', 'pets.grantBonusTreat',
-      'readModels.leaderboard',
+      'readModels.leaderboard', 'readModels.expireRisingStars',
       'comms.subscribePush', 'comms.unsubscribePush', 'comms.notifyPrefs',
       'comms.setNotifyPrefs', 'comms.claimPush', 'comms.recheckPush',
       'comms.completePush', 'comms.pushCandidates',
@@ -279,7 +278,7 @@ describe('BeechStore exemplars (Postgres)', () => {
       'economy.devGrantItem', 'economy.ownedTotals',
       'accounts.deleteAccount', 'admin.deleteBeach', 'admin.sendSystemMessage',
     ];
-    expect(declared.length).toBe(262);
+    expect(declared.length).toBe(263);
     expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(0);    expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );

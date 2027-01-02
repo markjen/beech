@@ -166,7 +166,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'star_first',
     target: 'users/{id}/starFirst/{beachId}',
     docPath: (r) => `users/${str(r, 'user_id')}/starFirst/${str(r, 'beach_id')}`,
-    notes: 'shape commitment (wave 7 shore): {at, active}; active mirrors favorite existence (star/unstar maintain it) — shore scoring scans CG starFirst(active) and subtracts the owner self-star in app',
+    notes: 'shape commitment: {at, active, velocityCounted}; active mirrors favorite existence, velocityCounted = active non-owner star inside rising window at migration (derived pass stamps it; star/unstar/expireRisingStars maintain it) — shore scoring scans CG starFirst(active)',
   }),
   M({
     table: 'ratings',
@@ -444,6 +444,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'item_votes',
     target: 'items/{itemId}/votes/{userId}',
     docPath: (r) => `items/${str(r, 'item_id')}/votes/${str(r, 'user_id')}`,
+    notes: 'derived pass stamps items/{itemId}.voteCount (toggleVote maintains it)',
   }),
   M({
     table: 'item_comments',
