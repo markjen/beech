@@ -188,11 +188,18 @@ export async function claimCreditPurchase(
        RETURNING id, item_id
      ), creator AS (
        -- ids preallocated so royalty_ref can be stamped in the same insert
-       -- (a CTE update cannot see rows its own statement inserted)
+       -- (a CTE update cannot see rows its own statement inserted).
+       -- WITH ORDINALITY + ORDER BY ord (OFFSET 0 keeps the subquery from
+       -- being flattened) makes nextval run in grant order, so ids ascend
+       -- with the caller's per-unit royalty pairing; unnest output order
+       -- alone does not guarantee evaluation order.
        INSERT INTO inventory (id, user_id, item_id, quantity, source, acquired_at, purchase_id, unit_cents, royalty_ref)
        SELECT g.id, $1, g.item, g.qty, 'shop', $3, NULL, g.unit, 'credit:' || g.id
-         FROM paid, (SELECT *, nextval('inventory_id_seq') AS id
-                       FROM unnest($5::text[], $6::int[], $7::int[], $8::bool[]) AS u(item, qty, unit, mergeable)) g
+         FROM paid, (SELECT u.item, u.qty, u.unit, u.mergeable, nextval('inventory_id_seq') AS id
+                       FROM unnest($5::text[], $6::int[], $7::int[], $8::bool[])
+                         WITH ORDINALITY AS u(item, qty, unit, mergeable, ord)
+                      ORDER BY u.ord
+                      OFFSET 0) g
         WHERE NOT g.mergeable
        RETURNING id, item_id
      )

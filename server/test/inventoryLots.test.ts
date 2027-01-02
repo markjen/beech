@@ -163,6 +163,62 @@ describe('inventory lots', () => {
       expect(rows.filter((r) => r.item_id === item).reduce((s, r) => s + Number(r.quantity), 0)).toBe(qty);
   });
 
+  it('reviving a lot spent to zero resets acquired_at, so re-granted units sort as new', async () => {
+    const u = await signIn('lot-revive');
+    await db.query('UPDATE users SET credit_cents = 100000 WHERE id = $1', [u.user.id]);
+    const buy = (qty: number, unit: number, now: number) =>
+      claimCreditPurchase(db, {
+        userId: u.user.id, productId: 'test', finalCents: qty * unit,
+        items: ['parasol'], quantities: [qty], unitCents: [unit], mergeable: [true], now,
+      });
+    await buy(2, 50, 1000); // the lot that will be spent to zero
+    await buy(1, 80, 3000); // a different-provenance lot, acquired between
+    await db.query("UPDATE inventory SET quantity = 0 WHERE user_id = $1 AND item_id = 'parasol' AND unit_cents = 50", [u.user.id]);
+    await buy(2, 50, 5000); // re-grant revives the zero lot
+    const rows = await db.query<{ quantity: number; unit_cents: number; acquired_at: string }>(
+      "SELECT quantity, unit_cents, acquired_at FROM inventory WHERE user_id = $1 AND item_id = 'parasol' ORDER BY unit_cents",
+      [u.user.id],
+    );
+    expect(rows.map((r) => [Number(r.unit_cents), Number(r.quantity), Number(r.acquired_at)])).toEqual([
+      [50, 2, 5000], // revived at the re-grant time, not the original 1000
+      [80, 1, 3000],
+    ]);
+    // trade-in is newest-first: both revived 50c units go before the 80c lot.
+    // With the stale 1000 timestamp the 80c unit would trade first (130c).
+    const before = await creditOf(u.user.id);
+    const r = await tradeIn(u.token, { item: 'parasol', quantity: 2 });
+    expect(r.status).toBe(200);
+    expect(await creditOf(u.user.id)).toBe(before + 100);
+    const after = await lotsOf(u.user.id, 'parasol');
+    expect(after.map((x) => [Number(x.unit_cents), Number(x.quantity)]).sort()).toEqual([
+      [50, 0],
+      [80, 1],
+    ]);
+  });
+
+  it('creator row ids ascend in grant order, so per-unit royalty pairing holds', async () => {
+    const u = await signIn('lot-creator-order');
+    await db.query('UPDATE users SET credit_cents = 100000 WHERE id = $1', [u.user.id]);
+    // creator units of one item with distinct per-unit values (shareOut
+    // remainders), interleaved with a mergeable row: the caller pairs the
+    // k-th returned creator row with the k-th unit's paid value, so ids
+    // must ascend in grant order and unit values must stay paired.
+    const granted = await claimCreditPurchase(db, {
+      userId: u.user.id, productId: 'test', finalCents: 111 + 50 + 222 + 333,
+      items: ['hammock', 'parasol', 'hammock', 'hammock'],
+      quantities: [1, 1, 1, 1],
+      unitCents: [111, 50, 222, 333],
+      mergeable: [false, true, false, false],
+      now: Date.now(),
+    });
+    const own = granted.filter((g) => g.item_id === 'hammock');
+    expect(own).toHaveLength(3);
+    const rows = await lotsOf(u.user.id, 'hammock'); // ORDER BY id
+    expect(rows.map((h) => String(h.id))).toEqual(own.map((g) => g.id));
+    expect(rows.map((h) => Number(h.unit_cents))).toEqual([111, 222, 333]);
+    expect(rows.map((h) => h.royalty_ref)).toEqual(rows.map((h) => `credit:${h.id}`));
+  });
+
   it('worst-case trade-in row writes: 2,000 unconsolidated vs 40 as lots (20 lines x 50)', async () => {
     const items = CATALOG_ITEMS.map((i) => i.id).filter((id) => tradeable(id) && id !== 'beach').slice(0, 20);
     expect(items).toHaveLength(20);

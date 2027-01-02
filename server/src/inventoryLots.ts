@@ -24,6 +24,8 @@
 //
 // A consolidated lot keeps the earliest acquired_at: merged units trade in
 // (newest-first) and gift out (oldest-first) as if acquired with the lot.
+// Exception: reviving a lot spent to zero resets acquired_at to the new
+// grant — none of the old units remain, so the lot must not sort as old.
 // Unit value, purchase, expiry, source, and royalty ref are identical by
 // construction, so trade-in value and refund clawback per purchase are
 // exact; only ordering against *other* lots can shift.
@@ -32,4 +34,4 @@
 export const LOT_PREDICATE = `item_id <> 'nautilus' AND royalty_ref IS NULL AND (source IN ('pull', 'reward', 'event') OR (source = 'shop' AND purchase_id IS NULL AND unit_cents IS NOT NULL))`;
 
 /** Append to a grant INSERT INTO inventory ... to merge into an identical lot. */
-export const LOT_UPSERT = `ON CONFLICT (user_id, item_id, source, (COALESCE(expires_at, -1)), (COALESCE(purchase_id, -1)), (COALESCE(unit_cents, -1)), (COALESCE(royalty_ref, ''))) WHERE ${LOT_PREDICATE} DO UPDATE SET quantity = inventory.quantity + EXCLUDED.quantity`;
+export const LOT_UPSERT = `ON CONFLICT (user_id, item_id, source, (COALESCE(expires_at, -1)), (COALESCE(purchase_id, -1)), (COALESCE(unit_cents, -1)), (COALESCE(royalty_ref, ''))) WHERE ${LOT_PREDICATE} DO UPDATE SET quantity = inventory.quantity + EXCLUDED.quantity, acquired_at = CASE WHEN inventory.quantity = 0 THEN EXCLUDED.acquired_at ELSE inventory.acquired_at END`;
