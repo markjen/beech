@@ -11,7 +11,7 @@ import { createPgStore } from '../src/store/pg.js';
 import {
   applyShadowCommands, canonicalize, compareShadowRead, createFirestoreShadowTarget,
   establishSnapshotBoundary, newShadowCounters, parseShadowStream, readShadowCommands,
-  resumeShadowWriters, shadowDigest, shadowStreamState, withShadowCommand,
+  resumeShadowWriters, seedShadowProgress, shadowDigest, shadowStreamState, withShadowCommand,
   ShadowPausedError, type ShadowJournalRow, type ShadowTarget,
 } from '../src/store/shadow.js';
 import { openTestDb } from './testDb.js';
@@ -82,6 +82,45 @@ describe('shadow stream flag + canonicalization', () => {
     expect(blob.len).toBe(4);
     expect(blob.sha256).toHaveLength(64);
     expect(shadowDigest({ a: 1, b: 2 })).toBe(shadowDigest({ b: 2, a: 1 }));
+  });
+
+  it('redaction covers bearer-like fields; hashes and bare code survive', () => {
+    const out = canonicalize({
+      deviceToken: 'a', sessionToken: 'b', token: 'c', apiKey: 'd',
+      authorization: 'e', cookie: 'f', linkCode: 'g', verificationCode: 'h',
+      giftCardCode: 'i', otp: 'j', endpoint: 'https://push.example/x',
+      p256dh: 'k', auth: 'l', password: 'm',
+      // Replay needs these and they are not secret: hashes minted at the
+      // command boundary, public beach/promo code, author-ish names.
+      tokenHash: 'th', codeHash: 'ch', sessionHash: 'sh', code: 'ABC123',
+      authorId: 'u1', footprint: 'sand',
+    }) as Record<string, unknown>;
+    for (const k of ['deviceToken', 'sessionToken', 'token', 'apiKey', 'authorization',
+      'cookie', 'linkCode', 'verificationCode', 'giftCardCode', 'otp', 'endpoint',
+      'p256dh', 'auth', 'password']) {
+      expect(out[k], k).toBe('[redacted]');
+    }
+    expect(out).toMatchObject({
+      tokenHash: 'th', codeHash: 'ch', sessionHash: 'sh', code: 'ABC123',
+      authorId: 'u1', footprint: 'sand',
+    });
+  });
+
+  it('canonicalize tags Date/Map/Set/non-finite instead of collapsing', () => {
+    const d = new Date('2027-01-01T00:00:00.000Z');
+    expect(canonicalize({ at: d })).toEqual({ at: { $date: '2027-01-01T00:00:00.000Z' } });
+    // Distinct values must not share a digest ({} / null collapse).
+    expect(shadowDigest({ at: d })).not.toBe(shadowDigest({ at: {} }));
+    expect(shadowDigest({ at: d })).not.toBe(shadowDigest({ at: d.toISOString() }));
+    expect(shadowDigest(new Map([['a', 1]]))).not.toBe(shadowDigest({}));
+    expect(shadowDigest(new Map([['a', 1], ['b', 2]])))
+      .toBe(shadowDigest(new Map([['b', 2], ['a', 1]]))); // order-insensitive
+    expect(shadowDigest(new Set([1, 2]))).toBe(shadowDigest(new Set([2, 1])));
+    expect(shadowDigest(new Set([1]))).not.toBe(shadowDigest([1]));
+    expect(shadowDigest({ n: NaN })).not.toBe(shadowDigest({ n: null }));
+    expect(shadowDigest({ n: Infinity })).not.toBe(shadowDigest({ n: -Infinity }));
+    expect(() => canonicalize(new Date('junk'))).toThrow(TypeError);
+    expect(() => canonicalize({ f: () => 1 })).toThrow(TypeError);
   });
 });
 
@@ -285,6 +324,53 @@ describe('shadow applier (target)', () => {
     expect(counters.failed).toBe(1);
   });
 
+  it('counters count settled outcomes once, not tx-callback runs', async () => {
+    // Firestore may retry the transaction callback; a commit failure
+    // after the callback returns must not count as applied either.
+    let progress = 0;
+    const receipts = new Set<number>();
+    const mkTx = () => ({
+      progress: async () => progress,
+      hasReceipt: async (seq: number) => receipts.has(seq),
+      dispatch: async () => ({ result: 'ok' }),
+      commitReceipt: async (seq: number) => { receipts.add(seq); progress = seq; },
+    });
+    const retrying: ShadowTarget = {
+      progress: async () => progress,
+      transact: async (fn) => {
+        await fn(mkTx() as never); // first attempt: rolled back by retry
+        progress = 0; receipts.clear();
+        return fn(mkTx() as never);
+      },
+    };
+    const counters = newShadowCounters();
+    const out = await applyShadowCommands(retrying, [row(1, 'test.a', {}, 'ok')], counters);
+    expect(out[0].status).toBe('applied');
+    expect(counters.applied).toBe(1); // not 2 for two callback runs
+
+    progress = 0; receipts.clear();
+    const commitFails: ShadowTarget = {
+      progress: async () => progress,
+      transact: async (fn) => {
+        await fn(mkTx() as never);
+        throw new Error('commit failed'); // nothing landed
+      },
+    };
+    const out2 = await applyShadowCommands(commitFails, [row(1, 'test.a', {}, 'ok')], counters);
+    expect(out2[0].status).toBe('failed');
+    expect(counters).toMatchObject({ applied: 1, failed: 1 });
+  });
+
+  it('seedProgress is monotonic: regression refused, same seq idempotent', async () => {
+    const target = new FakeTarget(async () => ({ result: 'ok' }));
+    await seedShadowProgress(target, 40);
+    await seedShadowProgress(target, 40); // restart re-seed: no-op
+    await expect(seedShadowProgress(target, 39)).rejects.toThrow(/regresses/);
+    expect(await target.progress()).toBe(40);
+    await seedShadowProgress(target, 41);
+    expect(await target.progress()).toBe(41);
+  });
+
   it('Firestore adapter: receipt + progress + mutation commit atomically', async () => {
     // Minimal fake of the Firestore surface the adapter uses, with
     // reads-before-writes enforcement and rollback on throw.
@@ -323,6 +409,11 @@ describe('shadow applier (target)', () => {
     expect(docs.get('shadowMeta/stream')).toEqual({ appliedSeq: 1 });
     expect(docs.has('shadowReceipts/000000000001')).toBe(true);
     expect((await applyShadowCommands(target, rows, counters))[0].status).toBe('already-applied');
+    // Adapter seed guard holds inside its transaction too: progress is
+    // 1, seeding 0 must refuse rather than regress the live target.
+    await expect(target.seedProgress(0)).rejects.toThrow(/regresses/);
+    expect(docs.get('shadowMeta/stream')).toEqual({ appliedSeq: 1 });
+    await target.seedProgress(1); // same seq: idempotent
   });
 });
 

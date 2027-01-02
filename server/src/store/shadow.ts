@@ -64,11 +64,29 @@ export class ShadowPausedError extends Error {
 
 // --- Canonicalization + digests (plan §7.3) ---------------------------
 
-const SECRET_KEY = /(refresh_?token|access_?token|password|secret|private_?key)/i;
+// Secret-named fields are redacted before journaling — the journal is
+// replayed to the shadow target, so anything bearer-like must not land
+// in it. Deliberate exceptions, needed for replay and not secret:
+// *Hash fields (tokenHash/codeHash/sessionHash — already hashed at the
+// command boundary) and a bare `code` (beach/neighbor/promo identifier;
+// secret codes reach commands as codeHash, and raw qualified forms —
+// linkCode, verificationCode, giftCardCode, otp — are redacted).
+const SECRET_KEY = new RegExp([
+  'token(?!_?hash)', // deviceToken/sessionToken/refreshToken/bare token
+  'password', 'secret', 'private_?key', 'api_?key', 'authorization',
+  'cookie', 'credential', 'bearer',
+  '(link|verification|auth|gift_?card|redeem|one_?time)_?code',
+  '(^|[^a-z])otp([^a-z]|$)', 'otp_?code',
+  'endpoint', 'p256dh', '(^|_)auth(_|$)', 'auth$', // web-push subscription secrets
+].join('|'), 'i');
 
 /** Canonical form for journaling/digests: sorted keys, bigint -> number
-    when safe else string, Buffer/Uint8Array -> {len, sha256}, undefined
-    object fields dropped, secret-named fields redacted. */
+    when safe else string, Buffer/Uint8Array -> {len, sha256}, Date/Map/
+    Set/non-finite numbers -> tagged forms (never collapsed to {}/null,
+    which would collide distinct values), undefined object fields
+    dropped, secret-named fields redacted. Functions/symbols and invalid
+    Dates throw: they have no faithful canonical form, and silently
+    digesting them as absent would mask divergence. */
 export function canonicalize(value: unknown): unknown {
   if (value === null || value === undefined) return null;
   if (typeof value === 'bigint') {
@@ -76,10 +94,34 @@ export function canonicalize(value: unknown): unknown {
       ? Number(value)
       : value.toString();
   }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    return { $number: String(value) }; // NaN / Infinity / -Infinity
+  }
+  if (typeof value === 'function' || typeof value === 'symbol') {
+    throw new TypeError(`shadow canonicalize: ${typeof value} has no canonical form`);
+  }
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new TypeError('shadow canonicalize: invalid Date has no canonical form');
+    }
+    return { $date: value.toISOString() };
+  }
   if (value instanceof Uint8Array) {
     return { len: value.length, sha256: createHash('sha256').update(value).digest('hex') };
   }
   if (Array.isArray(value)) return value.map(canonicalize);
+  if (value instanceof Map) {
+    const entries = [...value.entries()].map(
+      ([k, v]) => [canonicalize(k), canonicalize(v)] as const,
+    );
+    entries.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    return { $map: entries };
+  }
+  if (value instanceof Set) {
+    const items = [...value.values()].map(canonicalize);
+    items.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    return { $set: items };
+  }
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
@@ -169,6 +211,19 @@ export async function shadowStreamState(db: Db): Promise<ShadowStreamState> {
  * runs, seq assigned + journal row inserted in the same transaction.
  * `fn` receives the tx-bound Db; build the PG store over it as usual.
  * Result/effects/postState extractors default to identity/[]/none.
+ *
+ * PRECONDITION (enabled): call at the OUTERMOST transaction level, on
+ * a Db that is not already transaction-bound and holds no locks yet.
+ * Nested withTransaction joins the ambient transaction, so calling
+ * this inside one would take the counter lock after whatever locks the
+ * outer transaction already holds — breaking the counter-first global
+ * lock order (a participating command holding the counter and waiting
+ * on a user row vs. this caller holding the user row and waiting on
+ * the counter is a deadlock cycle) and letting the outer transaction
+ * commit work the journal seq does not cover. Inside `fn`, nested
+ * withTransaction joining this transaction is fine: the counter lock
+ * is already first. establishSnapshotBoundary/resumeShadowWriters
+ * carry the same outermost precondition.
  */
 export async function withShadowCommand<T>(
   db: Db,
@@ -340,18 +395,19 @@ export async function applyShadowCommands(
   for (const row of [...rows].sort((a, b) => a.seq - b.seq)) {
     let outcome: ShadowApplyOutcome;
     try {
+      // Counters increment from the settled outcome below, never inside
+      // the transaction callback: Firestore may retry the callback, and
+      // a commit failure after the callback returns must not count an
+      // application that never landed.
       outcome = await target.transact(async (tx) => {
         const progress = await tx.progress();
         if (row.seq <= progress) {
           if (await tx.hasReceipt(row.seq)) {
-            counters.alreadyApplied++;
             return { status: 'already-applied', seq: row.seq } as const;
           }
-          counters.divergences++;
           throw new ShadowDivergenceError(row.seq, ['receipt-missing-below-progress']);
         }
         if (row.seq !== progress + 1) {
-          counters.missingPredecessor++;
           return { status: 'missing-predecessor', seq: row.seq, expected: progress + 1 } as const;
         }
         const { result, effects, postState } = await tx.dispatch(row);
@@ -362,7 +418,6 @@ export async function applyShadowCommands(
           fields.push('postState');
         }
         if (fields.length) {
-          counters.divergences++;
           // Throw: mutation + receipt roll back together, replay stops.
           throw new ShadowDivergenceError(row.seq, fields);
         }
@@ -372,11 +427,11 @@ export async function applyShadowCommands(
           resultDigest: row.resultDigest,
           appliedAt: row.ctx.now,
         });
-        counters.applied++;
         return { status: 'applied', seq: row.seq } as const;
       });
     } catch (e) {
       if (e instanceof ShadowDivergenceError) {
+        counters.divergences++;
         outcomes.push({ status: 'divergence', seq: row.seq, fields: e.fields });
       } else {
         counters.failed++;
@@ -388,17 +443,33 @@ export async function applyShadowCommands(
       }
       break; // failed predecessor: never skip ahead
     }
+    if (outcome.status === 'applied') counters.applied++;
+    else if (outcome.status === 'already-applied') counters.alreadyApplied++;
+    else if (outcome.status === 'missing-predecessor') counters.missingPredecessor++;
     outcomes.push(outcome);
     if (outcome.status === 'missing-predecessor') break;
   }
   return outcomes;
 }
 
-/** Seed target progress at a snapshot boundary (backfill complete). */
+/**
+ * Seed target progress at a snapshot boundary (backfill complete).
+ * Monotonic: seeding below the target's current progress is refused —
+ * it would regress a live target and re-apply (or, past receipts, skip)
+ * commands. Seeding the same seq is an idempotent no-op (restart
+ * after seeding). The Firestore adapter re-checks inside its seed
+ * transaction, so the guard holds against a concurrent applier too.
+ */
 export async function seedShadowProgress(
   target: ShadowTarget & { seedProgress(seq: number): Promise<void> },
   boundarySeq: number,
 ): Promise<void> {
+  const current = await target.progress();
+  if (boundarySeq < current) {
+    throw new Error(
+      `shadow seedProgress ${boundarySeq} regresses target progress ${current}; refusing`,
+    );
+  }
   await target.seedProgress(boundarySeq);
 }
 
@@ -482,7 +553,21 @@ export function createFirestoreShadowTarget(
       return Number(snap.data()?.appliedSeq ?? 0);
     },
     async seedProgress(seq: number) {
-      await progressRef().set({ appliedSeq: seq });
+      // Monotonic guard inside the transaction (read before write), so
+      // a seed racing a live applier cannot regress or skip progress.
+      await firestore.runTransaction(async (ftx: never) => {
+        const tx = ftx as unknown as {
+          get(ref: unknown): Promise<{ exists: boolean; data(): Record<string, unknown> | undefined }>;
+          set(ref: unknown, data: Record<string, unknown>): void;
+        };
+        const current = Number((await tx.get(progressRef())).data()?.appliedSeq ?? 0);
+        if (seq < current) {
+          throw new Error(
+            `shadow seedProgress ${seq} regresses target progress ${current}; refusing`,
+          );
+        }
+        tx.set(progressRef(), { appliedSeq: seq });
+      });
     },
     transact<T>(fn: (tx: ShadowApplyTx) => Promise<T>): Promise<T> {
       return firestore.runTransaction(async (ftx: never) => {
