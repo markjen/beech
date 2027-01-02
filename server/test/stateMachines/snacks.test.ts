@@ -1,7 +1,8 @@
 // Beach snacks and pets against specs/tla/Snacks.tla (docs/STATE_MACHINES.md).
 // Fast: the real server in-process on PGlite, no rendering.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BEFRIEND_FEED_THRESHOLD, PET_CRAB_ITEM_ID, SNACK_OUT_MS, TREAT_ITEM_ID, countTreats } from '../../src/animals.js';
+import { BEFRIEND_FEED_THRESHOLD, PET_CRAB_ITEM_ID, SNACK_OUT_MS, TREAT_ITEM_ID } from '../../src/animals.js';
+import { createPgStore } from '../../src/store/pg.js';
 import { rng, startServer, type Server } from './harness.js';
 import { SnacksModel, type Player } from './snacksModel.js';
 
@@ -46,8 +47,8 @@ async function observe(p: Players) {
     [p.owner.id, PET_CRAB_ITEM_ID],
   );
   return {
-    owner: await countTreats(s.db, p.owner.id, now),
-    visitor: await countTreats(s.db, p.visitor.id, now),
+    owner: await createPgStore(s.db).pets.countConsumable({ now }, { userId: p.owner.id, itemId: TREAT_ITEM_ID }),
+    visitor: await createPgStore(s.db).pets.countConsumable({ now }, { userId: p.visitor.id, itemId: TREAT_ITEM_ID }),
     petItem: Number(items?.n ?? 0),
     progress: Number(prog?.feed_count ?? 0),
     pet: pet ? { src: pet.source, fed: Number(pet.fed_count), last: Number(pet.last_fed_at) } : null,

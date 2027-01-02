@@ -4,12 +4,12 @@
 // pure refactor when call sites migrate, behavior-identical by
 // construction. pg.ts wires these into createPgStore.
 
-import { stowLocked } from '../animals.js';
+import { pgStowLocked } from './pgPets.js';
 import type { Db } from '../db.js';
 import { beachAllowance } from '../limits.js';
 import { BEACH, NODE, PIER_SITE, beachJson, ratingShown, type NodeRow, type Side } from '../shore.js';
 import { endOfWalk, shoreWalk, type ShoreWalkPrimitives } from './shoreWalk.js';
-import type { CommandContext, MyBeach, VisitBeachResult } from './store.js';
+import type { CommandContext, LeaderboardEntry, MyBeach, VisitBeachResult } from './store.js';
 
 // Verbatim from shoreGraph().linked (shore.ts).
 export async function pgLinkedNeighbor(db: Db, beachId: string, side: Side): Promise<NodeRow | null> {
@@ -158,7 +158,7 @@ export async function pgDeleteMine(
   const rows = await db.withTransaction(async (tx) => {
     await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [a.beachId], 'beaches.deleteMine');
     const del = await tx.query<{ id: string }>('SELECT id FROM beach WHERE id = $1 AND NOT home', [a.beachId], 'beaches.deleteMine');
-    if (del.length) await stowLocked(tx, a.beachId, a.userId, ctx.now);
+    if (del.length) await pgStowLocked(tx, a.beachId, a.userId, ctx.now);
     return del.length ? tx.query('DELETE FROM beach WHERE id = $1 AND NOT home RETURNING id', [a.beachId], 'beaches.deleteMine') : [];
   });
   return rows.length ? 'deleted' : 'home';
@@ -340,4 +340,50 @@ export async function pgVisitBeach(
     if (o) return o;
     throw e;
   }
+}
+
+// Verbatim from GET /leaderboard (app.ts): most-starred public beaches.
+// 'all': stars right now. 'rising': star velocity, each star made in the
+// last RISING_WINDOW weighing 1/2 per RISING_HALF_LIFE of age (a star
+// today counts 1, two days ago 0.5, six days ago 0.125), counted from
+// when that person first starred the beach (star_first), so re-starring
+// isn't new. Only stars that still stand count, one per person per
+// beach, never the owner's own. Beaches off the shore, or never saved,
+// aren't listed. The Firestore form is the event-driven counter shape
+// in store.ts (tracked gap, stubs.ts) — this aggregate is its spec.
+export const LEADERBOARD_RISING_WINDOW = 7 * 86400000;
+export const LEADERBOARD_RISING_HALF_LIFE = 2 * 86400000;
+
+export async function pgLeaderboard(
+  db: Db,
+  ctx: CommandContext,
+  a: { board: 'all' | 'rising'; limit: number; viewerId: string },
+): Promise<LeaderboardEntry[]> {
+  const since = ctx.now - LEADERBOARD_RISING_WINDOW;
+  const rows = await db.query<NodeRow & {
+    stars: string; recent: string; velocity: string | number | null; starred: boolean;
+  }>(
+    `SELECT ${NODE},
+            COUNT(*) AS stars,
+            COUNT(*) FILTER (WHERE s.at > $2) AS recent,
+            COALESCE(SUM(POWER(0.5, GREATEST(0, $3::bigint - s.at)::float8 / $4)) FILTER (WHERE s.at > $2), 0) AS velocity,
+            BOOL_OR(f.user_id = $1) AS starred
+       FROM favorites f
+       JOIN ${BEACH} ON b.id = f.beach_id
+       JOIN star_first s ON s.user_id = f.user_id AND s.beach_id = f.beach_id
+      WHERE b.on_shore AND b.sand IS NOT NULL AND f.user_id <> b.owner_id
+      GROUP BY b.id, u.name
+     ${a.board === 'rising' ? 'HAVING COUNT(*) FILTER (WHERE s.at > $2) > 0' : ''}
+      ORDER BY ${a.board === 'rising' ? 'velocity DESC, stars DESC' : 'stars DESC, velocity DESC'}, b.created_at, b.id
+      LIMIT $5`,
+    [a.viewerId, since, ctx.now, LEADERBOARD_RISING_HALF_LIFE, a.limit],
+    'readModels.leaderboard',
+  );
+  return rows.map((r) => ({
+    node: r,
+    stars: Number(r.stars),
+    recent: Number(r.recent),
+    velocity: Math.round(Number(r.velocity) * 100) / 100,
+    starred: !!r.starred,
+  }));
 }

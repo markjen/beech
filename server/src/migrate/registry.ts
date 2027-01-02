@@ -221,6 +221,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'beach_snacks',
     target: 'beaches/{id}/snack/current',
     docPath: (r) => `beaches/${str(r, 'beach_id')}/snack/current`,
+    notes: 'shape commitment (wave 6 pets): { userId, inventoryLotId, tossedAt, wildSpecies, petPrevFedAt } with explicit nulls',
   }),
   M({
     table: 'castle_designs',
@@ -246,7 +247,9 @@ export const MAPPERS: TableMapper[] = [
       'one-live-unique-item partial index has no equivalent; uniqueItems doc is authoritative (plan §4.2); ' +
       'shape commitment (wave 5 inventory reads): lot docs carry itemId, quantity, source, ' +
       'acquiredAt, expiresAt, unitCents (bag/validation reads), uniqueItems carries ' +
-      'foundBy/foundAt/ownerId; gift/trade/buy writers must maintain these + bagTotals',
+      'foundBy/foundAt/ownerId; gift/trade/buy writers must maintain these + bagTotals; ' +
+      'wave 6 pet treat consume/grant/return maintain lots + bagTotals-by-delta when the ' +
+      'migrator populated bagTotals (absent stays absent until gift/trade/buy land)',
   }),
   M({
     table: 'unique_items',
@@ -397,11 +400,16 @@ export const MAPPERS: TableMapper[] = [
     docPath: (r) => `items/${str(r, 'item_id')}/comments/${padTs(r)}_${str(r, 'id')}`,
     notes: 'doc fields { commentId, userId, body, createdAt }; catalog.*Comment* (wave 4)',
   }),
-  M({ table: 'beach_pets', target: 'beaches/{id}/pet/current', docPath: (r) => `beaches/${str(r, 'beach_id')}/pet/current` }),
+  M({
+    table: 'beach_pets', target: 'beaches/{id}/pet/current',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/pet/current`,
+    notes: 'shape commitment (wave 6 pets): { species, name, variant, appearance (JSON text|null), source, lastFedAt, lastFedBy, fedCount, createdAt, homeX, homeZ } with explicit nulls',
+  }),
   M({
     table: 'wild_feed_progress',
     target: 'beaches/{id}/wildFeed/{species}',
     docPath: (r) => `beaches/${str(r, 'beach_id')}/wildFeed/${str(r, 'species')}`,
+    notes: 'shape commitment (wave 6 pets): { feedCount, updatedAt }',
   }),
   M({
     table: 'pet_feed_log',
@@ -414,11 +422,13 @@ export const MAPPERS: TableMapper[] = [
       const feeder = opt(r, 'feeder_id');
       return `beaches/${str(r, 'beach_id')}/petFeedLog/${padTs(r, 'fed_at')}_${feeder ?? `deleted_${str(r, 'id')}`}`;
     },
+    notes: 'shape commitment (wave 6 pets): { feederId (explicit null when deleted), feederName, fedAt, legacyId }; index (fedAt desc, legacyId desc) for recentFeeders, (feederId, fedAt) for the daily-free-feed check',
   }),
   M({
     table: 'pet_bag',
     target: 'users/{id}/petBag/{id}',
     docPath: (r) => `users/${str(r, 'user_id')}/petBag/${str(r, 'id')}`,
+    notes: 'shape commitment (wave 6 pets): { legacyId, species, name, variant, appearance, source, fedCount, hungerMs, createdAt }; migrator seeds users/{id}.petBagNextId past the largest migrated id',
   }),
   M({
     table: 'merch_orders',

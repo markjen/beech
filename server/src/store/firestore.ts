@@ -14,7 +14,9 @@
 // section+pier counts, inventory/tradeBag/ownedCounts/itemsElsewhere/placedShort)
 // — implemented
 // merch queue (claim/complete/fail + tick sweep) and admin audit/note
-// suspension — implemented
+// suspension — implemented; wave 6 gameplay adds the pets aggregate
+// (firestorePets.ts); readModels.leaderboard waits on the event-driven
+// velocity writers + expiry job (stubs.ts)
 // against real Firestore document shapes from plan §4, everything else a
 // tracked NotImplemented. No call sites use this yet; it exists to prove
 // feasibility (parity, worst-case fan-out, contention, latency) on the
@@ -190,6 +192,10 @@
 //   sweep queries hiddenAt == null, which excludes docs missing the
 //   field — the migrator and every note writer must write explicit
 //   hiddenAt: null for visible notes, never omit it.
+// - beaches/{id}/pet/current, wildFeed/{species}, petFeedLog/{paddedFedAt}_
+//   {feederId}, snack/current; users/{id}/petBag/{legacyId} +
+//   users/{id}.petBagNextId counter (wave 6 pets; firestorePets.ts
+//   header has the full shape + bagTotals maintenance rule).
 // - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
 //   written in the same transaction as the balance/ledger mutation when
 //   the caller supplies ctx.requestId, bound to actor + operation +
@@ -212,6 +218,7 @@ import { beachJson, normalizeCode, ratingShown, type NodeRow, type Side } from '
 import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { firestorePayments } from './firestorePayments.js';
+import { firestorePets } from './firestorePets.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
 import { SECTION_ROWS } from '../sections.js';
@@ -1728,7 +1735,10 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return snap.docs.map((d) => d.id);
       },
     } as unknown as BeechStore['merch'],
-    pets: stubArea('pets') as unknown as BeechStore['pets'],
+    pets: firestorePets(db, {
+      runTx, get, queryGet, userRef, beachRef, validId, sha256,
+      planInboxWrite, blockedSet, inboxCol,
+    }),
     comms: {
       ...stubArea('comms', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       // Seq-desc page, blocked filtered before the limit by paging past

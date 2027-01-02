@@ -2,7 +2,7 @@
 // provenance grant rows consolidate into one lot, so trade-in writes scale
 // with lots, not units — without moving purchase/royalty provenance.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { maybeGrantBonusTreat } from '../src/animals.js';
+import { createPgStore } from '../src/store/pg.js';
 import { createApp } from '../src/app.js';
 import { listBucks, tradeable } from '../src/bucks.js';
 import { revokeGrant } from '../src/bucksDb.js';
@@ -67,7 +67,7 @@ describe('inventory lots', () => {
 
   it('pull grants (bonus treats) merge into one lot', async () => {
     const u = await signIn('lot-treat');
-    for (let i = 0; i < 4; i++) expect(await maybeGrantBonusTreat(db, u.user.id, Date.now() + i, () => 0)).toBe(true);
+    for (let i = 0; i < 4; i++) await createPgStore(db).pets.grantBonusTreat({ now: Date.now() + i }, { userId: u.user.id });
     const treats = await lotsOf(u.user.id, 'crab-treat');
     expect(treats).toHaveLength(1);
     expect(Number(treats[0].quantity)).toBe(4);

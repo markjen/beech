@@ -53,7 +53,11 @@
 // (merch + admin) adds the merch order queue (claim/complete/fail + tick
 // sweep) and bounded admin reads/actions (user search/detail incl.
 // ledger, audit append, note suspension toggle — privacy-authoritative,
-// PG-served until cutover). The rest throw
+// PG-served until cutover); wave 6 (gameplay) adds the pets aggregate
+// (beach pet/bond/feed/adopt/stow/place/bag/visitor-feed/snack toss +
+// return, treat consume/grant — pgPets.ts + firestorePets.ts) and
+// readModels.leaderboard on Postgres (its Firestore form waits on the
+// event-driven velocity writers + expiry job, stubs.ts). The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -63,6 +67,7 @@
 import type { BeachId, CommandContext, Page, PageResult, UserId, WithEffects } from './types.js';
 import type { DbStatsSnapshot } from '../observability.js';
 import type { BeachJson, NodeRow, Side, Step } from '../shore.js';
+import type { PetAppearance } from '../petAppearance.js';
 
 export type { BeachId, CommandContext, Effect, Page, PageResult, UserId, WithEffects } from './types.js';
 export { NotImplementedError, StoreError, type StoreErrorKind } from './types.js';
@@ -740,14 +745,147 @@ export interface MerchStore {
   paidQueue(ctx: CommandContext): Promise<string[]>;
 }
 
+export type PetMood = 'happy' | 'peckish' | 'hungry' | 'sleepy';
+
+/** A resident pet as the API serves it (animals.ts PetDto, moved here so
+    the boundary owns the shape; mood is computed from ctx.now). */
+export interface PetDto {
+  beachId: BeachId;
+  species: string;
+  name: string;
+  variant: number;
+  /** Pet Builder look (docs/PET_BUILDER.md); null = Classic preset */
+  appearance: PetAppearance | null;
+  source: 'befriended' | 'shop';
+  lastFedAt: number;
+  fedCount: number;
+  mood: PetMood;
+  /** where on its beach the pet hangs out (beach frame), or null */
+  home: { x: number; z: number } | null;
+}
+
+/** A pet in its owner's bag (docs/PETS.md). `id` is the numeric bag id
+    the client places/renames by; Firestore mints it from a per-user
+    counter in the stow tx (migrator seeds past the largest migrated id). */
+export interface BagPetDto {
+  id: number;
+  species: string;
+  name: string;
+  variant: number;
+  appearance: PetAppearance | null;
+  source: 'befriended' | 'shop';
+  fedCount: number;
+}
+
+export interface BondDto {
+  species: string;
+  feedCount: number;
+  threshold: number;
+  ready: boolean;
+}
+
+export interface PetFeederDto {
+  name: string;
+  at: number;
+}
+
+export type AdoptPetResult =
+  | { ok: true; pet: PetDto }
+  | { ok: false; status: 409; error: string };
+
+export type PlacePetResult =
+  | { ok: true; pet: PetDto }
+  | { ok: false; status: 404 | 409; error: string };
+
+export type VisitorFeedResult =
+  | { ok: true; pet: PetDto; usedFood: boolean; remaining?: number; freeUsedToday: true }
+  | { ok: false; status: 404 | 409; error: string; freeUsedToday?: boolean };
+
+/** Tossing a snack on your own beach: the resident pet eats it, or a
+    wild visitor's bond grows. Null = no snacks left (nothing written). */
+export type TossSnackResult =
+  | { remaining: number; pet: PetDto }
+  | { remaining: number; bond: BondDto }
+  | null;
+
 export interface Pets {
-  beachPet(ctx: CommandContext, a: { beachId: BeachId }): Promise<Dto | null>;
-  feed(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
-  adopt(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
-  stow(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
-  place(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
-  bag(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
-  visitorFeed(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
+  /** The beach's resident pet, or null. 0 writes; Firestore point-gets
+      beaches/{id}/pet/current (structural one-pet, plan §4.2). */
+  beachPet(ctx: CommandContext, a: { beachId: BeachId }): Promise<PetDto | null>;
+  /** Wild-feeding bond progress for one species. 0 writes. */
+  bondProgress(ctx: CommandContext, a: { beachId: BeachId; species: string }): Promise<BondDto>;
+  /** One wild feed toward befriending. Write-set bound: 1 wildFeed doc/row. */
+  recordWildFeed(ctx: CommandContext, a: { beachId: BeachId; species: string }): Promise<BondDto>;
+  /** Feed the resident pet + append the feed log, as today (two
+      statements; callers compose under the beach lock / transact when
+      the feed must be atomic with a snack toss). Null = no pet.
+      Write-set bound: 1 pet + 1 feed-log entry. */
+  feed(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; userName: string }): Promise<PetDto | null>;
+  /** Toss one beach snack on your own beach, one transaction holding
+      the beach lock: consume a treat, then feed the resident pet (and
+      remember the snack is out, undoable) or grow the wild bond.
+      Write-set bound: 1 inventory lot + 1 pet/bond + 1 snack doc/row
+      (+ feed log when a pet eats). */
+  tossSnack(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; userName: string; species: string }): Promise<TossSnackResult>;
+  /** Pick the tossed snack back up, one transaction holding the beach
+      lock: treat returns to the bag and the toss's effect (wild feed
+      or pet feed) is undone. Null = no snack out (or it expired).
+      Write-set bound: 1 snack delete + 1 inventory lot + <=1 bond/pet
+      + <=1 feed-log delete. */
+  returnSnack(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<{ remaining: number; pet: PetDto | null; bond: BondDto } | null>;
+  /** Adopt via befriending (bond ready; wild progress + snack cleared)
+      or by consuming a shop pet item, one transaction holding the
+      beach lock (specs/tla/Snacks.tla, BefriendedFairly). Caller
+      resolved ownership + species/name/home/appearance validation.
+      Write-set bound: 1 pet + <=1 inventory lot + <=2 deletes. */
+  adopt(ctx: CommandContext, a: {
+    beachId: BeachId; userId: UserId; species: string; name: string;
+    mode: 'befriend' | 'shop'; home?: { x: number; z: number } | null;
+    appearance?: PetAppearance | null;
+  }): Promise<AdoptPetResult>;
+  /** Put the beach's pet in its owner's bag, one transaction holding
+      the beach lock (specs/tla/Pets.tla, Stow); hunger is preserved.
+      Null = no pet. Write-set bound: 1 pet delete + 1 bag pet +
+      <=1 snack delete. */
+  stow(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<BagPetDto | null>;
+  /** Put a bag pet on one of your beaches, one transaction holding
+      the player + beach locks (Pets.tla NeverTwice/NeverLost).
+      Write-set bound: 1 bag delete + 1 pet. */
+  place(ctx: CommandContext, a: { petId: number; beachId: BeachId; userId: UserId; home?: { x: number; z: number } | null }): Promise<PlacePetResult>;
+  /** Your bag pets, oldest first. 0 writes. */
+  bag(ctx: CommandContext, a: { userId: UserId }): Promise<BagPetDto[]>;
+  /** Visitor feed: one free feed per beach per UTC day, else spend a
+      treat; owner inbox row in the same transaction (specs/tla/
+      Snacks.tla, OneFreeFeedADay). Caller did the block check.
+      Write-set bound: 1 pet + 1 feed log + <=1 inventory lot +
+      <=1 inbox row. */
+  visitorFeed(ctx: CommandContext, a: { beachId: BeachId; visitorId: UserId; visitorName: string; useFood?: boolean }): Promise<VisitorFeedResult>;
+  /** Rename the resident pet. Null = no pet. Write-set bound: 1 pet. */
+  renameBeachPet(ctx: CommandContext, a: { beachId: BeachId; name: string }): Promise<PetDto | null>;
+  /** Rename a bag pet (owner-only). Null = not in your bag. */
+  renameBagPet(ctx: CommandContext, a: { petId: number; userId: UserId; name: string }): Promise<BagPetDto | null>;
+  /** Customise the resident pet, one transaction holding the beach
+      lock so the look is validated against the species it lands on
+      (Pets.tla CustomiseRead). Null = no pet. */
+  updateBeachAppearance(ctx: CommandContext, a: { beachId: BeachId; appearance: unknown }): Promise<PetDto | null>;
+  /** Customise a bag pet (owner-only). Null = not in your bag. */
+  updateBagAppearance(ctx: CommandContext, a: { petId: number; userId: UserId; appearance: unknown }): Promise<BagPetDto | null>;
+  /** Move the resident pet's home spot. Null = no pet. */
+  setHome(ctx: CommandContext, a: { beachId: BeachId; home: { x: number; z: number } | null }): Promise<PetDto | null>;
+  /** Recent non-owner feeds, newest first, cap 5. 0 writes. */
+  recentFeeders(ctx: CommandContext, a: { beachId: BeachId; ownerId?: UserId }): Promise<PetFeederDto[]>;
+  /** Has this visitor already fed this beach's pet today (UTC)? 0 writes. */
+  hasVisitorFedToday(ctx: CommandContext, a: { beachId: BeachId; visitorId: UserId }): Promise<boolean>;
+  /** Unexpired units of a consumable owned. 0 writes. */
+  countConsumable(ctx: CommandContext, a: { userId: UserId; itemId: string }): Promise<number>;
+  /** Consume one unexpired consumable unit, oldest lot first
+      (SKIP LOCKED on Postgres; Firestore serializes on the lot docs
+      in the tx read set). Write-set bound: <=1 inventory lot. */
+  consumeItem(ctx: CommandContext, a: { userId: UserId; itemId: string }): Promise<{ ok: boolean; remaining: number; rowId?: number }>;
+  /** Grant one bonus beach snack (the caller rolled the chance —
+      decisions arrive as arguments). Write-set bound: 1 inventory lot
+      (consolidated upsert on Postgres). */
+  grantBonusTreat(ctx: CommandContext, a: { userId: UserId }): Promise<void>;
 }
 
 /** One inbox entry as the API serves it (rating enrichment stays with the
@@ -998,8 +1136,30 @@ export interface Catalog {
   priceAt(ctx: CommandContext, a: { submissionId: string; purchasedAt: number }): Promise<number>;
 }
 
+/** One leaderboard row: the shore node plus its star aggregates.
+    `velocity` is the decayed recent-star score at ctx.now (7-day
+    window, 2-day half-life, counted from star_first so re-starring is
+    not new), rounded to 2dp as the API serves it. */
+export interface LeaderboardEntry {
+  node: NodeRow;
+  stars: number;
+  recent: number;
+  velocity: number;
+  starred: boolean;
+}
+
 export interface ReadModels {
-  leaderboard(ctx: CommandContext, a: { board: 'all' | 'rising'; limit: number; viewerId: UserId }): Promise<PageResult<Dto>>;
+  /** Most-starred public beaches: 'all' by standing stars, 'rising'
+      by star velocity (plan §4.6: event-driven maintenance + decay at
+      display, never a periodic rebuild). Postgres computes the decay
+      aggregate verbatim today; the Firestore form reads maintained
+      beaches/{id}.{stars,recentStars,velocity,velocityAt} counters —
+      star/unstar maintain them in-tx on star changes and a bounded
+      expiry job removes stars crossing the 7-day window, decay
+      applied at display from velocityAt. Those writers do not exist
+      yet, so the Firestore form is a tracked gap (stubs.ts) rather
+      than a read of unmaintained counters. 0 writes. */
+  leaderboard(ctx: CommandContext, a: { board: 'all' | 'rising'; limit: number; viewerId: UserId }): Promise<LeaderboardEntry[]>;
   /** Walk up to count beaches each way from `from` (nearest first,
       alternating sides): linked neighbors, then past a stretch's end
       into the next stretch in fixed (created_at, id) order, round and

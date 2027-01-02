@@ -1305,3 +1305,80 @@ describe('Firestore wave 5 merch queue + admin (fake)', () => {
     expect(actions).toEqual(['notes.lift', 'notes.suspend']);
   });
 });
+
+describe('Firestore BeechStore wave 6 gameplay: pets', () => {
+  function petSeeded() {
+    const { fake, store } = seeded();
+    fake.docs.set('users/u2', { creditCents: 0, debtCents: 0 });
+    fake.docs.set('users/u1/inventory/11', {
+      itemId: 'crab-treat', quantity: 2, source: 'shop', acquiredAt: ctx.now - 1000,
+      expiresAt: null, purchaseId: null, unitCents: null, royaltyRef: null,
+    });
+    fake.docs.set('users/u1/inventory/12', {
+      itemId: 'pet-crab', quantity: 1, source: 'shop', acquiredAt: ctx.now - 1000,
+      expiresAt: null, purchaseId: null, unitCents: null, royaltyRef: null,
+    });
+    return { fake, store };
+  }
+
+  it('toss/return snack on a pet-less beach grows then undoes the wild bond', async () => {
+    const { fake, store } = petSeeded();
+    expect(await store.pets.beachPet(ctx, { beachId: 'b1' })).toBeNull();
+    const fed = await store.pets.tossSnack(ctx, { beachId: 'b1', userId: 'u1', userName: 'Owner', species: 'crab' });
+    expect(fed).toMatchObject({ remaining: 1, bond: { feedCount: 1, ready: false } });
+    expect(fake.docs.get('beaches/b1/snack/current')).toMatchObject({ userId: 'u1', wildSpecies: 'crab' });
+    const back = await store.pets.returnSnack({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1' });
+    expect(back).toMatchObject({ remaining: 2, pet: null, bond: { feedCount: 0 } });
+    expect(fake.docs.has('beaches/b1/snack/current')).toBe(false);
+    expect(fake.docs.get('users/u1/inventory/11')?.quantity).toBe(2);
+  });
+
+  it('adopt shop, visitor free feed + owner inbox, stow/place with counter ids', async () => {
+    const { fake, store } = petSeeded();
+    const adopted = await store.pets.adopt(ctx, { beachId: 'b1', userId: 'u1', species: 'crab', name: 'Pinch', mode: 'shop' });
+    expect(adopted).toMatchObject({ ok: true, pet: { name: 'Pinch', source: 'shop', fedCount: 1 } });
+    expect(fake.docs.get('users/u1/inventory/12')?.quantity).toBe(0);
+    expect(await store.pets.adopt(ctx, { beachId: 'b1', userId: 'u1', species: 'crab', name: 'Two', mode: 'shop' }))
+      .toMatchObject({ ok: false, status: 409 });
+
+    const visit = await store.pets.visitorFeed({ now: ctx.now + 1000 }, { beachId: 'b1', visitorId: 'u2', visitorName: 'Visitor' });
+    expect(visit).toMatchObject({ ok: true, usedFood: false, pet: { fedCount: 2 } });
+    expect(await store.pets.hasVisitorFedToday({ now: ctx.now + 2000 }, { beachId: 'b1', visitorId: 'u2' })).toBe(true);
+    const inbox = [...fake.docs.entries()].filter(([p]) => p.startsWith('users/u1/inbox/'));
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0][1]).toMatchObject({ kind: 'pet_fed', actorId: 'u2' });
+    expect(fake.docs.get('users/u1')?.unreadInboxCount).toBe(1);
+    // second feed today: no treats -> 409, nothing written
+    expect(await store.pets.visitorFeed({ now: ctx.now + 3000 }, { beachId: 'b1', visitorId: 'u2', visitorName: 'Visitor' }))
+      .toMatchObject({ ok: false, status: 409, freeUsedToday: true });
+    expect(await store.pets.recentFeeders(ctx, { beachId: 'b1', ownerId: 'u1' }))
+      .toEqual([{ name: 'Visitor', at: ctx.now + 1000 }]);
+
+    const stowed = await store.pets.stow({ now: ctx.now + 5000 }, { beachId: 'b1', userId: 'u1' });
+    expect(stowed).toMatchObject({ id: 1, name: 'Pinch', fedCount: 2 });
+    expect(fake.docs.get('users/u1')?.petBagNextId).toBe(2);
+    expect(await store.pets.bag(ctx, { userId: 'u1' })).toEqual([stowed]);
+    const placed = await store.pets.place({ now: ctx.now + 6000 }, { petId: 1, beachId: 'b1', userId: 'u1' });
+    expect(placed).toMatchObject({ ok: true, pet: { name: 'Pinch', fedCount: 2 } });
+    expect(await store.pets.bag(ctx, { userId: 'u1' })).toEqual([]);
+  });
+
+  it('bonus treat grants consolidate into one deterministic lot; consume decrements oldest', async () => {
+    const { fake, store } = petSeeded();
+    await store.pets.grantBonusTreat(ctx, { userId: 'u1' });
+    await store.pets.grantBonusTreat({ now: ctx.now + 1 }, { userId: 'u1' });
+    const pullLots = [...fake.docs.entries()]
+      .filter(([p, d]) => p.startsWith('users/u1/inventory/') && d.source === 'pull');
+    expect(pullLots).toHaveLength(1);
+    expect(pullLots[0][1].quantity).toBe(2);
+    expect(await store.pets.countConsumable(ctx, { userId: 'u1', itemId: 'crab-treat' })).toBe(4);
+    expect(await store.pets.consumeItem(ctx, { userId: 'u1', itemId: 'crab-treat' }))
+      .toMatchObject({ ok: true, remaining: 3, rowId: 11 });
+  });
+
+  it('leaderboard is a tracked Firestore gap (velocity writers do not exist yet)', async () => {
+    const { store } = petSeeded();
+    await expect(store.readModels.leaderboard(ctx, { board: 'all', limit: 50, viewerId: 'u1' }))
+      .rejects.toThrow(/leaderboard/);
+  });
+});

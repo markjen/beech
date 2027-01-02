@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 164 declared - 133
-    // implemented = 31 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 178 declared - 155
+    // implemented = 23 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -224,9 +224,17 @@ describe('BeechStore exemplars (Postgres)', () => {
       'merch.unconfirmedSends', 'merch.paidQueue',
       'admin.searchUsers', 'admin.userDetail', 'admin.audit',
       'admin.suspendNotes', 'admin.liftNotes',
+      'pets.beachPet', 'pets.bondProgress', 'pets.recordWildFeed',
+      'pets.feed', 'pets.tossSnack', 'pets.returnSnack', 'pets.adopt',
+      'pets.stow', 'pets.place', 'pets.bag', 'pets.visitorFeed',
+      'pets.renameBeachPet', 'pets.renameBagPet',
+      'pets.updateBeachAppearance', 'pets.updateBagAppearance',
+      'pets.setHome', 'pets.recentFeeders', 'pets.hasVisitorFedToday',
+      'pets.countConsumable', 'pets.consumeItem', 'pets.grantBonusTreat',
+      'readModels.leaderboard',
     ];
-    expect(declared.length).toBe(164);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(31);
+    expect(declared.length).toBe(178);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(23);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -1444,5 +1452,137 @@ describe('BeechStore wave 5 merch + admin (Postgres)', () => {
     const audits = await db.query<{ action: string }>(
       "SELECT action FROM admin_audit WHERE target_id = $1 ORDER BY id", [user]);
     expect(audits.map((a) => a.action)).toEqual(['notes.suspend', 'notes.lift']);
+  });
+});
+
+describe('BeechStore wave 6 gameplay: pets + leaderboard (Postgres)', () => {
+  async function seedBeach(owner: string, code: string, onShore?: boolean): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      `INSERT INTO beach (id, owner_id, code, name, home, created_at, on_shore, sand)
+       VALUES ($1, $2, $3, $4, false, $5, $6, $7)`,
+      [id, owner, code, `Beach ${code}`, ctx.now, onShore ?? false, onShore === undefined ? null : Buffer.from([1])],
+    );
+    return id;
+  }
+  const grant = (userId: string, itemId: string, quantity: number, at = ctx.now) =>
+    db.query(
+      `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, $2, $3, 'shop', $4)`,
+      [userId, itemId, quantity, at],
+    );
+
+  it('toss/return snack: wild bond grows, pickup undoes it and refunds the treat', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beach = await seedBeach(owner, 'PET001');
+    await grant(owner, 'crab-treat', 2);
+    expect(await store.pets.beachPet(ctx, { beachId: beach })).toBeNull();
+    const fed = await store.pets.tossSnack(ctx, { beachId: beach, userId: owner, userName: 'Owner', species: 'crab' });
+    expect(fed).toMatchObject({ remaining: 1, bond: { species: 'crab', feedCount: 1, ready: false } });
+    const back = await store.pets.returnSnack({ now: ctx.now + 1000 }, { beachId: beach, userId: owner });
+    expect(back).toMatchObject({ remaining: 2, pet: null, bond: { feedCount: 0 } });
+    expect(await store.pets.returnSnack(ctx, { beachId: beach, userId: owner })).toBeNull();
+    expect(await store.pets.countConsumable(ctx, { userId: owner, itemId: 'crab-treat' })).toBe(2);
+  });
+
+  it('adopt (shop), visitor free feed once a day, stow/place, rename/appearance/home', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const visitor = await seedUser();
+    const beach = await seedBeach(owner, 'PET002');
+    const beach2 = await seedBeach(owner, 'PET003');
+    // no shop pet yet
+    expect(await store.pets.adopt(ctx, { beachId: beach, userId: owner, species: 'crab', name: 'Pinch', mode: 'shop' }))
+      .toMatchObject({ ok: false, status: 409 });
+    await grant(owner, 'pet-crab', 1);
+    const adopted = await store.pets.adopt(ctx, { beachId: beach, userId: owner, species: 'crab', name: 'Pinch', mode: 'shop' });
+    expect(adopted).toMatchObject({ ok: true, pet: { name: 'Pinch', source: 'shop', fedCount: 1, mood: 'happy' } });
+    expect(await store.pets.adopt(ctx, { beachId: beach, userId: owner, species: 'crab', name: 'Two', mode: 'shop' }))
+      .toMatchObject({ ok: false, status: 409, error: 'this beach already has a pet' });
+
+    const visit = await store.pets.visitorFeed({ now: ctx.now + 1000 }, { beachId: beach, visitorId: visitor, visitorName: 'Visitor' });
+    expect(visit).toMatchObject({ ok: true, usedFood: false, freeUsedToday: true, pet: { fedCount: 2 } });
+    expect(await store.pets.hasVisitorFedToday({ now: ctx.now + 2000 }, { beachId: beach, visitorId: visitor })).toBe(true);
+    // second feed today needs a treat the visitor does not have
+    expect(await store.pets.visitorFeed({ now: ctx.now + 3000 }, { beachId: beach, visitorId: visitor, visitorName: 'Visitor' }))
+      .toMatchObject({ ok: false, status: 409, freeUsedToday: true });
+    await grant(visitor, 'crab-treat', 1);
+    expect(await store.pets.visitorFeed({ now: ctx.now + 4000 }, { beachId: beach, visitorId: visitor, visitorName: 'Visitor' }))
+      .toMatchObject({ ok: true, usedFood: true, remaining: 0, pet: { fedCount: 3 } });
+    // owner got one inbox row per visitor feed
+    const inbox = await db.query<{ kind: string }>(
+      "SELECT kind FROM inbox WHERE user_id = $1 AND kind = 'pet_fed' AND beach_id = $2", [owner, beach]);
+    expect(inbox).toHaveLength(2);
+    expect(await store.pets.recentFeeders(ctx, { beachId: beach, ownerId: owner }))
+      .toEqual([{ name: 'Visitor', at: ctx.now + 4000 }, { name: 'Visitor', at: ctx.now + 1000 }]);
+
+    expect(await store.pets.renameBeachPet(ctx, { beachId: beach, name: 'Snap' })).toMatchObject({ name: 'Snap' });
+    expect(await store.pets.setHome(ctx, { beachId: beach, home: { x: 1.5, z: -2 } })).toMatchObject({ home: { x: 1.5, z: -2 } });
+
+    const stowed = await store.pets.stow({ now: ctx.now + 5000 }, { beachId: beach, userId: owner });
+    expect(stowed).toMatchObject({ name: 'Snap', fedCount: 3 });
+    expect(await store.pets.beachPet(ctx, { beachId: beach })).toBeNull();
+    expect(await store.pets.bag(ctx, { userId: owner })).toEqual([stowed]);
+    expect(await store.pets.renameBagPet(ctx, { petId: stowed!.id, userId: owner, name: 'Baggy' }))
+      .toMatchObject({ name: 'Baggy' });
+    const placed = await store.pets.place({ now: ctx.now + 6000 }, { petId: stowed!.id, beachId: beach2, userId: owner });
+    expect(placed).toMatchObject({ ok: true, pet: { beachId: beach2, name: 'Baggy', fedCount: 3 } });
+    expect(await store.pets.bag(ctx, { userId: owner })).toEqual([]);
+    expect(await store.pets.place(ctx, { petId: stowed!.id, beachId: beach, userId: owner }))
+      .toMatchObject({ ok: false, status: 404 });
+  });
+
+  it('befriend adopt clears bond + snack; bonus treat grants consolidate', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beach = await seedBeach(owner, 'PET004');
+    const { befriendThreshold } = await import('../src/animals.js');
+    for (let i = 0; i < befriendThreshold('crab'); i++) {
+      await store.pets.recordWildFeed({ now: ctx.now + i }, { beachId: beach, species: 'crab' });
+    }
+    expect(await store.pets.bondProgress(ctx, { beachId: beach, species: 'crab' })).toMatchObject({ ready: true });
+    const res = await store.pets.adopt(ctx, { beachId: beach, userId: owner, species: 'crab', name: 'Wild', mode: 'befriend' });
+    expect(res).toMatchObject({ ok: true, pet: { source: 'befriended' } });
+    expect(await store.pets.bondProgress(ctx, { beachId: beach, species: 'crab' })).toMatchObject({ feedCount: 0 });
+
+    await store.pets.grantBonusTreat(ctx, { userId: owner });
+    await store.pets.grantBonusTreat({ now: ctx.now + 1 }, { userId: owner });
+    const lots = await db.query<{ quantity: number }>(
+      "SELECT quantity FROM inventory WHERE user_id = $1 AND item_id = 'crab-treat' AND source = 'pull'", [owner]);
+    expect(lots).toEqual([{ quantity: 2 }]);
+    expect(await store.pets.consumeItem(ctx, { userId: owner, itemId: 'crab-treat' }))
+      .toMatchObject({ ok: true, remaining: 1 });
+  });
+
+  it('leaderboard: all vs rising, velocity decay from star_first, owner/off-shore excluded', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const a = await seedUser();
+    const b = await seedUser();
+    const fresh = await seedBeach(owner, 'LEAD01', true);
+    const stale = await seedBeach(owner, 'LEAD02', true);
+    const hidden = await seedBeach(owner, 'LEAD03', false);
+    const star = async (userId: string, beachId: string, firstAt: number) => {
+      await db.query('INSERT INTO favorites (user_id, beach_id, created_at) VALUES ($1, $2, $3)', [userId, beachId, ctx.now]);
+      await db.query('INSERT INTO star_first (user_id, beach_id, at) VALUES ($1, $2, $3)', [userId, beachId, firstAt]);
+    };
+    const DAY = 86400000;
+    await star(a, fresh, ctx.now); // velocity 1
+    await star(b, fresh, ctx.now - 2 * DAY); // velocity 0.5
+    await star(a, stale, ctx.now - 30 * DAY); // standing, not recent
+    await star(b, stale, ctx.now - 30 * DAY);
+    await star(owner, fresh, ctx.now); // owner's own star never counts
+    await star(a, hidden, ctx.now); // off-shore never lists
+
+    const all = await store.readModels.leaderboard(ctx, { board: 'all', limit: 50, viewerId: a });
+    const mine = all.filter((e) => [fresh, stale, hidden].includes(e.node.id));
+    expect(mine.map((e) => e.node.id)).toEqual([fresh, stale]);
+    expect(mine[0]).toMatchObject({ stars: 2, recent: 2, velocity: 1.5, starred: true });
+    expect(mine[1]).toMatchObject({ stars: 2, recent: 0, velocity: 0, starred: true });
+
+    const rising = await store.readModels.leaderboard(ctx, { board: 'rising', limit: 50, viewerId: b });
+    const risingMine = rising.filter((e) => [fresh, stale, hidden].includes(e.node.id));
+    expect(risingMine.map((e) => e.node.id)).toEqual([fresh]);
+    expect(risingMine[0]).toMatchObject({ stars: 2, recent: 2, velocity: 1.5, starred: true });
   });
 });
