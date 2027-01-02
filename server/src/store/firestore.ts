@@ -56,7 +56,9 @@
 // query inventory): inbox(readAt, seq) for markRead, inbox(actorId,
 // readAt) for block/unblock counter adjustment,
 // neighborRequests(toOwnerId, fromOwnerId) for block cleanup,
-// sessions(userId, expiresAt) for list/prune, identities(userId) for
+// sessions(userId, expiresAt) for prune only (listSessions queries
+// userId == alone — single-field — and sorts in memory, unbounded),
+// identities(userId) for
 // list/revocation, accountLinkCodes(userId) for issue;
 // inbox(seq desc) and notes(legacyId) are single-field. Emulator/fake
 // tests do not enforce indexes — fresh indexed staging DB proves them
@@ -515,9 +517,15 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             throw new StoreError('conflict', 'accounts.issueLinkCode code hash already issued');
           }
         };
+        // PG's FK rejects a code for a deleted user; a dangling code
+        // would consume to a ghost userId in the merge.
+        const checkUser = (user: { exists: boolean }) => {
+          if (!user.exists) throw new StoreError('not-found', 'accounts.issueLinkCode user does not exist');
+        };
         if (ambientTx) {
           await runTx('accounts.issueLinkCode', async (tx) => {
-            const [own, existing] = await Promise.all([tx.get(ownQuery()), tx.get(ref)]);
+            const [own, existing, user] = await Promise.all([tx.get(ownQuery()), tx.get(ref), tx.get(userRef(userId))]);
+            checkUser(user);
             checkExisting(existing);
             for (const d of own.docs) tx.delete(d.ref);
             tx.set(ref, { userId, createdAt: ctx.now, expiresAt, expireAt: new Date(expiresAt) });
@@ -526,7 +534,10 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         }
         for (;;) {
           const done = await runTx('accounts.issueLinkCode', async (tx) => {
-            const [own, existing] = await Promise.all([tx.get(ownQuery().limit(500)), tx.get(ref)]);
+            const [own, existing, user] = await Promise.all([
+              tx.get(ownQuery().limit(500)), tx.get(ref), tx.get(userRef(userId)),
+            ]);
+            checkUser(user);
             checkExisting(existing);
             if (own.docs.length === 500) {
               for (const d of own.docs.slice(0, 499)) tx.delete(d.ref);

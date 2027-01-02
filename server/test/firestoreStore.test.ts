@@ -715,6 +715,11 @@ describe('Firestore BeechStore exemplars', () => {
     await expect(store.accounts.attachIdentity(ctx, { userId: 'ghost', provider: 'apple', sub: 'ghost-1' }))
       .rejects.toBeInstanceOf(StoreError);
     expect(await store.accounts.listIdentities(ctx, { userId: 'ghost' })).toEqual([]);
+    // Issue for a missing user throws (PG FK), leaving no dangling code.
+    await expect(store.accounts.issueLinkCode(ctx, { userId: 'ghost', codeHash: 'ghost-code', ttlMs: 600_000 }))
+      .rejects.toBeInstanceOf(StoreError);
+    expect(fake.docs.has('accountLinkCodes/ghost-code')).toBe(false);
+    expect(await store.accounts.lookupLinkCode(ctx, { codeHash: 'ghost-code' })).toBeNull();
     // >499 prior link codes drain in batches; only the new code remains.
     for (let i = 0; i < 501; i++) {
       fake.docs.set(`accountLinkCodes/prior-${i}`, { userId: 'u-nits', createdAt: ctx.now, expiresAt: ctx.now + 600_000 });

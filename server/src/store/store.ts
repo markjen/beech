@@ -126,7 +126,8 @@ export interface Accounts {
       Firestore (ambient transact: bounded by the caller's composition). */
   pruneExpiredSessions(ctx: CommandContext, a: { userId: UserId }): Promise<void>;
   /** The user's sessions, newest first. 0 writes; reads the user's
-      sessions (index sessions(userId, expiresAt), Appendix C). */
+      sessions (Firestore: userId == alone, single-field, sorted in
+      memory, unbounded; sessions(userId, expiresAt) serves prune). */
   listSessions(ctx: CommandContext, a: { userId: UserId }): Promise<SessionInfo[]>;
   /** Revoke one session by token hash (logout); missing is a no-op.
       Write-set bound: ≤1 session delete. */
@@ -152,7 +153,8 @@ export interface Accounts {
   /** Issue a one-time link code (caller-minted hash), replacing the
       user's previous code. Postgres also sweeps every expired code;
       Firestore leaves expired codes to TTL (lookup/consume check
-      expiry either way). Write-set bound: 1 code + own prior codes,
+      expiry either way). A missing user throws (PG FK), leaving no
+      dangling code. Write-set bound: 1 code + own prior codes,
       Firestore batched ≤500 writes/tx (ambient transact: bounded by
       the caller's composition). */
   issueLinkCode(ctx: CommandContext, a: { userId: UserId; codeHash: string; ttlMs: number }): Promise<{ expiresAt: number }>;
