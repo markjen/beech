@@ -25,9 +25,8 @@ jobs:
       - name: Model-check every spec (specs/tla/check.sh)
         run: specs/tla/check.sh
       # The Firestore primitive, shadow-replay, and effect-outbox specs
-      # are small; also
-      # check their naive forms find their bugs. Their cfgs are marked
-      # EXPECTED-VIOLATIONS, so --bugs fails if a naive counterexample
-      # stops being violated.
+      # are small; also check their naive forms find their bugs. Their
+      # cfgs are marked EXPECTED-VIOLATIONS, so --bugs fails if a naive
+      # counterexample stops being violated.
       - name: Model-check Firestore naive forms (--bugs)
         run: specs/tla/check.sh --bugs FirestoreTx FirestoreSpend ShadowReplay EffectOutbox

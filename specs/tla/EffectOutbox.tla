@@ -93,8 +93,11 @@ VARIABLES
     effect,         \* none | pending | claimed | dispatching |
                     \* done | lost | suppressed (the outbox record)
     owner,          \* claiming worker or None
-    epoch,          \* fencing epoch, bumped on every (re)claim
-    lease,          \* lease currently valid
+    epoch,          \* fencing epoch, bumped on every (re)claim/recovery.
+                    \* THE fence: completion checks epoch, never the clock.
+    lease,          \* lease currently valid. Timing only: expiry makes a
+                    \* record reclaimable, it does not by itself invalidate
+                    \* the old owner -- the epoch bump on reclaim does.
     wk,             \* [Workers -> [pc, epochSeen, genSeen]]
                     \* pc: idle | claimed | awaiting | acked | gone410
     blocked, muted, \* recipient eligibility inputs
@@ -293,7 +296,10 @@ RecoverAmbiguous(w) ==
     /\ effect = "dispatching" /\ ~lease /\ wk[w].pc = "idle"
     /\ IF Fixed /\ Policy = "loss"
          THEN /\ effect' = "lost"      \* never resubmit; outcome unknown
-              /\ UNCHANGED <<owner, epoch, lease, wk>>
+              /\ epoch' = epoch + 1    \* fence the zombie dispatcher: its
+              /\ owner' = None         \* late ack/410 must not overwrite
+              /\ lease' = FALSE        \* the terminal "lost" (absorbing)
+              /\ UNCHANGED wk
          ELSE /\ effect' = "claimed"   \* retry: same dedupe key (Fixed)
               /\ owner' = w /\ epoch' = epoch + 1 /\ lease' = TRUE
               /\ wk' = [wk EXCEPT ![w] = [pc |-> "claimed",
@@ -310,6 +316,9 @@ RecoverAmbiguous(w) ==
    recheck is the accepted in-flight window, header (2)). Naive: no
    recheck, no marker -- eligibility is whatever it was at claim time. *)
 
+\* Fencing check. Deliberately no lease/clock term: a worker whose lease
+\* expired but which nobody reclaimed from is still current, and a zombie
+\* is fenced by the epoch bump at reclaim/recovery, not by time passing.
 Current(w) == owner = w /\ wk[w].epochSeen = epoch
 
 Dispatch(w) ==
@@ -391,7 +400,11 @@ Cleanup(w) ==
     /\ wk' = [wk EXCEPT ![w] = IdleWk]
     /\ IF Fixed
          THEN /\ subGen' = IF subGen = wk[w].genSeen THEN 0 ELSE subGen
-              /\ effect' = IF Current(w) THEN "suppressed" ELSE effect
+              /\ effect' = IF Current(w) /\ effect = "dispatching"
+                              THEN "suppressed" ELSE effect
+                              \* terminal states are absorbing: a late 410
+                              \* may still clean its generation, never
+                              \* overwrite done/lost/suppressed
               /\ UNCHANGED staleCleanup
          ELSE /\ staleCleanup' = (staleCleanup \/
                         (subGen > 0 /\ subGen # wk[w].genSeen))
@@ -407,7 +420,9 @@ Cleanup(w) ==
 Complete(w) ==
     /\ wk[w].pc = "acked"
     /\ Fixed => Current(w)
-    /\ effect' = "done"
+    /\ effect' = IF Fixed /\ effect # "dispatching" THEN effect ELSE "done"
+                 \* conditional update: a late ack after loss-recovery
+                 \* (or any terminal state) is a no-op, not an overwrite
     /\ zombieCompleted' = (zombieCompleted \/ ~Current(w))
     /\ wk' = [wk EXCEPT ![w] = IdleWk]
     /\ UNCHANGED <<cmd, cmdAttempts, owner, epoch, lease, blocked, muted,
@@ -481,6 +496,10 @@ ZombieCannotComplete == ~zombieCompleted
 \* Loss policy honesty: at most one submission attempt, ever. Listed
 \* only in the Fixed loss cfg (vacuous under "retry").
 LossPolicyOneAttempt == Policy = "loss" => attempts <= 1
+
+\* Terminal states are absorbing: once done/lost/suppressed, no late
+\* ack, 410, or recovery overwrites the outcome. Fixed cfgs.
+TerminalAbsorbing == [][Terminal => effect' = effect]_effect
 
 \* A committed effect eventually reaches a terminal state. Fixed cfgs.
 EventuallyTerminal ==
