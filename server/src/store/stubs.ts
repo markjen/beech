@@ -13,7 +13,6 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'accounts.planMerge', 'accounts.executeMerge',
   'accounts.deleteAccount',
   'beaches.loadSand', 'beaches.saveSand', 'beaches.takeLease',
-  'beaches.listMine',
   'beaches.checkpoints', 'beaches.putCheckpoint', 'beaches.castleDesigns',
   'beaches.putCastleDesign',
   'economy.inventory', 'economy.claimPull', 'economy.claimPaidPull',
@@ -26,10 +25,10 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'merch.sweepCandidates', 'merch.order', 'merch.printDesign',
   'pets.beachPet', 'pets.feed', 'pets.adopt', 'pets.stow', 'pets.place',
   'pets.bag', 'pets.visitorFeed',
-  'comms.visitBeach', 'comms.subscribePush', 'comms.unsubscribePush',
+  'comms.subscribePush', 'comms.unsubscribePush',
   'comms.notifyPrefs', 'comms.setNotifyPrefs', 'comms.claimPush',
   'comms.completePush', 'comms.pushCandidates',
-  'readModels.leaderboard', 'readModels.shoreWalk', 'readModels.shoreList',
+  'readModels.leaderboard', 'readModels.shoreList',
   'readModels.searchBeaches',
   'admin.stats', 'admin.searchUsers', 'admin.userLedger', 'admin.audit',
 ];
@@ -41,11 +40,25 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // Needs the maintained per-item counter shape (§4.6), not a scan of
   // vote docs; lands with the read-model counters.
   'readModels.voteCounts',
-  // neighborSlots sentinels are committed, but the obsolete-request
-  // cleanup is an unbounded fan-out (any number of requests naming the
-  // taken sides) and the beach-doc neighbor denorm fields land with
-  // shoreWalk; both need their shape decided together.
+  // neighborSlots sentinels and the beach-doc neighbor denorm landed
+  // with shoreWalk (wave 4), but the obsolete-request cleanup is an
+  // unbounded fan-out (any number of requests naming the taken sides)
+  // and link/unlink must maintain neighbor denorms + stretchEndEligible
+  // on up to 4 beach docs in the same tx; that shape lands together.
   'beaches.linkNeighbors',
+  // Delete-beach is a cascade saga on Firestore (plan §5.4): neighbor
+  // denorms on both sides, requests, favorites/starFirst collection-
+  // group sweep, ratings, pet stow, beachCodes sentinel, beachCount.
+  // Postgres form (FK cascades) landed in wave 4; Firestore waits for
+  // the saga, returning 'in-progress' outcomes PG never returns.
+  'beaches.deleteMine',
+  // Allowance counts unexpired extra-beach inventory lots; waits on
+  // the inventory-lot document shape with gift/trade/buy.
+  'beaches.allowance',
+  // Visit commits gift + note + rating + inbox together; the gift
+  // waits on inventory lots, and note-limit counts / note suspension
+  // have no committed Firestore shape yet.
+  'comms.visitBeach',
   // items/{id}.voteCount counter (§4.4) has no writer until toggleVote's
   // Firestore form lands; reading an unmaintained counter would lie.
   'readModels.voteCount',

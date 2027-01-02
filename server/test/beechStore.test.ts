@@ -46,14 +46,14 @@ describe('BeechStore exemplars (Postgres)', () => {
     );
     const store = createPgStore(db);
     const viaStore = await store.beaches.byCode(ctx, { code: 'k7f 2qx' });
-    const viaShore = await shoreGraph(db, store.beaches).nodeByCode('k7f 2qx');
+    const viaShore = await shoreGraph(store).nodeByCode('k7f 2qx');
     expect(viaStore).toEqual(viaShore);
     expect(viaStore?.id).toBe(beachId);
     expect(await store.beaches.byCode(ctx, { code: 'short' })).toBeNull();
     expect(await store.beaches.byCode(ctx, { code: 'ZZZZZZ' })).toBeNull();
     // byId: same projection, parity with the shoreGraph delegate.
     expect(await store.beaches.byId(ctx, { beachId })).toEqual(viaStore);
-    expect(await shoreGraph(db, store.beaches).nodeById(beachId)).toEqual(viaStore);
+    expect(await shoreGraph(store).nodeById(beachId)).toEqual(viaStore);
     expect(await store.beaches.byId(ctx, { beachId: randomUUID() })).toBeNull();
   });
 
@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 101 declared - 48
-    // implemented = 53 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 111 declared - 61
+    // implemented = 50 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', ReadModels: 'readModels',
@@ -190,9 +190,14 @@ describe('BeechStore exemplars (Postgres)', () => {
       'accounts.issueLinkCode', 'accounts.lookupLinkCode',
       'accounts.consumeLinkCode', 'accounts.claimEditSession',
       'accounts.checkEditSession',
+      'beaches.create', 'beaches.updateMine', 'beaches.deleteMine',
+      'beaches.listMine', 'beaches.allowance', 'beaches.count',
+      'beaches.resolveMine', 'beaches.linkedNeighbor',
+      'readModels.shoreWalk', 'readModels.publicAnchor',
+      'readModels.beachRating', 'comms.visitBeach', 'accounts.isNewAccount',
     ];
-    expect(declared.length).toBe(101);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(53);
+    expect(declared.length).toBe(111);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(50);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -721,6 +726,140 @@ describe('BeechStore wave 4 accounts/auth (Postgres)', () => {
     expect(await store.accounts.checkEditSession({ now: ctx.now + 2000 }, { userId: user, token: 'edit-2', touch: true })).toBe(true);
     const rows = await db.query<{ last_seen_at: string }>('SELECT last_seen_at FROM edit_sessions WHERE user_id = $1', [user]);
     expect(Number(rows[0].last_seen_at)).toBe(ctx.now + 2000);
+describe('BeechStore wave 4 beaches CRUD + shoreWalk (Postgres)', () => {
+  async function seedBeach(owner: string, code: string, opts: { home?: boolean; saved?: boolean; createdAt?: number } = {}): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, sand, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      [id, owner, code, `Beach ${code}`, opts.home ?? false, opts.saved ? Buffer.from([1]) : null, opts.createdAt ?? ctx.now],
+    );
+    return id;
+  }
+  const codeOf = () => randomUUID().replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+
+  it('create is allowance-gated in one statement; merged over-allowance stays blocked', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const home = await seedBeach(owner, codeOf(), { home: true });
+    expect(await store.beaches.count(ctx, { userId: owner })).toBe(1);
+    expect(await store.beaches.allowance({ now: Date.now() }, { userId: owner })).toBe(1);
+    // At allowance: no room, nothing written.
+    const blockedId = randomUUID();
+    expect(await store.beaches.create(ctx, { id: blockedId, ownerId: owner, code: codeOf(), name: 'Nope', location: '', allowance: 1 })).toBe('no-room');
+    expect(await store.beaches.byId(ctx, { beachId: blockedId })).toBeNull();
+    // An extra-beach item raises the allowance; create then succeeds.
+    await db.query(
+      "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'beach', 1, 'shop', $2)",
+      [owner, ctx.now],
+    );
+    expect(await store.beaches.allowance({ now: ctx.now }, { userId: owner })).toBe(2);
+    const second = randomUUID();
+    expect(await store.beaches.create(ctx, { id: second, ownerId: owner, code: codeOf(), name: 'Second', location: 'bondi', allowance: 2 })).toBe('created');
+    // Merged account over allowance (9 owned, allowance 8): creation
+    // blocked until it deletes down — cap is not a hard maximum.
+    for (let i = 0; i < 7; i++) await seedBeach(owner, codeOf());
+    expect(await store.beaches.count(ctx, { userId: owner })).toBe(9);
+    expect(await store.beaches.create(ctx, { id: randomUUID(), ownerId: owner, code: codeOf(), name: 'Tenth', location: '', allowance: 8 })).toBe('no-room');
+    // Code collision throws for the caller's retry loop.
+    const homeRow = await store.beaches.byId(ctx, { beachId: home });
+    await expect(
+      store.beaches.create(ctx, { id: randomUUID(), ownerId: owner, code: homeRow!.code, name: 'Dupe', location: '', allowance: 99 }),
+    ).rejects.toThrow();
+  });
+
+  it('updateMine renames/relocates/flips home; listMine/resolveMine/deleteMine agree', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const other = await seedUser();
+    const home = await seedBeach(owner, codeOf(), { home: true, createdAt: ctx.now });
+    const second = await seedBeach(owner, codeOf(), { createdAt: ctx.now + 1000 });
+    await store.beaches.linkNeighbors(ctx, { a: home, side: 'right', b: second });
+
+    await store.beaches.updateMine(ctx, { userId: owner, beachId: second, name: 'Renamed', location: 'bondi', home: true });
+    const mine = await store.beaches.listMine(ctx, { userId: owner });
+    expect(mine.map((b) => b.id)).toEqual([second, home]); // home first
+    expect(mine[0]).toMatchObject({ name: 'Renamed', location: 'bondi', home: true, onShore: true });
+    expect(mine[0].left?.id).toBe(home);
+    expect(mine[0].left?.yours).toBe(true);
+    expect(mine[1].home).toBe(false); // exactly one home
+    expect(await store.beaches.resolveMine(ctx, { userId: owner })).toBe(second);
+    expect(await store.beaches.resolveMine(ctx, { userId: owner, beachId: home })).toBe(home);
+    expect(await store.beaches.resolveMine(ctx, { userId: other, beachId: home })).toBeNull();
+
+    // Home beach can't be removed; non-home delete cascades favorites/links.
+    expect(await store.beaches.deleteMine(ctx, { userId: owner, beachId: second })).toBe('home');
+    await store.beaches.star(ctx, { userId: other, beachId: home, ownerId: owner, day: '2027-01-01' });
+    expect(await store.beaches.deleteMine(ctx, { userId: owner, beachId: home })).toBe('deleted');
+    expect(await store.beaches.byId(ctx, { beachId: home })).toBeNull();
+    expect(await store.beaches.listFavorites(ctx, { userId: other })).toEqual([]);
+    expect(await store.beaches.linkedNeighbor(ctx, { beachId: second, side: 'left' })).toBeNull();
+    expect(await store.beaches.count(ctx, { userId: owner })).toBe(1);
+  });
+
+  it('shoreWalk follows links, skips non-public without listing, publicAnchor is public', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const a = await seedBeach(owner, codeOf(), { saved: true, createdAt: ctx.now + 10_000 });
+    const b = await seedBeach(owner, codeOf(), { saved: false, createdAt: ctx.now + 11_000 });
+    const c = await seedBeach(owner, codeOf(), { saved: true, createdAt: ctx.now + 12_000 });
+    await store.beaches.linkNeighbors(ctx, { a, side: 'right', b });
+    await store.beaches.linkNeighbors(ctx, { a: b, side: 'right', b: c });
+    const aRow = (await store.beaches.byId(ctx, { beachId: a }))!;
+    const walk = await store.readModels.shoreWalk(ctx, { from: aRow, dirs: ['right'], count: 2 });
+    expect(walk.right.map((s) => s.id)).toEqual([b, c]);
+    expect(walk.right.map((s) => s.linked)).toEqual([true, true]);
+    // Public walk passes the unsaved beach without listing it; the
+    // beach after a skipped one isn't linked.
+    const pub = await store.readModels.shoreWalk(ctx, { from: aRow, dirs: ['right'], count: 1, publicOnly: true });
+    expect(pub.right.map((s) => s.id)).toEqual([c]);
+    expect(pub.right[0].linked).toBe(false);
+    const anchor = await store.readModels.publicAnchor(ctx);
+    expect(anchor).not.toBeNull();
+    expect(anchor!.on_shore && anchor!.saved).toBe(true);
+  });
+
+  it('visitBeach commits rating/note/gift together; outcomes roll back', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const visitor = await seedUser();
+    const beach = await seedBeach(owner, codeOf(), { saved: true });
+    const visit = (a: Partial<Parameters<typeof store.comms.visitBeach>[1]>) =>
+      store.comms.visitBeach({ now: ctx.now }, {
+        userId: visitor, ownerId: owner, beachId: beach, shells: null, note: null,
+        quick: false, item: null, day: '2027-01-01', notesPerHour: 5,
+        notesPerBeachDay: 3, ratingEveryMs: 86_400_000, giftPerHourLimit: 20, ...a,
+      });
+
+    // Rating alone folds into the day's ratings inbox row.
+    expect(await visit({ shells: 5 })).toEqual({ status: 'visited' });
+    expect(await store.readModels.beachRating(ctx, { beachId: beach, raterId: visitor }))
+      .toEqual({ count: 1, average: null, mine: 5 });
+    let inbox = await db.query<{ kind: string; count: number }>('SELECT kind, count FROM inbox WHERE user_id = $1', [owner]);
+    expect(inbox).toEqual([{ kind: 'rating', count: 1 }]);
+    // Changing the rating inside a day is rate-limited and writes nothing.
+    expect(await visit({ shells: 1 })).toEqual({ status: 'rating-rate-limited' });
+    expect((await store.readModels.beachRating(ctx, { beachId: beach, raterId: visitor })).mine).toBe(5);
+
+    // Note + gift: gift inbox row becomes the visit row carrying the note.
+    await db.query(
+      "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'pebble', 1, 'shop', $2)",
+      [visitor, ctx.now],
+    );
+    expect(await visit({ note: 'lovely', item: 'pebble' })).toEqual({ status: 'visited' });
+    inbox = await db.query('SELECT kind, count FROM inbox WHERE user_id = $1 ORDER BY id', [owner]);
+    expect(inbox.map((r) => r.kind)).toEqual(['rating', 'visit']);
+    const notes = await db.query<{ body: string }>('SELECT body FROM notes WHERE from_id = $1', [visitor]);
+    expect(notes).toEqual([{ body: 'lovely' }]);
+
+    // Gift not owned: whole visit rolls back, note included.
+    expect(await visit({ note: 'again', item: 'pebble' })).toEqual({ status: 'gift-not-owned' });
+    expect(await db.query('SELECT 1 FROM notes WHERE from_id = $1', [visitor])).toHaveLength(1);
+
+    // Note suspension is checked under the sender lock.
+    await db.query('UPDATE users SET notes_suspended_until = $2 WHERE id = $1', [visitor, ctx.now + 86_400_000]);
+    expect(await visit({ note: 'hello' })).toEqual({ status: 'notes-suspended', until: ctx.now + 86_400_000 });
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: visitor, freeTextAfterMs: 86_400_000 })).toBe(true);
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 90_000_000 }, { userId: visitor, freeTextAfterMs: 86_400_000 })).toBe(false);
   });
 });
 

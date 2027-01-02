@@ -54,7 +54,7 @@ import { displayName, itemRarity } from './prizeNames.js';
 import { createWeather } from './weather.js';
 import { grantPurchase } from './bucksDb.js';
 import { LOT_UPSERT } from './inventoryLots.js';
-import { autoSlotFits, BEACH_CAP, beachAllowance, checkpointLimit, checkpointRoom } from './limits.js';
+import { autoSlotFits, BEACH_CAP, checkpointLimit, checkpointRoom } from './limits.js';
 import { SECTION_IDS, SECTION_ROWS, isSection } from './sections.js';
 import { BUCK, bucksToCents, centsToBucks, listBucks, roundToBuck, shareOut, tradeable, unitsOf } from './bucks.js';
 import { issueSubmissionSession, UUID_PATTERN } from './itemSubmissions.js';
@@ -95,7 +95,6 @@ import {
   speciesOf,
   listBagPets,
   stowPet,
-  stowLocked,
   placePet,
   cleanHome,
   setPetHome,
@@ -119,7 +118,7 @@ import {
 import { toBytes, type Db } from './db.js';
 import { createPgStore } from './store/pg.js';
 import { executeAccountMerge, planAccountMerge } from './accountMerge.js';
-import { BEACH, NODE, PIER_SITE, SIDES, beachJson, isPublic, normalizeCode, ratingShown, shoreGraph, type NodeRow, type Side } from './shore.js';
+import { BEACH, NODE, SIDES, beachJson, isPublic, normalizeCode, shoreGraph, type NodeRow, type Side } from './shore.js';
 import {
   BadBlob,
   CHECKPOINT_BYTES_PER_USER,
@@ -1337,26 +1336,22 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.get('/beach/away', requireUser, async (c) => away(c, await homeOf(c.get('user').id)));
   app.post('/beach/away/seen', requireUser, async (c) => seen(c, await homeOf(c.get('user').id)));
 
-  /** how many beaches you may have: one, plus each extra beach you own */
-  const allowance = async (user: string, q: Db = db): Promise<number> => {
-    const rows = await q.query<{ n: string | null }>(
-      `SELECT SUM(quantity) AS n FROM inventory WHERE user_id = $1 AND item_id = 'beach' AND (expires_at IS NULL OR expires_at > $2)`,
-      [user, Date.now()],
-    );
-    return beachAllowance(Number(rows[0]?.n ?? 0));
-  };
+  /** how many beaches you may have: one, plus each extra beach you own
+      (beaches.allowance; ctx.now is Date.now(), as the helper read) */
+  const allowance = async (user: string, q: Db = db): Promise<number> =>
+    createPgStore(q).beaches.allowance({ now: Date.now() }, { userId: user });
   /** my home beach (its id is mine unless I've made another beach home) */
   const homeOf = async (user: string): Promise<string> =>
-    (await db.query<{ id: string }>('SELECT id FROM beach WHERE owner_id = $1 ORDER BY home DESC, created_at LIMIT 1', [user]))[0]?.id ?? user;
+    (await store.beaches.resolveMine(sctx(), { userId: user })) ?? user;
   /** one of my beaches (404 if it isn't mine); none named: my home beach */
   const mine = async (c: Context<Env>, id: string | undefined): Promise<string> => {
     const me = c.get('user').id;
     if (!id) return homeOf(me);
     if (id === me) return me;
     if (!/^[0-9a-f-]{36}$/.test(id)) fail(404, 'no such beach');
-    const rows = await db.query('SELECT 1 FROM beach WHERE id = $1 AND owner_id = $2', [id, me]);
-    if (!rows.length) fail(404, 'no such beach');
-    return id;
+    const resolved = await store.beaches.resolveMine(sctx(), { userId: me, beachId: id });
+    if (!resolved) fail(404, 'no such beach');
+    return resolved!;
   };
 
   // ---------------------------------------------------------------- neighbors
@@ -1369,7 +1364,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   };
   const opposite = (s: Side): Side => (s === 'left' ? 'right' : 'left');
 
-  const { nodeById, nodeByCode, linked, walk } = shoreGraph(db, store.beaches, liveClock);
+  const { nodeById, nodeByCode, linked, walk } = shoreGraph(store, liveClock);
 
   /**
    * Link `b` onto `a`'s `side` (and `a` onto `b`'s other side) via
@@ -1570,22 +1565,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (code !== undefined) {
       const center = await nodeByCode(code);
       if (!center || !isPublic(center)) return c.json({ error: 'no public beach with that code' }, 404);
-      const { left, right } = await walk(center, ['left', 'right'], depth, new Set([center.id]), isPublic);
+      const { left, right } = await walk(center, ['left', 'right'], depth, new Set([center.id]), true);
       return c.json({ center: { ...beachJson(center), you: false }, left, right });
     }
     if (depth === 0) return c.json({ center: null, left: [], right: [] });
-    const anchor = (
-      await db.query<NodeRow>(
-        `SELECT ${NODE}
-           FROM ${BEACH}
-           LEFT JOIN (SELECT beach_id, COUNT(*)::int AS stars FROM favorites GROUP BY beach_id) sc ON sc.beach_id = b.id
-          WHERE b.on_shore AND b.sand IS NOT NULL
-          ORDER BY COALESCE(sc.stars, 0) DESC, b.updated_at DESC NULLS LAST, b.id
-          LIMIT 1`,
-      )
-    )[0];
+    const anchor = await store.readModels.publicAnchor(sctx());
     if (!anchor) return c.json({ center: null, left: [], right: [] });
-    const walked = await walk(anchor, ['right', 'left'], depth, new Set([anchor.id]), isPublic);
+    const walked = await walk(anchor, ['right', 'left'], depth, new Set([anchor.id]), true);
     const left = [{ ...beachJson(anchor), linked: false }, ...walked.left.slice(0, depth - 1)];
     const right = walked.right.map((b, i) => (i === 0 ? { ...b, linked: false } : b));
     return c.json({ center: null, left, right });
@@ -1597,7 +1583,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const count = Math.min(12, Math.max(1, Number(c.req.query('count') ?? 6) | 0));
     const from = await nodeByCode(c.req.query('from') ?? '');
     if (!from || !isPublic(from)) return c.json({ error: 'no public beach with that code' }, 404);
-    return c.json({ beaches: (await walk(from, [dir], count, new Set([from.id]), isPublic))[dir] });
+    return c.json({ beaches: (await walk(from, [dir], count, new Set([from.id]), true))[dir] });
   });
 
   app.get('/public/beaches/:code', async (c) => {
@@ -2348,40 +2334,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   });
 
   // ---------------------------------------------------------------- my beaches
-  const myBeaches = async (user: string) => {
-    const rows = await db.query<NodeRow & { home: boolean; on_shore: boolean; items: Record<string, number> | string; pier_attached: boolean; pier_site: boolean; sections_rev: number }>(
-      `SELECT ${NODE}, b.home, b.on_shore, b.items, b.sections_rev,
-              EXISTS (SELECT 1 FROM beach_piers ap WHERE ap.beach_id = b.id) AS pier_attached, ${PIER_SITE} AS pier_site
-         FROM ${BEACH} WHERE b.owner_id = $1 ORDER BY b.home DESC, b.created_at`,
-      [user],
-    );
-    return Promise.all(
-      rows.map(async (r) => {
-        const [left, right] = await Promise.all([linked(r.id, 'left'), linked(r.id, 'right')]);
-        return {
-          id: r.id,
-          code: r.code,
-          name: r.beach_name,
-          home: r.home,
-          onShore: r.on_shore,
-          location: r.location,
-          updatedAt: r.updated_at === null ? null : Number(r.updated_at),
-          items: typeof r.items === 'string' ? (JSON.parse(r.items) as Record<string, number>) : r.items,
-          left: left ? { ...beachJson(left), yours: left.owner_id === user } : null,
-          right: right ? { ...beachJson(right), yours: right.owner_id === user } : null,
-          // docs/PIERS.md: a site sits between two of your beaches; an
-          // attached pier shows there ('active') or waits for the site to
-          // come back ('paused')
-          pierSite: !!r.pier_site,
-          pier: r.pier_attached ? (r.pier_site ? ('active' as const) : ('paused' as const)) : null,
-          // docs/INLAND_SECTIONS.md: the rows behind it, front first, and the
-          // revision a layout change has to be made from
-          sections: r.sections ? r.sections.split(',') : [],
-          sectionsRev: Number(r.sections_rev),
-        };
-      }),
-    );
-  };
+  const myBeaches = async (user: string) => store.beaches.listMine(sctx(), { userId: user });
 
   app.get('/beaches/mine', requireUser, async (c) => {
     const me = c.get('user').id;
@@ -2399,16 +2352,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const now = Date.now();
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        // one statement: only if you're under your allowance
-        const rows = await db.query<{ id: string }>(
-          `INSERT INTO beach (id, owner_id, code, name, home, location, created_at)
-           SELECT $1, $2, $3, $4, false, NULLIF($5, ''), $6
-            WHERE (SELECT COUNT(*) FROM beach WHERE owner_id = $2) < $7
-           RETURNING id`,
-          [crypto.randomUUID(), me, newNeighborCode(), (name ?? '').trim().slice(0, 30), loc, now, await allowance(me)],
+        // one statement: only if you're under your allowance (beaches.create)
+        const id = crypto.randomUUID();
+        const outcome = await store.beaches.create(
+          { now },
+          { id, ownerId: me, code: newNeighborCode(), name: (name ?? '').trim().slice(0, 30), location: loc, allowance: await allowance(me) },
         );
-        if (!rows[0]) fail(409, 'no room for another beach: get an extra beach first');
-        return c.json({ beach: (await myBeaches(me)).find((b) => b.id === rows[0].id) });
+        if (outcome === 'no-room') fail(409, 'no room for another beach: get an extra beach first');
+        return c.json({ beach: (await myBeaches(me)).find((b) => b.id === id) });
       } catch (e) {
         if (e instanceof HTTPException) throw e;
         if (attempt === 4) throw e; // (a code collision: try another)
@@ -2423,12 +2374,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     await requireEditToken(c);
     const p = await body<{ name?: string; location?: string; home?: boolean }>(c);
     if (p.location !== undefined && !/^[a-z0-9-]{1,40}$/.test(p.location)) fail(400, 'bad location');
-    if (p.name !== undefined) await db.query('UPDATE beach SET name = $1 WHERE id = $2', [String(p.name).trim().slice(0, 30), id]);
-    if (p.location !== undefined) await db.query('UPDATE beach SET location = $1 WHERE id = $2', [p.location, id]);
-    if (p.home === true) {
-      // one statement, so there's always exactly one home
-      await db.query('UPDATE beach SET home = (id = $1) WHERE owner_id = $2', [id, me]);
-    }
+    await store.beaches.updateMine(sctx(), {
+      userId: me,
+      beachId: id,
+      ...(p.name !== undefined ? { name: String(p.name).trim().slice(0, 30) } : {}),
+      ...(p.location !== undefined ? { location: p.location } : {}),
+      ...(p.home === true ? { home: true } : {}),
+    });
     return c.json({ beach: (await myBeaches(me)).find((b) => b.id === id) });
   });
 
@@ -2437,13 +2389,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     await requireEditToken(c);
     // links, requests and favorites go with it (ON DELETE CASCADE); its pet goes in the bag
     const me = c.get('user').id;
-    const rows = await db.withTransaction(async (tx) => {
-      await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [id]);
-      const del = await tx.query<{ id: string }>('SELECT id FROM beach WHERE id = $1 AND NOT home', [id]);
-      if (del.length) await stowLocked(tx, id, me, clock());
-      return del.length ? tx.query('DELETE FROM beach WHERE id = $1 AND NOT home RETURNING id', [id]) : [];
-    });
-    if (!rows.length) fail(400, "your home beach can't be removed (make another one home first)");
+    const outcome = await store.beaches.deleteMine({ now: clock() }, { userId: me, beachId: id });
+    if (outcome === 'home') fail(400, "your home beach can't be removed (make another one home first)");
     return c.body(null, 204);
   });
 
@@ -3010,7 +2957,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     return mine(c, raw);
   };
   const beachCount = async (me: string, q: Db = db) =>
-    Number((await q.query<{ n: string }>('SELECT COUNT(*) AS n FROM beach WHERE owner_id = $1', [me]))[0]?.n ?? 0);
+    createPgStore(q).beaches.count(sctx(), { userId: me });
 
   // would it fit? what's short, and what to buy so it does
   app.get('/beaches/:code/copy-fit', requireUser, async (c) => {
@@ -4565,23 +4512,23 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   /** a beach's average, in shells (null until it has RATING_SHOWN_AT ratings) */
   const ratingOf = async (beach: string) => {
-    const r = (await db.query<{ n: string; avg: string | null }>('SELECT COUNT(*) AS n, AVG(shells) AS avg FROM ratings WHERE beach_id = $1', [beach]))[0];
-    const count = Number(r?.n ?? 0);
-    return { count, average: ratingShown(count, r?.avg)?.average ?? null };
+    const { count, average } = await store.readModels.beachRating(sctx(), { beachId: beach });
+    return { count, average };
   };
 
   const isNewAccount = async (user: string, now: number) =>
-    now - Number((await db.query<{ created_at: string }>('SELECT created_at FROM users WHERE id = $1', [user]))[0]?.created_at ?? 0) < FREE_TEXT_AFTER_MS;
+    store.accounts.isNewAccount({ now }, { userId: user, freeTextAfterMs: FREE_TEXT_AFTER_MS });
 
   // GET /beaches/:code/rating: the visitor card's numbers
   app.get('/beaches/:code/rating', requireUser, async (c) => {
     const them = await nodeByCode(c.req.param('code') ?? '');
     if (!them) return c.json({ error: 'no beach with that code' }, 404);
     const me = c.get('user').id;
-    const mineRow = (await db.query<{ shells: number }>('SELECT shells FROM ratings WHERE rater_id = $1 AND beach_id = $2', [me, them.id]))[0];
+    const rating = await store.readModels.beachRating(sctx(), { beachId: them.id, raterId: me });
     return c.json({
-      ...(await ratingOf(them.id)),
-      mine: mineRow ? Number(mineRow.shells) : null,
+      count: rating.count,
+      average: rating.average,
+      mine: rating.mine,
       yours: them.owner_id === me,
       quickNotes: QUICK_NOTES,
       freeText: !(await isNewAccount(me, clock())),
@@ -4615,86 +4562,26 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       }
     }
     if (shells === null && note === null && item === null) fail(400, 'leave a rating, a note or a gift');
-    await db.withTransaction(async (tx) => {
-      // Serialize a sender’s limits and commit the gift, note, rating and inbox together.
-      // The note suspension is read here, under the same row lock the admin's
-      // suspension takes (specs/tla/NoteSuspension.tla: checked before the
-      // transaction, a suspension could land between the check and the note).
-      const sender = (
-        await tx.query<{ until: string | null }>('SELECT notes_suspended_until AS until FROM users WHERE id = $1 FOR NO KEY UPDATE', [me])
-      )[0];
-      if (note !== null && sender?.until !== null && sender?.until !== undefined && Number(sender.until) > now) {
-        fail(403, `notes are paused on your account until ${new Date(Number(sender.until)).toISOString().slice(0, 10)}`);
-      }
-      if (note !== null) {
-        const n = (
-          await tx.query<{ hour: string; here: string }>(
-            `SELECT COUNT(*) FILTER (WHERE created_at > $2) AS hour,
-                    COUNT(*) FILTER (WHERE created_at > $3 AND beach_id = $4) AS here
-               FROM notes WHERE from_id = $1 AND created_at > LEAST($2, $3)`,
-            [me, now - 3600000, now - 86400000, them!.id],
-          )
-        )[0];
-        if (Number(n.hour) >= NOTES_PER_HOUR) fail(429, `${NOTES_PER_HOUR} notes an hour at most`);
-        if (Number(n.here) >= NOTES_PER_BEACH_DAY) fail(429, `${NOTES_PER_BEACH_DAY} notes a day to one beach at most`);
-      }
-      let changedRating = shells;
-      if (shells !== null) {
-        const prev = (await tx.query<{ shells: number; updated_at: string }>('SELECT shells, updated_at FROM ratings WHERE rater_id = $1 AND beach_id = $2', [me, them!.id]))[0];
-        if (prev) {
-          if (Number(prev.shells) === shells) changedRating = null;
-          else if (now - Number(prev.updated_at) < RATING_EVERY_MS) fail(429, 'one rating change a day');
-        }
-      }
-      // the gift first: it moves (with its own inbox row) or nothing happens at all
-      let giftRow: string | null = null;
-      if (item !== null) {
-        const gift = await createPgStore(tx).economy.giftItem(
-          { now, actorId: me },
-          { from: me, to: them!.owner_id, toBeach: them!.id, item, perHourLimit: GIFT_PER_HOUR },
-        );
-        if (gift.status === 'rate-limited') fail(429, 'slow down: 20 gifts an hour is the limit');
-        // 'blocked' is deliberately masked as not-owned here (unlike
-        // /gifts' 403): a visit must not reveal that the beach owner
-        // blocked the visitor.
-        if (gift.status !== 'sent') return fail(409, "you don't have one of those to give");
-        giftRow = gift.inboxId;
-      }
-      // the note, the rating and the inbox row together. With a gift its row
-      // becomes the visit; a rating alone folds into the day's "ratings" row.
-      const alone = note === null && giftRow === null;
-      await tx.query(
-        `WITH n AS (
-           INSERT INTO notes (from_id, to_id, beach_id, body, quick, created_at)
-           SELECT $1, $2, $3, $4, $5, $7 WHERE $4::text IS NOT NULL
-           RETURNING id
-         ), r AS (
-           INSERT INTO ratings (rater_id, beach_id, shells, updated_at)
-           SELECT $1, $3, $10, $7 WHERE $10::int IS NOT NULL
-           ON CONFLICT (rater_id, beach_id) DO UPDATE SET shells = EXCLUDED.shells, updated_at = EXCLUDED.updated_at
-           RETURNING 1
-         ), upd AS (
-           UPDATE inbox SET kind = 'visit', shells = $6, note_id = (SELECT id FROM n)
-            WHERE id = $8::bigint
-           RETURNING 1
-         ), visit AS (
-           INSERT INTO inbox (user_id, kind, actor_id, beach_id, shells, note_id, created_at)
-           SELECT $2, 'visit', $1, $3, $6, (SELECT id FROM n), $7
-            WHERE $8::bigint IS NULL AND NOT $9::boolean
-           RETURNING 1
-         )
-         SELECT (SELECT COUNT(*) FROM n) AS noted`,
-        [me, them!.owner_id, them!.id, note, quick, shells, now, giftRow, alone, changedRating],
-      );
-      // a rating alone folds into the day's "ratings" row (same tx, so
-      // note/rating/fold still commit together; comms.foldDay)
-      if (alone && changedRating !== null) {
-        await createPgStore(tx).comms.foldDay(
-          { now },
-          { userId: them!.owner_id, kind: 'rating', actorId: me, beachId: them!.id, day: utcDay(now) },
-        );
-      }
-    });
+    // comms.visitBeach: sender lock, suspension/limits, gift, note,
+    // rating and inbox commit together; outcomes map to today's fails.
+    const outcome = await store.comms.visitBeach(
+      { now },
+      {
+        userId: me, ownerId: them!.owner_id, beachId: them!.id,
+        shells, note, quick, item, day: utcDay(now),
+        notesPerHour: NOTES_PER_HOUR, notesPerBeachDay: NOTES_PER_BEACH_DAY,
+        ratingEveryMs: RATING_EVERY_MS, giftPerHourLimit: GIFT_PER_HOUR,
+      },
+    );
+    if (outcome.status === 'notes-suspended') {
+      fail(403, `notes are paused on your account until ${new Date(outcome.until).toISOString().slice(0, 10)}`);
+    }
+    if (outcome.status === 'note-rate-limited') {
+      fail(429, outcome.scope === 'hour' ? `${NOTES_PER_HOUR} notes an hour at most` : `${NOTES_PER_BEACH_DAY} notes a day to one beach at most`);
+    }
+    if (outcome.status === 'rating-rate-limited') fail(429, 'one rating change a day');
+    if (outcome.status === 'gift-rate-limited') fail(429, 'slow down: 20 gifts an hour is the limit');
+    if (outcome.status === 'gift-not-owned') fail(409, "you don't have one of those to give");
     return c.json({ rated: shells !== null, noted: note !== null, gifted: item, rating: await ratingOf(them!.id) });
   });
 
