@@ -463,17 +463,38 @@ export async function pushPlayer(db: Db, user: string, send: PushSender, clock: 
   });
 }
 
+/**
+ * Tick candidates, driven from the (small) subscription set: one sessions
+ * PK probe per deduped subscription instead of a hash join seq-scanning
+ * every accumulated session each minute. The MATERIALIZED CTE and the
+ * OFFSET 0 barrier keep the planner from flattening this back into a join
+ * over sessions; do not add a sessions(expires_at) index — it is not
+ * selective (most sessions are unexpired). Same result set as the plain
+ * join: distinct users with a live session, an unpushed inbox row of a
+ * pushed kind, and no push inside PUSH_EVERY_MS. Exported for the EXPLAIN
+ * regression test (test/tickPlans.test.ts).
+ */
+export const PUSH_TICK_CANDIDATES_SQL = `
+  WITH subs AS MATERIALIZED (
+    SELECT DISTINCT user_id, session_hash FROM push_subscriptions
+  )
+  SELECT DISTINCT p.user_id
+    FROM subs p
+    JOIN LATERAL (
+      SELECT 1 FROM sessions s
+       WHERE s.token_hash = p.session_hash AND s.user_id = p.user_id AND s.expires_at > $2
+       OFFSET 0
+    ) live ON true
+   WHERE EXISTS (SELECT 1 FROM inbox i WHERE i.user_id = p.user_id AND i.pushed_at IS NULL AND i.kind = ANY($1::text[]))
+     AND NOT EXISTS (SELECT 1 FROM push_state ps WHERE ps.user_id = p.user_id AND ps.last_push_at > $3)
+   LIMIT $4`;
+
 /** One tick: every player with a subscription and something due. Safe to run twice at once. */
 export async function pushTick(db: Db, send: PushSender, clock: () => number = Date.now, limit = 500): Promise<TickResult> {
   const now = clock();
   const out: TickResult = { players: 0, pushes: 0, sent: 0, gone: 0, failed: 0 };
   const players = await db.query<{ user_id: string }>(
-    `SELECT DISTINCT p.user_id
-       FROM push_subscriptions p JOIN sessions s ON s.token_hash = p.session_hash AND s.user_id = p.user_id
-      WHERE s.expires_at > $2
-        AND EXISTS (SELECT 1 FROM inbox i WHERE i.user_id = p.user_id AND i.pushed_at IS NULL AND i.kind = ANY($1::text[]))
-        AND NOT EXISTS (SELECT 1 FROM push_state ps WHERE ps.user_id = p.user_id AND ps.last_push_at > $3)
-      LIMIT $4`,
+    PUSH_TICK_CANDIDATES_SQL,
     [PUSHED, now, now - PUSH_EVERY_MS, limit],
     'push.tick',
   );
