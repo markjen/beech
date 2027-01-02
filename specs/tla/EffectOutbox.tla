@@ -68,6 +68,9 @@
 (*        honors idempotency keys; without one, only "loss" is honest.   *)
 (*  (4) 410 cleanup is generation-bound: it removes the subscription      *)
 (*      only if the current generation is the one that returned 410.     *)
+(*      Generations are allocated monotonically and never reused, even   *)
+(*      after unsubscribe + resubscribe, so a stale 410 can never match  *)
+(*      a later subscription on the same endpoint by reuse.              *)
 (*      Completion requires the current fencing epoch.                   *)
 (*                                                                         *)
 (* Liveness (Fixed cfgs, FairSpec): a committed effect eventually         *)
@@ -85,6 +88,7 @@ CONSTANTS Fixed, Policy   \* Policy \in {"loss", "retry"}: see header (3)
 
 Workers == {"w1", "w2"}
 MaxDisruptions == 2       \* crashes + lease expiries (liveness assumption)
+MaxGen == 3               \* finite bound: 1 -> rebind 2 -> resubscribe 3
 None == "none"
 
 VARIABLES
@@ -102,6 +106,8 @@ VARIABLES
                     \* pc: idle | claimed | awaiting | acked | gone410
     blocked, muted, \* recipient eligibility inputs
     subGen,         \* current subscription generation, 0 = unsubscribed
+    nextGen,        \* next generation to allocate; only ever increases,
+                    \* so a generation is never reused (see Rebind/Subscribe)
     goneGen,        \* generation the provider has forgotten (410), 0 = none
     attempts,       \* submission attempts initiated
     accepted,       \* submissions the provider accepted (deduped count)
@@ -114,7 +120,7 @@ VARIABLES
     zombieCompleted         \* ghost: completion by a fenced-out worker
 
 vars == <<cmd, cmdAttempts, effect, owner, epoch, lease, wk, blocked,
-          muted, subGen, goneGen, attempts, accepted, dedupeSeen,
+          muted, subGen, nextGen, goneGen, attempts, accepted, dedupeSeen,
           disruptions, ambAcks, submittedBeforeCommit,
           dispatchedIneligible, staleCleanup, zombieCompleted>>
 
@@ -128,7 +134,7 @@ Init ==
     /\ effect = "none" /\ owner = None /\ epoch = 0 /\ lease = FALSE
     /\ wk = [w \in Workers |-> IdleWk]
     /\ blocked = FALSE /\ muted = FALSE
-    /\ subGen = 1 /\ goneGen = 0
+    /\ subGen = 1 /\ nextGen = 2 /\ goneGen = 0
     /\ attempts = 0 /\ accepted = 0 /\ dedupeSeen = FALSE
     /\ disruptions = 0 /\ ambAcks = 0
     /\ submittedBeforeCommit = FALSE /\ dispatchedIneligible = FALSE
@@ -142,7 +148,7 @@ CommandBegin ==
     /\ cmd = "idle" /\ cmdAttempts < 2
     /\ cmd' = "inflight" /\ cmdAttempts' = cmdAttempts + 1
     /\ UNCHANGED <<effect, owner, epoch, lease, wk, blocked, muted,
-                   subGen, goneGen, attempts, accepted, dedupeSeen,
+                   subGen, nextGen, goneGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
@@ -155,15 +161,15 @@ CallbackSendNaive ==
     /\ accepted' = accepted + 1        \* no dedupe key discipline
     /\ submittedBeforeCommit' = TRUE
     /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
-                   blocked, muted, subGen, goneGen, dedupeSeen,
+                   blocked, muted, subGen, nextGen, goneGen, dedupeSeen,
                    disruptions, ambAcks, dispatchedIneligible,
                    staleCleanup, zombieCompleted>>
 
 CommandAbort ==
     /\ cmd = "inflight"
     /\ cmd' = "idle"
-    /\ UNCHANGED <<cmdAttempts, effect, owner, epoch, lease, wk, blocked,
-                   muted, subGen, goneGen, attempts, accepted, dedupeSeen,
+    /\ UNCHANGED <<cmdAttempts, effect, owner, epoch, lease, wk, blocked, muted,
+                   subGen, nextGen, goneGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
@@ -172,7 +178,7 @@ CommandCommit ==
     /\ cmd' = "committed"
     /\ effect' = "pending"             \* same transaction as the domain change
     /\ UNCHANGED <<cmdAttempts, owner, epoch, lease, wk, blocked, muted,
-                   subGen, goneGen, attempts, accepted, dedupeSeen,
+                   subGen, nextGen, goneGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
@@ -181,47 +187,54 @@ CommandCommit ==
 
 Block == /\ ~blocked /\ blocked' = TRUE
          /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
-                        muted, subGen, goneGen, attempts, accepted,
+                        muted, subGen, nextGen, goneGen, attempts, accepted,
                         dedupeSeen, disruptions, ambAcks,
                         submittedBeforeCommit, dispatchedIneligible,
                         staleCleanup, zombieCompleted>>
 Unblock == /\ blocked /\ blocked' = FALSE
-           /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease,
-                          wk, muted, subGen, goneGen, attempts, accepted,
+           /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
+                          muted, subGen, nextGen, goneGen, attempts, accepted,
                           dedupeSeen, disruptions, ambAcks,
                           submittedBeforeCommit, dispatchedIneligible,
                           staleCleanup, zombieCompleted>>
 Mute == /\ ~muted /\ muted' = TRUE
         /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
-                       blocked, subGen, goneGen, attempts, accepted,
+                       blocked, subGen, nextGen, goneGen, attempts, accepted,
                        dedupeSeen, disruptions, ambAcks,
                        submittedBeforeCommit, dispatchedIneligible,
                        staleCleanup, zombieCompleted>>
 Unmute == /\ muted /\ muted' = FALSE
-          /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease,
-                         wk, blocked, subGen, goneGen, attempts, accepted,
+          /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
+                         blocked, subGen, nextGen, goneGen, attempts, accepted,
                          dedupeSeen, disruptions, ambAcks,
                          submittedBeforeCommit, dispatchedIneligible,
                          staleCleanup, zombieCompleted>>
 
 Unsubscribe ==
     /\ subGen > 0 /\ subGen' = 0
-    /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
-                   blocked, muted, goneGen, attempts, accepted, dedupeSeen,
+    /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk, blocked,
+                   muted, nextGen, goneGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
-(* Resubscribe / rebind the same endpoint: a NEW generation. A 410 still
-   in flight for the old generation must not remove this one. *)
+(* Rebind the same endpoint, or resubscribe after unsubscribing: allocate
+   a NEW generation from the monotonic nextGen counter, never reusing a
+   previous one. (Allocating a fixed generation here would let a stale
+   410 for an earlier subscription with that generation match -- and in
+   the fixed form delete -- the new subscription, invisible to
+   NoStaleCleanup.) A 410 still in flight for the old generation must
+   not remove this one. MaxGen bounds the model, not the design. *)
 Rebind ==
-    /\ subGen = 1 /\ subGen' = 2
+    /\ subGen > 0 /\ nextGen <= MaxGen
+    /\ subGen' = nextGen /\ nextGen' = nextGen + 1
     /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
                    blocked, muted, goneGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
 Subscribe ==
-    /\ subGen = 0 /\ subGen' = 2
+    /\ subGen = 0 /\ nextGen <= MaxGen
+    /\ subGen' = nextGen /\ nextGen' = nextGen + 1
     /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
                    blocked, muted, goneGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
@@ -231,8 +244,8 @@ Subscribe ==
    gets a 410. *)
 Expire ==
     /\ subGen > 0 /\ goneGen # subGen /\ goneGen' = subGen
-    /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk,
-                   blocked, muted, subGen, attempts, accepted, dedupeSeen,
+    /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, wk, blocked,
+                   muted, subGen, nextGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
@@ -245,7 +258,7 @@ Claim(w) ==
     /\ epoch' = epoch + 1 /\ lease' = TRUE
     /\ wk' = [wk EXCEPT ![w] = [pc |-> "claimed", epochSeen |-> epoch + 1,
                                 genSeen |-> 0, outcome |-> "none"]]
-    /\ UNCHANGED <<cmd, cmdAttempts, blocked, muted, subGen, goneGen,
+    /\ UNCHANGED <<cmd, cmdAttempts, blocked, muted, subGen, nextGen, goneGen,
                    attempts, accepted, dedupeSeen, disruptions, ambAcks,
                    submittedBeforeCommit, dispatchedIneligible,
                    staleCleanup, zombieCompleted>>
@@ -262,8 +275,8 @@ ExpireLease ==
     /\ lease' = FALSE
     /\ disruptions' = IF wk[owner].pc = "idle" THEN disruptions
                        ELSE disruptions + 1
-    /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, wk, blocked,
-                   muted, subGen, goneGen, attempts, accepted, dedupeSeen,
+    /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, wk, blocked, muted,
+                   subGen, nextGen, goneGen, attempts, accepted, dedupeSeen,
                    ambAcks, submittedBeforeCommit, dispatchedIneligible,
                    staleCleanup, zombieCompleted>>
 
@@ -272,9 +285,9 @@ Crash(w) ==
     /\ wk' = [wk EXCEPT ![w] = IdleWk]
     /\ disruptions' = disruptions + 1
     /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, blocked,
-                   muted, subGen, goneGen, attempts, accepted, dedupeSeen,
-                   ambAcks, submittedBeforeCommit, dispatchedIneligible,
-                   staleCleanup, zombieCompleted>>
+                   muted, subGen, nextGen, goneGen, attempts, accepted,
+                   dedupeSeen, ambAcks, submittedBeforeCommit,
+                   dispatchedIneligible, staleCleanup, zombieCompleted>>
 
 (* Reclaim a claimed-but-not-dispatched record after lease expiry: no
    submission can have happened yet, so this is safe under both policies. *)
@@ -283,7 +296,7 @@ Reclaim(w) ==
     /\ owner' = w /\ epoch' = epoch + 1 /\ lease' = TRUE
     /\ wk' = [wk EXCEPT ![w] = [pc |-> "claimed", epochSeen |-> epoch + 1,
                                 genSeen |-> 0, outcome |-> "none"]]
-    /\ UNCHANGED <<cmd, cmdAttempts, effect, blocked, muted, subGen,
+    /\ UNCHANGED <<cmd, cmdAttempts, effect, blocked, muted, subGen, nextGen,
                    goneGen, attempts, accepted, dedupeSeen, disruptions,
                    ambAcks, submittedBeforeCommit, dispatchedIneligible,
                    staleCleanup, zombieCompleted>>
@@ -305,7 +318,7 @@ RecoverAmbiguous(w) ==
               /\ wk' = [wk EXCEPT ![w] = [pc |-> "claimed",
                                           epochSeen |-> epoch + 1,
                                           genSeen |-> 0, outcome |-> "none"]]
-    /\ UNCHANGED <<cmd, cmdAttempts, blocked, muted, subGen, goneGen,
+    /\ UNCHANGED <<cmd, cmdAttempts, blocked, muted, subGen, nextGen, goneGen,
                    attempts, accepted, dedupeSeen, disruptions, ambAcks,
                    submittedBeforeCommit, dispatchedIneligible,
                    staleCleanup, zombieCompleted>>
@@ -347,7 +360,7 @@ Dispatch(w) ==
                              ELSE /\ accepted' = accepted + 1
                                   /\ dedupeSeen' = TRUE
     /\ UNCHANGED <<cmd, cmdAttempts, owner, epoch, lease, blocked, muted,
-                   subGen, goneGen, disruptions, ambAcks,
+                   subGen, nextGen, goneGen, disruptions, ambAcks,
                    submittedBeforeCommit, staleCleanup, zombieCompleted>>
 
 (* Naive hole (2a): mark done before sending; a crash (or just stopping)
@@ -357,7 +370,7 @@ MarkDoneBeforeSendNaive(w) ==
     /\ effect' = "done"
     /\ wk' = [wk EXCEPT ![w] = IdleWk]
     /\ UNCHANGED <<cmd, cmdAttempts, owner, epoch, lease, blocked, muted,
-                   subGen, goneGen, attempts, accepted, dedupeSeen,
+                   subGen, nextGen, goneGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
@@ -369,8 +382,8 @@ ProviderAck(w) ==
     /\ wk[w].pc = "awaiting" /\ wk[w].outcome = "ack"
     /\ wk' = [wk EXCEPT ![w].pc = "acked"]
     /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, blocked,
-                   muted, subGen, goneGen, attempts, accepted, dedupeSeen,
-                   disruptions, ambAcks, submittedBeforeCommit,
+                   muted, subGen, nextGen, goneGen, attempts, accepted,
+                   dedupeSeen, disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
 (* Ambiguous success: accepted (maybe), ack lost. The worker gives up;
@@ -380,16 +393,16 @@ ProviderAmbiguous(w) ==
     /\ wk' = [wk EXCEPT ![w] = IdleWk]
     /\ ambAcks' = ambAcks + 1
     /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, blocked,
-                   muted, subGen, goneGen, attempts, accepted, dedupeSeen,
-                   disruptions, submittedBeforeCommit,
+                   muted, subGen, nextGen, goneGen, attempts, accepted,
+                   dedupeSeen, disruptions, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
 ProviderGone(w) ==
     /\ wk[w].pc = "awaiting" /\ wk[w].outcome = "gone"
     /\ wk' = [wk EXCEPT ![w].pc = "gone410"]
     /\ UNCHANGED <<cmd, cmdAttempts, effect, owner, epoch, lease, blocked,
-                   muted, subGen, goneGen, attempts, accepted, dedupeSeen,
-                   disruptions, ambAcks, submittedBeforeCommit,
+                   muted, subGen, nextGen, goneGen, attempts, accepted,
+                   dedupeSeen, disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup, zombieCompleted>>
 
 (* 410 cleanup. Fixed: generation-bound -- remove only the generation
@@ -411,9 +424,9 @@ Cleanup(w) ==
               /\ subGen' = 0
               /\ effect' = "suppressed"
     /\ UNCHANGED <<cmd, cmdAttempts, owner, epoch, lease, blocked, muted,
-                   goneGen, attempts, accepted, dedupeSeen, disruptions,
-                   ambAcks, submittedBeforeCommit, dispatchedIneligible,
-                   zombieCompleted>>
+                   nextGen, goneGen, attempts, accepted, dedupeSeen,
+                   disruptions, ambAcks, submittedBeforeCommit,
+                   dispatchedIneligible, zombieCompleted>>
 
 (* Completion after a definitive ack. Fixed: fencing epoch required.
    Naive: a zombie whose lease was reclaimed can still terminalize. *)
@@ -426,7 +439,7 @@ Complete(w) ==
     /\ zombieCompleted' = (zombieCompleted \/ ~Current(w))
     /\ wk' = [wk EXCEPT ![w] = IdleWk]
     /\ UNCHANGED <<cmd, cmdAttempts, owner, epoch, lease, blocked, muted,
-                   subGen, goneGen, attempts, accepted, dedupeSeen,
+                   subGen, nextGen, goneGen, attempts, accepted, dedupeSeen,
                    disruptions, ambAcks, submittedBeforeCommit,
                    dispatchedIneligible, staleCleanup>>
 
@@ -463,7 +476,9 @@ TypeOK ==
                    "done", "lost", "suppressed"}
     /\ owner \in Workers \cup {None}
     /\ epoch \in Nat /\ attempts \in Nat /\ accepted \in Nat
-    /\ subGen \in 0..2 /\ goneGen \in 0..2
+    /\ subGen \in 0..MaxGen /\ goneGen \in 0..MaxGen
+    /\ nextGen \in 2..(MaxGen + 1)
+    /\ subGen < nextGen /\ goneGen < nextGen  \* allocated gens are past
     /\ lease \in BOOLEAN /\ blocked \in BOOLEAN /\ muted \in BOOLEAN
     /\ \A w \in Workers :
          wk[w].pc \in {"idle", "claimed", "awaiting", "acked", "gone410"}
