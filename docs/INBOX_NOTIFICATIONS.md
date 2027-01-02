@@ -12,13 +12,33 @@ owner's setup for it is done ("Turning on push: owner steps", below).
 a player's devices subscribing, unsubscribing, signing out and being
 forgotten by the push service; blocks, muted kinds and reads; and two push
 senders at once. Its rules: a row reaches each device at most once, one
-push an hour, nothing in quiet hours, never a star, and nothing reaches a
-device after an unsubscribe, sign-out, block or mute has returned. The
-sender commits its claim under the player's push lock (`push_state`,
-`FOR UPDATE`), then retakes that lock and locks the subscription rows to
-recheck eligibility and send. Block and mute take the same push lock.
-A crash after the claim can drop the notification. The inbox entry stays
-available, and a later tick skips the claim. Tests: `server/test/stateMachines/push.test.ts`.
+push an hour, nothing in quiet hours, never a star, and — since claim
+tokens (migration 58, plan §5.3) — no dispatch is initiated on a
+pre-dispatch recheck that observes an unsubscribe, sign-out, block or
+mute; a dispatch already in flight when one lands may still complete
+(the D1 residual; Push.tla modeled the stronger pre-claim-token form,
+EffectOutbox.tla governs dispatch). The sender commits a claim
+(`push_claims` + `push_state.claim_id`/`claimed_at`) under the player's
+push lock, rechecks eligibility under the lock and marks the claim
+dispatching with its target subscription generations, sends outside any
+transaction, then completes under the lock rechecking claim currency.
+A 410 deletes only the exact subscription generation dispatched to, so a
+rebound endpoint survives a stale claim. Ambiguous provider outcomes are
+unknown/lost and never resubmitted (loss policy); a failure before the
+request reaches the provider (token fetch, payload encryption) is
+`failed`, not unknown. `submitted` in logs means provider-accepted, not
+device-delivered. A crash after the claim can drop the notification; the
+claim is recovered as lost once it is 10 minutes old — the tick includes
+stale-claim players as candidates and recovers before the hourly, quiet-
+hours, and subscription gates, so recovery does not wait for the next
+eligible push — the inbox entry stays available, and no tick resubmits
+it. Each recovery logs `push_claim_lost`, and lost-only ticks log
+`push_tick`. Terminal claims clear their endpoint snapshots (`targets`
+on done/lost/abandoned). `PUSH_CLAIM_TOKENS=0` is the emergency stop (no
+claims or dispatch; due rows wait) — on re-enable they go out only inside
+the 24 h freshness window (`PUSH_FRESH_MS`); older rows are marked done
+without a push.
+Tests: `server/test/stateMachines/push.test.ts`.
 
 ### Push: as built (2026-11-26)
 

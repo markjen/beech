@@ -75,12 +75,12 @@ anyone moves hundreds of queries.
 
 ### 1.1 Codebase
 
-- **59 live application tables** (+ `schema_migrations` + dead `beaches_v1`,
+- **60 live application tables** (59 at research time; `push_claims` added by migration 58, §5.3) (+ `schema_migrations` + dead `beaches_v1`,
   renamed never dropped, still physically in prod — verify/archive/drop).
   `account_promo_codes` was dropped in migration 43; do not migrate it.
   54 append-only migrations, `server/src/migrations.ts` (1,260 lines).
   Migrated-catalog counts (excluding `schema_migrations`/`beaches_v1`):
-  89 FKs, 65 CHECKs, **18 unique constraints + 7 unique indexes** (6 at
+  90 FKs, 67 CHECKs (89/65 at research time; +royalty units CHECK migration 57, +push_claims FK/state CHECK migration 58), **18 unique constraints + 7 unique indexes** (6 at
   research time; `inventory_lot` added by migration 56, §3.4),
   ~55 secondary indexes
   (~14 partial), 10 JSONB columns (always whole-read/write, never queried

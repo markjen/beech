@@ -197,7 +197,7 @@ if ((pushConfig.web || pushConfig.apns || pushConfig.fcm) && !schedulerTick) {
     if (ticking) return;
     ticking = true;
     void pushTick(db, pushSend)
-      .then((r) => r.pushes && logEvent('push_tick', { ...r }))
+      .then((r) => (r.pushes || r.lost) && logEvent('push_tick', { ...r }))
       .catch((e) => logEvent('push_tick_error', { message: (e as Error).message }, 'WARNING'))
       .finally(() => (ticking = false));
   }, 60_000);

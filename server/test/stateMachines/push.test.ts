@@ -3,7 +3,7 @@
 // on the real server, and a seeded random walk against PushModel.
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import type { Db } from '../../src/db.js';
-import { PUSH_EVERY_MS, pushTick, type PushTarget, type SendResult } from '../../src/push.js';
+import { PUSH_CLAIM_STALE_MS, PUSH_EVERY_MS, pushTick, type PushTarget, type SendResult } from '../../src/push.js';
 import { T0, rng, startServer, type Server } from './harness.js';
 import { ACTORS, DEVICES, KINDS, PREFS, PushModel, type Actor, type Device, type Kind } from './pushModel.js';
 
@@ -174,11 +174,13 @@ describe('Push: one action at a time', () => {
 });
 
 /*
- * TLC's counterexamples in the unlocked form (specs/tla/Push.cfg), replayed:
- * a push is held open at the push service while another request runs. On
- * the built code each of those requests waits for the push to finish, so
- * nothing reaches a device after the request returned, and a second tick
- * finds nothing left to send.
+ * TLC's counterexamples in the unlocked form (specs/tla/Push.cfg), replayed
+ * under claim tokens (migration 58): a dispatch is held open at the push
+ * service while another request runs. The send holds no locks, so those
+ * requests return immediately and the in-flight dispatch may still
+ * complete (the D1 residual). The guarantee that remains: no dispatch is
+ * initiated on a recheck observing a block/mute/unsubscribe (tested
+ * below), and a second tick finds nothing left to send.
  */
 describe('Push: the races TLC found, replayed', () => {
   async function heldPush() {
@@ -214,35 +216,37 @@ describe('Push: the races TLC found, replayed', () => {
     expect(w.svc.delivered).toEqual([`d1: ${w.names.ben} gave you a gift`]);
   });
 
-  it('NotAfterGone: an unsubscribe during a push returns after it', async () => {
+  it('unsubscribe during dispatch returns at once; the in-flight dispatch may complete', async () => {
     const { w, events } = await during((w) => w.api.unsubscribe('d1'));
-    expect(events).toEqual(['returned after 1']);
+    expect(events).toEqual(['returned after 0']);
     expect(w.svc.delivered).toHaveLength(1);
-  });
-
-  it('NotAfterGone: a sign-out during a push returns after it, and takes the subscription', async () => {
-    const { w, events } = await during((w) => w.api.signOut('d1'));
-    expect(events).toEqual(['returned after 1']);
     expect((await snapshot(w.s, w.ana.id)).subs).toEqual([]);
   });
 
-  it('NeverBlocked: a block during a push returns after it', async () => {
+  it('sign-out during dispatch returns at once and takes the subscription; in-flight may complete', async () => {
+    const { w, events } = await during((w) => w.api.signOut('d1'));
+    expect(events).toEqual(['returned after 0']);
+    expect((await snapshot(w.s, w.ana.id)).subs).toEqual([]);
+    expect(w.svc.delivered).toHaveLength(1);
+  });
+
+  it('block during dispatch returns at once; in-flight may complete, later pushes exclude them', async () => {
     const { w, events } = await during(async (w) => {
       await w.api.block('ben', true);
       await w.api.arrive('ben', 'gift');
     });
-    expect(events).toEqual(['returned after 1']);
+    expect(events).toEqual(['returned after 0']);
     w.s.clock.now += PUSH_EVERY_MS;
     await w.api.tick();
     expect(w.svc.delivered).toHaveLength(1);
   });
 
-  it('NeverMuted: turning gifts off during a push returns after it', async () => {
+  it('mute during dispatch returns at once; in-flight may complete, later pushes exclude the kind', async () => {
     const { w, events } = await during(async (w) => {
       await w.api.pref('gifts', false);
       await w.api.arrive('cat', 'gift');
     });
-    expect(events).toEqual(['returned after 1']);
+    expect(events).toEqual(['returned after 0']);
     w.s.clock.now += PUSH_EVERY_MS;
     await w.api.tick();
     expect(w.svc.delivered).toHaveLength(1);
@@ -262,7 +266,7 @@ describe('Push: the races TLC found, replayed', () => {
     expect((await snapshot(w.s, w.ana.id)).subs).toEqual(['d1', 'd2']);
   });
 
-  it('rechecks mutes after the claim commits and before delivery', async () => {
+  it('mute during claim: recheck observes it and initiates no dispatch', async () => {
     const w = await world();
     s = w.s;
     await w.api.signIn('d1');
@@ -315,6 +319,237 @@ describe('Push: the races TLC found, replayed', () => {
     expect(await gifts).toBe(200);
     const prefs = await w.s.req('/notify-prefs', {}, w.ana.token);
     expect(await prefs.json()).toEqual({ gifts: false, neighbors: false, invites: true, beach: true, news: true });
+  });
+});
+
+describe('Push: claim tokens', () => {
+  /** run `between` after the claim commits, before the recheck transaction */
+  async function betweenClaimAndRecheck(between: (w: Awaited<ReturnType<typeof world>>) => Promise<unknown>) {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    let transactions = 0;
+    const db = {
+      ...w.s.db,
+      withTransaction: async <T>(fn: (tx: Db) => Promise<T>) => {
+        if (++transactions === 2) await between(w);
+        return w.s.db.withTransaction(fn);
+      },
+    };
+    const r = await pushTick(db, w.svc.send, () => w.s.clock.now);
+    const claims = await w.s.db.query<{ state: string }>('SELECT state FROM push_claims ORDER BY claimed_at');
+    return { w, r, claims };
+  }
+
+  it('block during claim: recheck observes it, no dispatch, claim abandoned', async () => {
+    const { w, r, claims } = await betweenClaimAndRecheck((w) => w.api.block('ben', true));
+    expect(w.svc.delivered).toEqual([]);
+    expect(claims.map((c) => c.state)).toEqual(['abandoned']);
+    expect(r.lost).toBe(1);
+    // The pointer is cleared with the abandon, so a later tick cannot
+    // count the same claim lost again as a stale recovery.
+    const state = await w.s.db.query<{ claim_id: string | null }>('SELECT claim_id FROM push_state WHERE user_id = $1', [w.ana.id]);
+    expect(state[0].claim_id).toBeNull();
+    w.s.clock.now += PUSH_EVERY_MS;
+    await w.api.arrive('cat', 'gift');
+    const next = await w.api.tick();
+    expect(next.lost).toBe(0);
+    expect(w.svc.delivered).toEqual([`d1: ${w.names.cat} gave you a gift`]);
+    // Terminal claims retain no endpoint snapshots.
+    const done = await w.s.db.query<{ state: string; targets: unknown[] }>('SELECT state, targets FROM push_claims ORDER BY claimed_at');
+    expect(done.map((c) => [c.state, c.targets])).toEqual([
+      ['abandoned', []],
+      ['done', []],
+    ]);
+  });
+
+  it('unsubscribe during claim: recheck observes it, no dispatch', async () => {
+    const { w, claims } = await betweenClaimAndRecheck((w) => w.api.unsubscribe('d1'));
+    expect(w.svc.delivered).toEqual([]);
+    expect(claims.map((c) => c.state)).toEqual(['abandoned']);
+  });
+
+  it('stale 410 after rebind does not delete the rebound subscription', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    const held = w.svc.holdNext();
+    const tick = w.api.tick();
+    await held.reached;
+    // the device rebinds the same endpoint (generation bumps) while the
+    // old dispatch is in flight, then the provider answers gone for it
+    expect(await w.api.subscribe('d1')).toBe(204);
+    w.svc.expired.add('d1');
+    held.release();
+    const r = await tick;
+    expect(r.gone).toBe(1);
+    expect((await snapshot(w.s, w.ana.id)).subs).toEqual(['d1']);
+  });
+
+  it('crash after claim: recovered as lost, never resubmitted; next push still goes', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    let transactions = 0;
+    const db = {
+      ...w.s.db,
+      withTransaction: async <T>(fn: (tx: Db) => Promise<T>) => {
+        if (++transactions === 2) throw new Error('worker died after claim');
+        return w.s.db.withTransaction(fn);
+      },
+    };
+    await expect(pushTick(db, w.svc.send, () => w.s.clock.now)).rejects.toThrow('worker died after claim');
+    expect(w.svc.delivered).toEqual([]);
+    // Recovery fires at PUSH_CLAIM_STALE_MS, not at the next eligible push:
+    // even with the subscription gone, nothing due, and the hourly gate
+    // still closed, the next tick recovers the crashed claim as lost.
+    expect(await w.api.unsubscribe('d1')).toBe(204);
+    w.s.clock.now += PUSH_CLAIM_STALE_MS - 1;
+    expect((await w.api.tick()).lost).toBe(0);
+    w.s.clock.now += 1;
+    const recovered = await w.api.tick();
+    expect(recovered).toMatchObject({ pushes: 0, lost: 1 });
+    const mid = await w.s.db.query<{ state: string; targets: unknown[] }>('SELECT state, targets FROM push_claims');
+    expect(mid).toEqual([{ state: 'lost', targets: [] }]);
+    const state = await w.s.db.query<{ claim_id: string | null }>('SELECT claim_id FROM push_state WHERE user_id = $1', [w.ana.id]);
+    expect(state[0].claim_id).toBeNull();
+    // The next push still goes once the hour is up; the lost claim is not
+    // counted a second time.
+    expect(await w.api.subscribe('d1')).toBe(204);
+    w.s.clock.now += PUSH_EVERY_MS - PUSH_CLAIM_STALE_MS;
+    await w.api.arrive('cat', 'gift');
+    const next = await w.api.tick();
+    expect(next.lost).toBe(0);
+    expect(w.svc.delivered).toEqual([`d1: ${w.names.cat} gave you a gift`]);
+    const claims = await w.s.db.query<{ state: string }>('SELECT state FROM push_claims ORDER BY claimed_at');
+    expect(claims.map((c) => c.state)).toEqual(['lost', 'done']);
+  });
+
+  it('ambiguous provider outcome is unknown/lost and never resubmitted', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    const r = await pushTick(w.s.db, async () => 'unknown', () => w.s.clock.now);
+    expect(r).toMatchObject({ pushes: 1, submitted: 0, unknown: 1, lost: 1 });
+    w.s.clock.now += PUSH_EVERY_MS;
+    await w.api.tick();
+    expect(w.svc.delivered).toEqual([]);
+    const claims = await w.s.db.query<{ state: string; unknown: number; targets: unknown[] }>('SELECT state, unknown, targets FROM push_claims');
+    expect(claims).toEqual([{ state: 'lost', unknown: 1, targets: [] }]);
+  });
+
+  it('duplicate ticks make one claim', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    await Promise.all([w.api.tick(), w.api.tick()]);
+    expect(w.svc.delivered).toHaveLength(1);
+    const claims = await w.s.db.query('SELECT id FROM push_claims');
+    expect(claims).toHaveLength(1);
+  });
+
+  it('abandoned claim clears the pointer: not counted stale-lost again next tick', async () => {
+    const { w, r } = await betweenClaimAndRecheck((w) => w.api.block('ben', true));
+    expect(r.lost).toBe(1);
+    const state = await w.s.db.query<{ claim_id: string | null }>('SELECT claim_id FROM push_state WHERE user_id = $1', [w.ana.id]);
+    expect(state[0].claim_id).toBeNull();
+    w.s.clock.now += PUSH_EVERY_MS;
+    await w.api.arrive('cat', 'gift');
+    const next = await w.api.tick();
+    expect(next.lost).toBe(0);
+    expect(w.svc.delivered).toEqual([`d1: ${w.names.cat} gave you a gift`]);
+    const claims = await w.s.db.query<{ state: string; targets: unknown[] }>(
+      'SELECT state, targets FROM push_claims ORDER BY claimed_at',
+    );
+    expect(claims.map((c) => c.state)).toEqual(['abandoned', 'done']);
+    expect(claims.map((c) => c.targets)).toEqual([[], []]);
+  });
+
+  it('terminal claims keep no endpoint snapshots: done and stale-lost clear targets', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    // die in the complete transaction: claim stays dispatching, with targets
+    let transactions = 0;
+    const db = {
+      ...w.s.db,
+      withTransaction: async <T>(fn: (tx: Db) => Promise<T>) => {
+        if (++transactions === 3) throw new Error('worker died after dispatch');
+        return w.s.db.withTransaction(fn);
+      },
+    };
+    await expect(pushTick(db, w.svc.send, () => w.s.clock.now)).rejects.toThrow('worker died after dispatch');
+    const mid = await w.s.db.query<{ state: string; targets: unknown[] }>('SELECT state, targets FROM push_claims');
+    expect(mid[0].state).toBe('dispatching');
+    expect(mid[0].targets).toHaveLength(1);
+    w.s.clock.now += PUSH_EVERY_MS;
+    await w.api.arrive('cat', 'gift');
+    const r = await w.api.tick();
+    expect(r.lost).toBe(1);
+    const claims = await w.s.db.query<{ state: string; targets: unknown[] }>(
+      'SELECT state, targets FROM push_claims ORDER BY claimed_at',
+    );
+    expect(claims.map((c) => c.state)).toEqual(['lost', 'done']);
+    expect(claims.map((c) => c.targets)).toEqual([[], []]);
+  });
+
+  it('user deleted mid-dispatch does not abort the tick for remaining players', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    // a second player with a subscription and something due
+    const ben = await w.s.signIn('ben');
+    const sub = await w.s.req(
+      '/push/subscribe',
+      {
+        method: 'POST',
+        body: JSON.stringify({ platform: 'web', endpoint: endpoint('d2'), keys: { p256dh: P256DH, auth: AUTH }, tz: 'UTC' }),
+        headers: { 'Content-Type': 'application/json' },
+      },
+      ben.token,
+    );
+    expect(sub.status).toBe(204);
+    await w.s.db.query('INSERT INTO inbox (user_id, kind, actor_id, created_at) VALUES ($1, $2, $3, $4)', [
+      ben.id,
+      'gift',
+      w.ana.id,
+      w.s.clock.now,
+    ]);
+    // ana's account is deleted while her dispatch is in flight
+    const send = async (t: PushTarget, msg: { body: string }): Promise<SendResult> => {
+      if (deviceOf(t) === 'd1') await w.s.db.query('DELETE FROM users WHERE id = $1', [w.ana.id]);
+      return w.svc.send(t, msg);
+    };
+    const r = await pushTick(w.s.db, send, () => w.s.clock.now);
+    expect(r.players).toBe(2);
+    expect(w.svc.delivered.some((d) => d.startsWith('d2: '))).toBe(true);
+  });
+
+  it('PUSH_CLAIM_TOKENS=0 is an emergency stop: no claim, rows stay due', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    const r = await pushTick(w.s.db, w.svc.send, () => w.s.clock.now, 500, { PUSH_CLAIM_TOKENS: '0' });
+    expect(r.pushes).toBe(0);
+    expect(w.svc.delivered).toEqual([]);
+    await w.api.tick();
+    expect(w.svc.delivered).toHaveLength(1);
   });
 });
 

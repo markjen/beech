@@ -10,9 +10,10 @@
 //   Run service account (the metadata server), so no key file exists.
 // - Steam (Electron) has no push service for games: the running app shows
 //   its own OS notifications from the 30 s poll (src/platform/notify.ts).
-import { createCipheriv, createECDH, createPrivateKey, createSign, generateKeyPairSync, hkdfSync, randomBytes, type KeyObject } from 'node:crypto';
+import { createCipheriv, createECDH, createPrivateKey, createSign, generateKeyPairSync, hkdfSync, randomBytes, randomUUID, type KeyObject } from 'node:crypto';
 import { connect as http2Connect, type ClientHttp2Session } from 'node:http2';
 import type { Db } from './db.js';
+import { logEvent } from './observability.js';
 import { PUSH_KINDS, type NotifyPref } from './notifyKinds.js';
 
 // ------------------------------------------------------------------ rules
@@ -117,8 +118,15 @@ export interface PushTarget {
   p256dh: string | null;
   auth: string | null;
 }
-/** sent; gone (the push service forgot the device: delete it); failed (try next time) */
-export type SendResult = 'sent' | 'gone' | 'failed';
+/**
+ * sent = the provider accepted the submission (not device delivery — no
+ * provider here reports that); gone = the provider forgot the device
+ * (delete that subscription generation); failed = definite non-acceptance;
+ * unknown = ambiguous (timeout/reset after the request may have landed):
+ * outcome unknown, counted lost and never resubmitted (EffectOutbox loss
+ * policy, specs/tla/EffectOutbox.tla).
+ */
+export type SendResult = 'sent' | 'gone' | 'failed' | 'unknown';
 export type PushSender = (target: PushTarget, msg: PushMessage) => Promise<SendResult>;
 
 export interface PushConfig {
@@ -216,12 +224,23 @@ function webSender(cfg: NonNullable<PushConfig['web']>, fetchImpl: typeof fetch,
   const jwts = new Map<string, { jwt: string; until: number }>();
   return async (t, msg) => {
     if (!t.p256dh || !t.auth) return 'gone';
-    const aud = new URL(t.endpoint).origin;
-    const now = clock();
-    let j = jwts.get(aud);
-    if (!j || j.until < now) {
-      j = { jwt: es256Jwt({ typ: 'JWT' }, { aud, exp: Math.floor(now / 1000) + 12 * 3600, sub: cfg.subject }, key), until: now + 6 * 3600_000 };
-      jwts.set(aud, j);
+    // Everything up to the POST is pre-submit: a throw there (bad endpoint,
+    // VAPID signing, payload encryption) definitely never reached the
+    // provider, so it is 'failed', not the ambiguous 'unknown'.
+    let jwt: string;
+    let body: Buffer;
+    try {
+      const aud = new URL(t.endpoint).origin;
+      const now = clock();
+      let j = jwts.get(aud);
+      if (!j || j.until < now) {
+        j = { jwt: es256Jwt({ typ: 'JWT' }, { aud, exp: Math.floor(now / 1000) + 12 * 3600, sub: cfg.subject }, key), until: now + 6 * 3600_000 };
+        jwts.set(aud, j);
+      }
+      jwt = j.jwt;
+      body = encryptWebPush(Buffer.from(JSON.stringify(msg)), t.p256dh, t.auth);
+    } catch {
+      return 'failed';
     }
     const res = await timed(
       t.endpoint,
@@ -233,9 +252,9 @@ function webSender(cfg: NonNullable<PushConfig['web']>, fetchImpl: typeof fetch,
           TTL: String(24 * 3600),
           Urgency: 'normal',
           Topic: msg.tag.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32),
-          Authorization: `vapid t=${j.jwt}, k=${cfg.publicKey}`,
+          Authorization: `vapid t=${jwt}, k=${cfg.publicKey}`,
         },
-        body: new Uint8Array(encryptWebPush(Buffer.from(JSON.stringify(msg)), t.p256dh, t.auth)),
+        body: new Uint8Array(body),
       },
       fetchImpl,
     );
@@ -260,8 +279,12 @@ function apnsSender(cfg: NonNullable<PushConfig['apns']>, clock: () => number): 
   return (t, msg) =>
     new Promise<SendResult>((resolve) => {
       const now = clock();
-      // Apple wants a token refreshed between 20 and 60 minutes
-      if (jwt.until < now) jwt = { token: es256Jwt({ kid: cfg.keyId }, { iss: cfg.teamId, iat: Math.floor(now / 1000) }, key), until: now + 40 * 60_000 };
+      try {
+        // Apple wants a token refreshed between 20 and 60 minutes
+        if (jwt.until < now) jwt = { token: es256Jwt({ kid: cfg.keyId }, { iss: cfg.teamId, iat: Math.floor(now / 1000) }, key), until: now + 40 * 60_000 };
+      } catch {
+        return resolve('failed'); // pre-submit: signing never reached Apple
+      }
       let req;
       try {
         req = conn().request({
@@ -282,9 +305,12 @@ function apnsSender(cfg: NonNullable<PushConfig['apns']>, clock: () => number): 
       let data = '';
       req.on('response', (h) => (status = Number(h[':status'])));
       req.on('data', (d) => (data += d));
-      req.on('error', () => resolve('failed'));
+      // An error after a 200 response still means Apple accepted it; only
+      // an error with no response is ambiguous.
+      req.on('error', () => resolve(status === 200 ? 'sent' : 'unknown'));
       req.on('close', () => {
         if (status === 200) return resolve('sent');
+        if (!status) return resolve('unknown'); // timed out / reset: may have been accepted
         const reason = (() => {
           try {
             return (JSON.parse(data) as { reason?: string }).reason ?? '';
@@ -314,11 +340,19 @@ function fcmSender(cfg: NonNullable<PushConfig['fcm']>, fetchImpl: typeof fetch,
     return token.value;
   };
   return async (t, msg) => {
+    // The metadata-token fetch is pre-submit: if it fails, nothing was
+    // sent to FCM, so that is 'failed', not the ambiguous 'unknown'.
+    let bearer: string;
+    try {
+      bearer = await accessToken();
+    } catch {
+      return 'failed';
+    }
     const res = await timed(
       `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/messages:send`,
       {
         method: 'POST',
-        headers: { Authorization: `Bearer ${await accessToken()}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: {
             token: t.endpoint,
@@ -352,7 +386,9 @@ export function makeSender(cfg: PushConfig, fetchImpl: typeof fetch = fetch, clo
     try {
       return await s(t, msg);
     } catch {
-      return 'failed';
+      // A thrown send may or may not have reached the provider. Loss
+      // policy: call it unknown and never resubmit this claim.
+      return 'unknown';
     }
   };
 }
@@ -361,21 +397,60 @@ export function makeSender(cfg: PushConfig, fetchImpl: typeof fetch = fetch, clo
 
 /**
  * Lock a player's push state (Push.tla's lock): their push_state row, made if
- * it isn't there. Every request that narrows who or what may reach their
- * devices (block, mute) takes it first, so it waits for a send in progress.
+ * it isn't there. Block/mute take it, so they serialize against a claim and
+ * against the pre-dispatch recheck — but no longer against the send itself,
+ * which happens outside any transaction (claim tokens, migration 58). The
+ * restated guarantee (D1): no dispatch is initiated on a recheck that
+ * observes a block/mute/unsubscribe; a dispatch already in flight when one
+ * lands may still complete.
  */
-export async function lockPush(tx: Db, user: string): Promise<{ last_push_at: number }> {
-  await tx.query('INSERT INTO push_state (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING', [user]);
-  const r = (await tx.query<{ last_push_at: string }>('SELECT last_push_at FROM push_state WHERE user_id = $1 FOR UPDATE', [user]))[0];
-  return { last_push_at: Number(r?.last_push_at ?? 0) };
+export async function lockPush(
+  tx: Db,
+  user: string,
+  create = true,
+): Promise<{ last_push_at: number; claim_id: string | null; claimed_at: number | null } | null> {
+  // create=false (recheck/complete): the claim tx already made the row, so
+  // a missing row means the user was deleted mid-dispatch (push_state
+  // cascades) — answer null instead of FK-throwing on the insert and
+  // aborting the whole tick for the remaining players.
+  if (create)
+    await tx.query(
+      'INSERT INTO push_state (user_id) SELECT $1 WHERE EXISTS (SELECT 1 FROM users WHERE id = $1) ON CONFLICT (user_id) DO NOTHING',
+      [user],
+    );
+  const r = (
+    await tx.query<{ last_push_at: string; claim_id: string | null; claimed_at: string | null }>(
+      'SELECT last_push_at, claim_id, claimed_at FROM push_state WHERE user_id = $1 FOR UPDATE',
+      [user],
+    )
+  )[0];
+  if (!r) return null;
+  return {
+    last_push_at: Number(r.last_push_at),
+    claim_id: r.claim_id ?? null,
+    claimed_at: r.claimed_at === null ? null : Number(r.claimed_at),
+  };
 }
+
+/** a claim older than this with no completion is lost (crashed worker); never
+ * resubmitted. Tick candidates include stale-claim players (stale first)
+ * and recovery runs before the hourly/quiet/subscription gates, so it
+ * fires around this bound, not at the next eligible push. */
+export const PUSH_CLAIM_STALE_MS = 10 * 60_000;
 
 export interface TickResult {
   players: number;
   pushes: number;
+  /** provider accepted the submission; NOT device delivery (unreported by providers) */
+  submitted: number;
+  /** legacy alias of submitted, kept for log/dashboard compatibility */
   sent: number;
   gone: number;
   failed: number;
+  /** ambiguous provider outcome: lost, never resubmitted (loss policy) */
+  unknown: number;
+  /** claims abandoned at recheck or recovered stale */
+  lost: number;
 }
 
 interface InboxPushRow {
@@ -387,9 +462,11 @@ interface InboxPushRow {
   created_at: string;
 }
 
+type SubRow = PushTarget & { tz: string; expires_at: string; generation: string };
+
 function pushSubscriptions(tx: Db, user: string, now: number) {
-  return tx.query<PushTarget & { tz: string; expires_at: string }>(
-    `SELECT p.id::text AS id, p.platform, p.endpoint, p.p256dh, p.auth, p.tz, s.expires_at
+  return tx.query<SubRow>(
+    `SELECT p.id::text AS id, p.platform, p.endpoint, p.p256dh, p.auth, p.tz, p.generation, s.expires_at
        FROM push_subscriptions p JOIN sessions s ON s.token_hash = p.session_hash AND s.user_id = p.user_id
       WHERE p.user_id = $1 AND s.expires_at > $2
       ORDER BY p.id FOR NO KEY UPDATE OF p`,
@@ -423,44 +500,192 @@ async function visiblePushRows(tx: Db, user: string, rows: InboxPushRow[], clock
   );
 }
 
-/** Commit the claim before sending, then recheck eligibility under the row locks. */
+interface Claim {
+  id: string;
+  at: number;
+  ids: string[];
+}
+
+/**
+ * Claim-token dispatch (plan §5.3, migration 58):
+ *  1. claim tx — under the push lock, mark due inbox rows and, if anything
+ *     is showable, commit a claim (claimId + claimed_at on push_state and a
+ *     push_claims row). A stale prior claim is marked lost here, never
+ *     resubmitted.
+ *  2. recheck tx — retake the lock, verify claim currency, re-read
+ *     subscriptions/prefs/blocks/rows; only if still eligible, mark the
+ *     claim dispatching with its target generations and commit. A
+ *     block/mute/unsubscribe observed here means no dispatch is initiated.
+ *  3. dispatch — provider calls outside any transaction, no locks held.
+ *     An in-flight dispatch may complete after a block/mute/unsubscribe
+ *     lands (D1 residual); ambiguous outcomes are unknown/lost.
+ *  4. complete tx — recheck claim currency; record outcome counts; delete
+ *     gone subscriptions only at the exact generation dispatched to, so a
+ *     stale 410 never removes a rebound endpoint.
+ * Terminal claims (done/lost/abandoned, including stale recovery) clear
+ * their endpoint snapshots (`targets`): device tokens and push URLs are
+ * not retained past the dispatch they were captured for.
+ */
 export async function pushPlayer(db: Db, user: string, send: PushSender, clock: () => number, out: TickResult): Promise<void> {
-  const claim = await db.withTransaction(async (tx) => {
-    const { last_push_at } = await lockPush(tx, user);
-    if (clock() - last_push_at < PUSH_EVERY_MS) return;
-    const subs = await pushSubscriptions(tx, user, clock());
+  let recovered: string | undefined;
+  const claim = await db.withTransaction(async (tx): Promise<Claim | undefined> => {
+    const state = await lockPush(tx, user);
+    if (!state) return; // user deleted after candidate selection
     const at = clock();
-    const newest = subs.filter((sub) => Number(sub.expires_at) > at).at(-1);
-    if (!newest || isQuiet(newest.tz, at)) return;
-    const due = await pushRows(tx, user);
-    if (!due.length) return;
-    const shown = await visiblePushRows(tx, user, due, clock);
-    // Mark skipped rows too. A later tick must never replay a committed claim.
-    await tx.query('UPDATE inbox SET pushed_at = $2 WHERE id = ANY($1::bigint[])', [due.map((r) => r.id), at]);
-    if (!shown.length) return;
-    await tx.query('UPDATE push_state SET last_push_at = $2 WHERE user_id = $1', [user, at]);
-    return { at, ids: shown.map((r) => r.id) };
+    // Stale-claim recovery runs before every gate (hourly, quiet hours, no
+    // subscriptions, nothing due): a crashed claim is recovered as lost
+    // around PUSH_CLAIM_STALE_MS, not at the next eligible push an hour
+    // later. Fencing a merely slow worker is correct — its recheck then
+    // observes the pointer gone and abandons without dispatching.
+    const staleClaim =
+      state.claim_id && state.claimed_at !== null && at - state.claimed_at >= PUSH_CLAIM_STALE_MS ? state.claim_id : null;
+    let claimId: string | null = null;
+    let markIds: string[] = [];
+    let shownIds: string[] = [];
+    if (at - state.last_push_at >= PUSH_EVERY_MS) {
+      const subs = await pushSubscriptions(tx, user, at);
+      const newest = subs.filter((sub) => Number(sub.expires_at) > at).at(-1);
+      if (newest && !isQuiet(newest.tz, at)) {
+        const due = await pushRows(tx, user);
+        if (due.length) {
+          const shown = await visiblePushRows(tx, user, due, clock);
+          claimId = shown.length ? randomUUID() : null;
+          // Mark skipped rows too. A later tick must never replay a claim.
+          markIds = due.map((r) => r.id);
+          shownIds = shown.map((r) => r.id);
+        }
+      }
+    }
+    if (!staleClaim && !markIds.length) return;
+    const [row] = await tx.query<{ recovered: number }>(
+      `WITH marked AS (
+         UPDATE inbox SET pushed_at = $2 WHERE id = ANY($1::bigint[]) RETURNING id
+       ), lost AS (
+         UPDATE push_claims SET state = 'lost', completed_at = $2, targets = '[]'::jsonb
+          WHERE id = $5::text AND state IN ('claimed', 'dispatching') RETURNING id
+       ), claimed AS (
+         INSERT INTO push_claims (id, user_id, claimed_at, state, inbox_ids)
+         SELECT $3::text, $4::uuid, $2::bigint, 'claimed', $6::bigint[] WHERE $3::text IS NOT NULL RETURNING id
+       ), state AS (
+         UPDATE push_state
+            SET last_push_at = CASE WHEN $3::text IS NULL THEN last_push_at ELSE $2::bigint END,
+                claim_id = CASE WHEN $3::text IS NOT NULL THEN $3::text WHEN $5::text IS NOT NULL THEN NULL ELSE claim_id END,
+                claimed_at = CASE WHEN $3::text IS NOT NULL THEN $2::bigint WHEN $5::text IS NOT NULL THEN NULL ELSE claimed_at END
+          WHERE user_id = $4 RETURNING user_id
+       )
+       SELECT (SELECT count(*) FROM lost)::int AS recovered`,
+      [markIds, at, claimId, user, staleClaim, shownIds],
+    );
+    // Count recovery only when a claimed/dispatching row actually
+    // transitioned — a pointer left at an already-terminal claim (counted
+    // when it terminated) is just cleared, not counted a second time.
+    if (row?.recovered) {
+      out.lost += row.recovered;
+      recovered = staleClaim ?? undefined;
+    }
+    if (!claimId) return;
+    return { id: claimId, at, ids: shownIds };
   });
+  // log stale recovery per claim so a lost-only tick is not silent
+  if (recovered) logEvent('push_claim_lost', { claim: recovered, reason: 'stale' });
   if (!claim) return;
 
-  await db.withTransaction(async (tx) => {
-    const [state] = await tx.query<{ last_push_at: string }>('SELECT last_push_at FROM push_state WHERE user_id = $1 FOR UPDATE', [user]);
-    if (Number(state?.last_push_at) !== claim.at) return;
-    const subs = await pushSubscriptions(tx, user, clock());
-    if (!subs.length) return;
+  // Recheck immediately before dispatch; committing 'dispatching' is the
+  // point of no return — after it, a crash means unknown/lost, no resubmit.
+  const dispatch = await db.withTransaction(async (tx) => {
+    const state = await lockPush(tx, user, false);
+    const now = clock();
+    const subs = await pushSubscriptions(tx, user, now);
     const rows = await pushRows(tx, user, claim.ids);
     const shown = await visiblePushRows(tx, user, rows, clock);
-    const now = clock();
     const active = subs.filter((sub) => Number(sub.expires_at) > now);
     const newest = active.at(-1);
-    if (!shown.length || !newest || isQuiet(newest.tz, now) || now - claim.at >= PUSH_EVERY_MS) return;
-    out.pushes++;
-    const msg = pushMessage(shown.map((r) => ({ kind: r.kind, name: r.name })));
-    const results = await Promise.all(active.map((s) => send(s, msg).catch((): SendResult => 'failed')));
-    const gone = active.filter((_, i) => results[i] === 'gone').map((s) => s.id);
-    for (const r of results) out[r === 'sent' ? 'sent' : r === 'gone' ? 'gone' : 'failed']++;
-    if (gone.length) await tx.query('DELETE FROM push_subscriptions WHERE id = ANY($1::bigint[])', [gone]);
+    const eligible =
+      state?.claim_id === claim.id && shown.length > 0 && newest && !isQuiet(newest.tz, now) && now - claim.at < PUSH_EVERY_MS;
+    const [row] = await tx.query<{ transitioned: boolean }>(
+      `WITH upd AS (
+         UPDATE push_claims
+            SET state = CASE WHEN $2 THEN 'dispatching' ELSE 'abandoned' END,
+                dispatch_started_at = CASE WHEN $2 THEN $3 ELSE dispatch_started_at END,
+                completed_at = CASE WHEN $2 THEN completed_at ELSE $3 END,
+                targets = CASE WHEN $2 THEN $4::jsonb ELSE '[]'::jsonb END
+          WHERE id = $1 AND state = 'claimed' RETURNING id
+       ), cleared AS (
+         -- An abandoned claim must not leave the pointer at itself, or a
+         -- later stale recovery would count it lost a second time. Only
+         -- clear when the pointer still names this claim (a superseding
+         -- claim's pointer is not ours to clear).
+         UPDATE push_state SET claim_id = NULL, claimed_at = NULL
+          WHERE user_id = $5::uuid AND claim_id = $1::text AND NOT $2 RETURNING user_id
+       )
+       SELECT EXISTS (SELECT 1 FROM upd) AS transitioned`,
+      [
+        claim.id,
+        !!eligible,
+        now,
+        JSON.stringify(eligible ? active.map((sub) => ({ id: sub.id, generation: Number(sub.generation), endpoint: sub.endpoint })) : []),
+        user,
+      ],
+    );
+    if (!eligible) return { abandoned: !!row?.transitioned };
+    return { active, msg: pushMessage(shown.map((r) => ({ kind: r.kind, name: r.name }))) };
   });
+  if ('abandoned' in dispatch) {
+    // Count only an actual claimed -> abandoned transition: if stale
+    // recovery already marked this claim lost, it was counted there.
+    if (dispatch.abandoned) {
+      out.lost++;
+      logEvent('push_claim_abandoned', { claim: claim.id });
+    }
+    return;
+  }
+
+  out.pushes++;
+  const results = await Promise.all(dispatch.active.map((sub) => send(sub, dispatch.msg).catch((): SendResult => 'unknown')));
+  const counts = { submitted: 0, gone: 0, failed: 0, unknown: 0 };
+  for (const r of results) counts[r === 'sent' ? 'submitted' : r]++;
+  out.submitted += counts.submitted;
+  out.sent += counts.submitted;
+  out.gone += counts.gone;
+  out.failed += counts.failed;
+  out.unknown += counts.unknown;
+  if (counts.unknown) out.lost++;
+  const goneTargets = dispatch.active.filter((_, i) => results[i] === 'gone');
+
+  await db.withTransaction(async (tx) => {
+    const state = await lockPush(tx, user, false);
+    const now = clock();
+    // Gone cleanup is generation-bound even if this claim was superseded:
+    // it may only delete the exact subscription generation dispatched to.
+    await tx.query(
+      `WITH gone AS (
+         DELETE FROM push_subscriptions p
+          USING jsonb_to_recordset($5::jsonb) AS g(id bigint, generation bigint, endpoint text)
+          WHERE p.id = g.id AND p.generation = g.generation AND p.endpoint = g.endpoint
+         RETURNING p.id
+       ), done AS (
+         UPDATE push_claims
+            SET state = CASE WHEN $6 > 0 THEN 'lost' ELSE 'done' END,
+                completed_at = $2, submitted = $7, gone = $8, failed = $9, unknown = $6,
+                targets = '[]'::jsonb
+          WHERE id = $1 AND state = 'dispatching' RETURNING id
+       )
+       UPDATE push_state SET claim_id = NULL, claimed_at = NULL
+        WHERE user_id = $3::uuid AND claim_id = $4::text`,
+      [
+        claim.id,
+        now,
+        user,
+        state?.claim_id === claim.id ? claim.id : null,
+        JSON.stringify(goneTargets.map((sub) => ({ id: Number(sub.id), generation: Number(sub.generation), endpoint: sub.endpoint }))),
+        counts.unknown,
+        counts.submitted,
+        counts.gone,
+        counts.failed,
+      ],
+    );
+  });
+  logEvent('push_dispatch', { claim: claim.id, ...counts });
 }
 
 /**
@@ -469,33 +694,57 @@ export async function pushPlayer(db: Db, user: string, send: PushSender, clock: 
  * every accumulated session each minute. The MATERIALIZED CTE and the
  * OFFSET 0 barrier keep the planner from flattening this back into a join
  * over sessions; do not add a sessions(expires_at) index — it is not
- * selective (most sessions are unexpired). Same result set as the plain
- * join: distinct users with a live session, an unpushed inbox row of a
- * pushed kind, and no push inside PUSH_EVERY_MS. Exported for the EXPLAIN
- * regression test (test/tickPlans.test.ts).
+ * selective (most sessions are unexpired). Push candidates are the plain
+ * join's result set: distinct users with a live session, an unpushed inbox
+ * row of a pushed kind, and no push inside PUSH_EVERY_MS. Users with a
+ * stale claim (claimed_at at or before $5) are candidates too, stale first
+ * so the limit cannot starve recovery — recovery must fire around
+ * PUSH_CLAIM_STALE_MS even with no subscription, nothing due, or a push
+ * inside the hour. Exported for the EXPLAIN regression test
+ * (test/tickPlans.test.ts).
  */
 export const PUSH_TICK_CANDIDATES_SQL = `
   WITH subs AS MATERIALIZED (
     SELECT DISTINCT user_id, session_hash FROM push_subscriptions
+  ), candidates AS (
+    SELECT DISTINCT p.user_id, false AS stale
+      FROM subs p
+      JOIN LATERAL (
+        SELECT 1 FROM sessions s
+         WHERE s.token_hash = p.session_hash AND s.user_id = p.user_id AND s.expires_at > $2
+         OFFSET 0
+      ) live ON true
+     WHERE EXISTS (SELECT 1 FROM inbox i WHERE i.user_id = p.user_id AND i.pushed_at IS NULL AND i.kind = ANY($1::text[]))
+       AND NOT EXISTS (SELECT 1 FROM push_state ps WHERE ps.user_id = p.user_id AND ps.last_push_at > $3)
+    UNION ALL
+    SELECT ps.user_id, true AS stale
+      FROM push_state ps
+     WHERE ps.claim_id IS NOT NULL AND ps.claimed_at <= $5
   )
-  SELECT DISTINCT p.user_id
-    FROM subs p
-    JOIN LATERAL (
-      SELECT 1 FROM sessions s
-       WHERE s.token_hash = p.session_hash AND s.user_id = p.user_id AND s.expires_at > $2
-       OFFSET 0
-    ) live ON true
-   WHERE EXISTS (SELECT 1 FROM inbox i WHERE i.user_id = p.user_id AND i.pushed_at IS NULL AND i.kind = ANY($1::text[]))
-     AND NOT EXISTS (SELECT 1 FROM push_state ps WHERE ps.user_id = p.user_id AND ps.last_push_at > $3)
+  SELECT user_id FROM candidates
+   GROUP BY user_id
+   ORDER BY bool_or(stale) DESC
    LIMIT $4`;
 
 /** One tick: every player with a subscription and something due. Safe to run twice at once. */
-export async function pushTick(db: Db, send: PushSender, clock: () => number = Date.now, limit = 500): Promise<TickResult> {
+export async function pushTick(
+  db: Db,
+  send: PushSender,
+  clock: () => number = Date.now,
+  limit = 500,
+  env: Record<string, string | undefined> = process.env,
+): Promise<TickResult> {
   const now = clock();
-  const out: TickResult = { players: 0, pushes: 0, sent: 0, gone: 0, failed: 0 };
+  const out: TickResult = { players: 0, pushes: 0, submitted: 0, sent: 0, gone: 0, failed: 0, unknown: 0, lost: 0 };
+  // Claim-token dispatch is the default (plan §5.3 soak on Postgres).
+  // PUSH_CLAIM_TOKENS=0 is the emergency stop: no claims, no dispatch;
+  // due rows stay unpushed and go out once it is re-enabled — but only
+  // inside the PUSH_FRESH_MS (24 h) window; older rows are then marked
+  // done without a push, like any stale row.
+  if (env.PUSH_CLAIM_TOKENS === '0') return out;
   const players = await db.query<{ user_id: string }>(
     PUSH_TICK_CANDIDATES_SQL,
-    [PUSHED, now, now - PUSH_EVERY_MS, limit],
+    [PUSHED, now, now - PUSH_EVERY_MS, limit, now - PUSH_CLAIM_STALE_MS],
     'push.tick',
   );
   for (const p of players) {

@@ -19,7 +19,7 @@ rest of `npm test` in `server/`. No E2E, no rendering.
 | Beech bucks and trade-ins | `SandBucks.tla` | `bucks.test.ts` | a trade-in of a thing on a beach, the last one traded in twice, bucks lost or minted by spending, trading in or a refund |
 | Piers | `Piers.tla` | `piers.test.ts` | a pier landed after an unlink, two on one beach, a placed pier traded in or given away |
 | Inland sections | `InlandSections.tla` | `sections.test.ts` | a reorder from one device silently undone by another, one section placed on two beaches, a placed section traded in |
-| Push notifications | `Push.tla` | `push.test.ts` | a push sent twice, two in an hour, a push after unsubscribing, signing out, blocking or muting |
+| Push notifications | `Push.tla`, `EffectOutbox.tla` (dispatch) | `push.test.ts` | a push sent twice, two in an hour, a dispatch initiated after a recheck observing unsubscribe/sign-out/block/mute, a stale 410 deleting a rebound subscription |
 | Promo codes | `PromoBucks.tla` | `promo.test.ts` | a capped code oversold, a player using a code twice (standalone + pack race), a bonus not clawed back on refund |
 | Claw and vending machines | `Claw.tla` | `claw.test.ts` | two free goes in one rest, a starter gift twice, a paid try charged without the bucks, a unique prize in two bags or claimed for nobody |
 | Buried finds | `DigFinds.tla` | `digFinds.test.ts` | more than one find per threshold banked, a claim that doesn't subtract, the meter miscounted |
@@ -27,7 +27,7 @@ rest of `npm test` in `server/`. No E2E, no rendering.
 | Checkpoints | `Checkpoints.tla` | `checkpoints.test.ts` | more named checkpoints than the limit, the 16 MB store overfilled by two at once |
 | Sandcastle designs | `Sandcastles.tla` | `sandcastles.test.ts` | two devices saving at the limit, a design saved half-written |
 | Firestore transaction primitives | `FirestoreTx.tla`, `FirestoreSpend.tla` | — (migration plan §6; no server code yet) | a lost commit ack applying a request twice, a stale read overwriting a committed write, a retried callback repeating its side effect, two spends taking the last credit |
-| Effect/outbox dispatch | `EffectOutbox.tla` | — (migration plan §2.5/§5.3/§6; no server code yet) | an effect sent from inside a transaction callback twice (or for a command that aborted), a crash after mark-done-before-send losing it silently, an ambiguous provider ack resubmitted without a dedupe key, a dispatch after block/mute/unsubscribe returned, a stale 410 deleting a rebound subscription, a zombie worker completing a reclaimed effect |
+| Effect/outbox dispatch | `EffectOutbox.tla` | `push.test.ts` (push claim tokens, migration 58, are the first implementation; migration plan §2.5/§5.3/§6) | an effect sent from inside a transaction callback twice (or for a command that aborted), a crash after mark-done-before-send losing it silently, an ambiguous provider ack resubmitted without a dedupe key, a dispatch after block/mute/unsubscribe returned, a stale 410 deleting a rebound subscription, a zombie worker completing a reclaimed effect |
 | Shadow write-replay stream | `ShadowReplay.tla` | — (migration plan §6/§7.1; no server code yet) | a command reserved before commit skipped forever by a watermark snapshot, a two-user gift applied once per aggregate queue, out-of-commit-order shadow history, a crash/restart replay resurrecting a deleted row |
 
 ## How it fits together
@@ -265,7 +265,7 @@ replayed in `sections.test.ts`; the `NoLostUpdate` replay fails with the
 revision check taken out. Run `specs/tla/check.sh --bugs InlandSections`
 to see them.
 
-## Push notifications (`Push.tla`)
+## Push notifications (`Push.tla`; dispatch governed by `EffectOutbox.tla`)
 
 One player, their devices and the push tick
 ([INBOX_NOTIFICATIONS.md](INBOX_NOTIFICATIONS.md), "Push";
@@ -281,27 +281,38 @@ or Cloud Scheduler and the server's own timer).
 | `Read` | `POST /inbox/read` | one `UPDATE` that waits if delivery has locked the inbox row |
 | `Block` | `PUT /blocks/:code` | one transaction: `lockPush` (the `push_state` row `FOR UPDATE`), then the insert |
 | `Mute`, `Unmute` | `PUT /notify-prefs` | take `lockPush` before reading preferences and applying the requested fields |
-| `Subscribe` | `POST /push/subscribe` | one upsert on the endpoint; needs no lock |
-| `Unsubscribe` | `DELETE /push/subscribe` | one `DELETE` that waits for the sender's subscription row lock |
-| `SignOut` | `POST /auth/logout`, or session expiry | logout cascades to the subscription and waits for its row lock. An elapsed session is ineligible even while its row still exists. |
+| `Subscribe` | `POST /push/subscribe` | one upsert on the endpoint; needs no lock; every rebind bumps the subscription `generation` |
+| `Unsubscribe` | `DELETE /push/subscribe` | one `DELETE`; it no longer waits for a send in progress — the pre-dispatch recheck observes the deletion and initiates no dispatch to it |
+| `SignOut` | `POST /auth/logout`, or session expiry | logout cascades to the subscription. An elapsed session is ineligible even while its row still exists. |
 | `Expire` | the push service | — (the next send answers 404/410) |
-| `Claim` | `pushTick` (`POST /push/tick` or the timer) | `pushPlayer` marks due rows and reserves the hour under `lockPush`, then commits before contacting providers |
-| `BeginSend`, `Deliver`, `Finish` | the same tick | a second transaction retakes the push lock, locks subscription and inbox rows, and rechecks eligibility before sending. A 404/410 deletes that subscription. |
-| `Crash` | worker exit or send transaction rollback | discard the in-memory batch. The committed claim survives and subsequent ticks skip it. |
+| `Claim` | `pushTick` (`POST /push/tick` or the timer) | claim transaction under `lockPush`: marks due rows, reserves the hour, commits a claim (`push_claims` + `push_state.claim_id`/`claimed_at`) before contacting providers |
+| `Recheck` | the same tick | a second transaction retakes the push lock, verifies claim currency, re-reads subscriptions/prefs/blocks/rows; only if still eligible does it mark the claim `dispatching` with its target generations and commit. Otherwise the claim is `abandoned` and the pointer cleared |
+| `Dispatch`, `Complete` | the same tick | provider calls outside any transaction, no locks held; completion retakes the lock, rechecks claim currency, records outcome counts, and deletes gone subscriptions only at the exact generation dispatched to |
+| `Crash` | worker exit or transaction rollback | the committed claim survives and is never resubmitted; tick candidates include stale-claim players (stale first) and recovery marks it `lost` at ~10 minutes, before the hourly/quiet/subscription gates |
 
-Invariants: `AtMostOnce` (a row reaches each device at most once),
-`OnePerHour`, `NotAfterGone` (nothing after an unsubscribe or sign-out has
-returned), `NeverBlocked`, `NeverMuted`, `OnlyPushKinds` (never a star),
-`NotInQuietHours`, `SubsHaveSessions`.
+Invariants still built as modeled: `AtMostOnce` (a row reaches each device
+at most once), `OnePerHour`, `OnlyPushKinds` (never a star),
+`NotInQuietHours`, `SubsHaveSessions`. `NotAfterGone`, `NeverBlocked`, and
+`NeverMuted` were the stronger pre-claim-token form (send under lock, so
+nothing landed after an unsubscribe/sign-out/block/mute returned). Since
+claim tokens (migration 58, plan §5.3) the built guarantee is the D1 form
+governed by `EffectOutbox.tla`: **no dispatch is initiated on a recheck
+that observes an unsubscribe, sign-out, block, or mute; a dispatch already
+in flight when one lands may still complete.** Ambiguous provider outcomes
+are `unknown`/`lost` and never resubmitted; `submitted` means
+provider-accepted, not device-delivered.
 
 The unlocked form (read what's due, send, then write it down; nothing
-waits) breaks the first five: two senders push the same rows twice in one
-hour, and an unsubscribe, sign-out, block or mute that lands mid-send
-returns before a push it should have stopped. The fixed model uses symmetry
-reduction for the interchangeable actors, devices, and workers. The tests hold
-sends open at a fake provider to replay those races and inject a rollback after provider
-acceptance to verify that later ticks skip the committed claim. A crash after
-claiming can drop the notification. The inbox entry remains available.
+waits) breaks the invariants above: two senders push the same rows twice in
+one hour, and an unsubscribe, sign-out, block or mute that lands before the
+recheck fails to stop a dispatch. The fixed model uses symmetry reduction
+for the interchangeable actors, devices, and workers. The tests hold sends
+open at a fake provider to replay those races (block/unsubscribe between
+claim and recheck, stale 410 after rebind, crash after claim/dispatch,
+ambiguous outcome, duplicate ticks, user deleted mid-dispatch) and inject a
+rollback after provider acceptance to verify that later ticks skip the
+committed claim. A crash after claiming can drop the notification. The
+inbox entry remains available.
 
 ## Suspending a sender's notes (`NoteSuspension.tla`)
 
@@ -343,7 +354,7 @@ Invariants: `OneADay`, `OncePerRequest`, `OneRowEach`. The check-then-write
 form ("nothing sent today?", then insert) breaks `OneADay` when two sends
 land at once; `server/test/stateMachines/systemMessages.test.ts` sends two
 at once on a fresh day (one goes out), runs transitions and a random walk
-against `systemMessagesModel.ts`. Push delivery is `Push.tla`'s, unchanged:
+against `systemMessagesModel.ts`. Push delivery is the claim-token dispatch above, unchanged:
 `system` is one more pushed kind, under its own `news` preference.
 
 ## Merch store orders (`MerchOrders.tla`)

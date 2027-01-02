@@ -17,14 +17,16 @@
 // (accounts.sessionUser, money.balance x3, beaches.byId/byCode via
 // shoreGraph, readModels.voteCounts): 537. Wave 2 (beaches/social)
 // extracted 12 (beaches.star/unstar/listFavorites, beaches.linkNeighbors
-// x4, readModels.voteCount/myVote/toggleVote x3): 525. When extraction
-// PRs lower the count, lower BASELINE in the same PR.
+// x4, readModels.voteCount/myVote/toggleVote x3): 525. Push claim tokens
+// (migration 58) consolidated the claim mark+state writes into one
+// statement: 524. When extraction PRs lower the count, lower BASELINE in
+// the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 525;
+export const BASELINE = 524;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
