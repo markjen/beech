@@ -156,12 +156,13 @@ The single list of what's left to do, for the owner and for agents.
   [FIRESTORE_REMAINING_SQL.md](FIRESTORE_REMAINING_SQL.md) — 230
   extractable / 82 saga-blocked / 1 offline sites by file and flow.
   Waves 6 pets (49 incl. leaderboard), 7 push+live+shore (38), and
-  8 admin remainder+ledger (47) landed, ratchet 179; remaining
-  extractable is app gameplay remainder 91 +
-  itemSubmissions/paidPulls 5 (wave 9), and ratchet zero needs
-  the §5 merge/delete/system-message sagas (82) plus an explicit
-  `migrations.ts`
-  ratchet exclusion (1).
+  8 admin remainder+ledger (47) and 9a app gameplay part 1 (61)
+  landed, ratchet 118; merge extraction + §5.1 freeze/job/session-
+  generation hardening (migration 61) landed behind
+  accounts.planMerge/executeMerge, ratchet 39. Remaining: app
+  remainder (wave 9b), delete/system-message sagas, the Firestore
+  merge saga steps (tracked gap in stubs.ts), plus an explicit
+  `migrations.ts` ratchet exclusion (1).
 - [ ] **Stage 2 gate remainder: unmodeled §6 saga invariants**
   (2027-01-02, PR #354 review): `AccountMergeSaga.tla` /
   `RefundSaga.tla` descope these explicitly in their headers and the

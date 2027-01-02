@@ -3,10 +3,11 @@
 // moved verbatim, same Db/tx the handler used. Privacy-authoritative
 // reads (findByIdentity, sessionUser) stay PG-served until cutover
 // (§2.7); the Firestore shapes live in firestore.ts. Merge/delete sagas
-// are not here — planMerge/executeMerge/deleteAccount stay tracked.
+// are in pgMerge.ts (§5.1); deleteAccount stays tracked.
 
 import type { Db } from '../db.js';
 import type { AccountProfile, CommandContext, CreateAccountResult, SessionInfo } from './store.js';
+import { StoreError } from './types.js';
 
 // Verbatim from createSession (app.ts): identity joined to its user.
 export async function pgFindByIdentity(
@@ -92,12 +93,19 @@ export async function pgStartSession(
   ctx: CommandContext,
   a: { userId: string; tokenHash: string; ttlMs: number },
 ): Promise<void> {
-  await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
-    a.tokenHash,
-    a.userId,
-    ctx.now,
-    ctx.now + a.ttlMs,
-  ], 'accounts.startSession');
+  // Stamp the user's current session_generation (migration 61, §5.1):
+  // a merge freeze bumps it, invalidating every earlier session. The
+  // INSERT…SELECT inserts nothing for a missing user — RETURNING +
+  // throw (as Firestore's not-found) so no caller hands out a token
+  // with no session row behind it.
+  const rows = await db.query<{ token_hash: string }>(
+    `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, session_generation)
+     SELECT $1, id, $3, $4, session_generation FROM users WHERE id = $2
+     RETURNING token_hash`,
+    [a.tokenHash, a.userId, ctx.now, ctx.now + a.ttlMs],
+    'accounts.startSession',
+  );
+  if (!rows[0]) throw new StoreError('not-found', 'accounts.startSession user does not exist');
 }
 
 // Verbatim expired-session cleanup from createSession.
@@ -249,13 +257,26 @@ export async function pgLookupLinkCode(
 }
 
 // Verbatim from POST /account/link, inside the merge transaction: the
-// code is consumed exactly once, only while unexpired.
-export async function pgConsumeLinkCode(db: Db, ctx: CommandContext, a: { codeHash: string }): Promise<string | null> {
-  const rows = await db.query<{ user_id: string }>(
-    'DELETE FROM account_link_codes WHERE code_hash = $1 AND expires_at > $2 RETURNING user_id',
-    [a.codeHash, ctx.now],
-    'accounts.consumeLinkCode',
-  );
+// code is consumed exactly once, only while unexpired. The merge passes
+// expectedUserId (the survivor): the delete then only fires for that
+// owner's code, so a hash reissued to someone else between lookup and
+// consume reads as code-gone without spending their code.
+export async function pgConsumeLinkCode(
+  db: Db,
+  ctx: CommandContext,
+  a: { codeHash: string; expectedUserId?: string },
+): Promise<string | null> {
+  const rows = a.expectedUserId
+    ? await db.query<{ user_id: string }>(
+        'DELETE FROM account_link_codes WHERE code_hash = $1 AND expires_at > $2 AND user_id = $3 RETURNING user_id',
+        [a.codeHash, ctx.now, a.expectedUserId],
+        'accounts.consumeLinkCode',
+      )
+    : await db.query<{ user_id: string }>(
+        'DELETE FROM account_link_codes WHERE code_hash = $1 AND expires_at > $2 RETURNING user_id',
+        [a.codeHash, ctx.now],
+        'accounts.consumeLinkCode',
+      );
   return rows[0]?.user_id ?? null;
 }
 

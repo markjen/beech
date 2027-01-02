@@ -1,9 +1,24 @@
 import crypto from 'node:crypto';
 
-import type { Db } from './db.js';
+import type { Db } from '../db.js';
+import type { CommandContext, MergePreview, MergeResult } from './store.js';
+import { pgConsumeLinkCode } from './pgAccounts.js';
 
 /**
  * Merging two non-empty Beech accounts (docs/STEAM.md, "Merging accounts").
+ *
+ * Postgres form behind BeechStore accounts.planMerge/executeMerge
+ * (plan §5.1, #330). On Postgres the merge stays ONE transaction —
+ * strictly stronger than the Firestore saga — with saga hardening
+ * around it: freeze both accounts under their row locks, consume the
+ * link code at freeze, bump the absorbed session generation, and
+ * record an account_merges job row (deterministic id from the code
+ * hash) so a duplicate execute after success answers 'merged'
+ * instead of code-gone and a crash rolls everything back for a clean
+ * retry with the same code. The multi-transaction step machine
+ * (planned→frozen→…→done) is the Firestore form, tracked in stubs.ts;
+ * users.merge_state is the fence incoming gift/rating/webhook writes
+ * check, so the same fence works when steps span transactions.
  *
  * Survivor model: the link-code owner's account survives; the account that
  * redeems the code (the "absorbed" account) is folded into it and its user
@@ -18,32 +33,6 @@ import type { Db } from './db.js';
  * the home beach under a fresh id (holding its code), point every
  * beach-keyed row at the new id, then delete the old row.
  */
-
-export interface MergePreview {
-  survivor: { id: string; name: string };
-  absorbed: { id: string; name: string };
-  /** the absorbed account holds nothing to move: the old empty-account fast path */
-  empty: boolean;
-  /** things that stop the merge; empty means it can go ahead */
-  blocks: string[];
-  beaches: { moved: number; survivorHas: number; allowanceAfter: number; overAllowance: boolean };
-  inventory: { rowsMerged: number; rowsMoved: number; quantitySummed: number };
-  /** beech-buck credit (cents) and creator-credit debt (cents) moving to the survivor */
-  creditCents: number;
-  debtCents: number;
-  purchases: number;
-  checkpoints: number;
-  favorites: { moved: number; deduped: number; discarded: number };
-  stars: { moved: number; deduped: number; discarded: number };
-  ratings: { moved: number; discarded: number };
-  neighbors: { linksRetired: number; requestsRetired: number };
-  referrals: { moved: number; dropped: number; reranked: number };
-  submissions: number;
-  inbox: { moved: number; folded: number };
-  sessionsInvalidated: number;
-  /** human-readable lines, in the order the UI shows them */
-  notes: string[];
-}
 
 interface MergeAccount {
   id: string;
@@ -797,4 +786,132 @@ export async function executeAccountMerge(tx: Db, plan: MergePlan, now: number):
   await tx.query('UPDATE user_identities SET user_id = $1 WHERE user_id = $2', [s, a]);
   await tx.query('DELETE FROM sessions WHERE user_id = $1', [a]);
   await tx.query('DELETE FROM users WHERE id = $1', [a]);
+}
+
+/** accounts.planMerge: read-only preview under a transaction so the
+    counts are one snapshot (as the preview route did). 0 writes. */
+export async function pgPlanMerge(
+  db: Db,
+  ctx: CommandContext,
+  a: { survivorId: string; absorbedId: string; beachCap: number },
+): Promise<MergePreview> {
+  // Store-boundary guard (app.ts also refuses self-linking): a
+  // self-merge would fold the account into itself and delete its row.
+  if (a.survivorId === a.absorbedId) {
+    const who = await userRow(db, a.survivorId);
+    if (!who) throw new Error('account not found');
+    const block = 'cannot merge an account into itself';
+    return {
+      survivor: { id: who.id, name: who.name },
+      absorbed: { id: who.id, name: who.name },
+      empty: false,
+      blocks: [block],
+      beaches: { moved: 0, survivorHas: 0, allowanceAfter: 0, overAllowance: false },
+      inventory: { rowsMerged: 0, rowsMoved: 0, quantitySummed: 0 },
+      creditCents: 0,
+      debtCents: 0,
+      purchases: 0,
+      checkpoints: 0,
+      favorites: { moved: 0, deduped: 0, discarded: 0 },
+      stars: { moved: 0, deduped: 0, discarded: 0 },
+      ratings: { moved: 0, discarded: 0 },
+      neighbors: { linksRetired: 0, requestsRetired: 0 },
+      referrals: { moved: 0, dropped: 0, reranked: 0 },
+      submissions: 0,
+      inbox: { moved: 0, folded: 0 },
+      sessionsInvalidated: 0,
+      notes: [block],
+    };
+  }
+  const plan = await db.withTransaction((tx) => planAccountMerge(tx, a.survivorId, a.absorbedId, ctx.now, a.beachCap));
+  return plan.preview;
+}
+
+/**
+ * accounts.executeMerge (§5.1 freeze + progress record, PG atomic form).
+ *
+ * One transaction: lock both user rows in id order (the freeze — every
+ * participating writer that locks its user row serializes here, and
+ * gift/rating/webhook paths additionally check users.merge_state),
+ * re-plan under the locks, and only then consume the link code exactly
+ * once at freeze. Blocked / needs-confirm / code-gone write nothing and
+ * do not spend the code, preserving today's preview semantics.
+ *
+ * On freeze: account_merges job row (id = link-code hash, so a retry
+ * finds it), both users merge_state='frozen', absorbed
+ * session_generation bumped (its sessions read as signed out even
+ * before the row delete). Steps then run verbatim in the same tx;
+ * the job is marked done and the survivor unfrozen before commit.
+ * A crash anywhere rolls back freeze, code consumption and steps
+ * together — retry with the same code is the resume path on PG.
+ * A duplicate execute after commit finds the done job and answers
+ * 'merged' (idempotent), never re-running steps. If either account
+ * is already frozen by another merge, 'in-progress' and nothing is
+ * written. Merged beach count may exceed the allowance; no step
+ * assumes the cap.
+ */
+export async function pgExecuteMerge(
+  db: Db,
+  ctx: CommandContext,
+  a: { survivorId: string; absorbedId: string; beachCap: number; linkCodeHash: string; confirmed: boolean },
+): Promise<MergeResult> {
+  // Store-boundary guard (app.ts also refuses self-linking): a
+  // self-merge would fold the account into itself and delete its row.
+  // Code-gone spends nothing, like the other refusals below.
+  if (a.survivorId === a.absorbedId) return { status: 'code-gone' } as const;
+  return db.withTransaction(async (tx) => {
+    // A done job for this code + parties answers 'merged' without
+    // re-running steps. Checked before the locks (sequential duplicate)
+    // and again when a party row is missing after the lock wait
+    // (concurrent duplicate: the winner held both locks until commit,
+    // so the loser wakes to the absorbed row gone and the job done).
+    const priorDone = async (): Promise<boolean> => {
+      const prior = await tx.query<{ state: string; survivor_id: string; absorbed_id: string }>(
+        'SELECT state, survivor_id, absorbed_id FROM account_merges WHERE id = $1',
+        [a.linkCodeHash],
+        'accounts.executeMerge',
+      );
+      return prior[0]?.state === 'done' && prior[0].survivor_id === a.survivorId && prior[0].absorbed_id === a.absorbedId;
+    };
+    if (await priorDone()) return { status: 'merged' } as const;
+    const locked = new Map<string, string | null>();
+    for (const id of [a.survivorId, a.absorbedId].sort()) {
+      const rows = await tx.query<{ merge_state: string | null }>(
+        'SELECT merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE',
+        [id],
+        'accounts.executeMerge',
+      );
+      if (!rows[0]) return (await priorDone()) ? ({ status: 'merged' } as const) : ({ status: 'code-gone' } as const);
+      locked.set(id, rows[0].merge_state);
+    }
+    if ([...locked.values()].some((v) => v !== null)) return { status: 'in-progress' } as const;
+    const plan = await planAccountMerge(tx, a.survivorId, a.absorbedId, ctx.now, a.beachCap);
+    if (plan.preview.blocks.length) return { status: 'blocked', preview: plan.preview } as const;
+    if (!plan.preview.empty && !a.confirmed) return { status: 'needs-confirm', preview: plan.preview } as const;
+    const claimed = await pgConsumeLinkCode(tx, ctx, { codeHash: a.linkCodeHash, expectedUserId: a.survivorId });
+    if (claimed !== a.survivorId) return { status: 'code-gone' } as const;
+    // Freeze: job record + fence + absorbed session generation bump.
+    await tx.query(
+      `INSERT INTO account_merges (id, survivor_id, absorbed_id, state, step, created_at, updated_at)
+       VALUES ($1, $2, $3, 'frozen', 'freeze', $4, $4)
+       ON CONFLICT (id) DO UPDATE SET survivor_id = EXCLUDED.survivor_id, absorbed_id = EXCLUDED.absorbed_id,
+         state = 'frozen', step = 'freeze', created_at = EXCLUDED.created_at, updated_at = $4, completed_at = NULL`,
+      [a.linkCodeHash, a.survivorId, a.absorbedId, ctx.now],
+      'accounts.executeMerge',
+    );
+    await tx.query("UPDATE users SET merge_state = 'frozen' WHERE id IN ($1, $2)", [a.survivorId, a.absorbedId], 'accounts.executeMerge');
+    await tx.query(
+      'UPDATE users SET session_generation = session_generation + 1 WHERE id = $1',
+      [a.absorbedId],
+      'accounts.executeMerge',
+    );
+    await executeAccountMerge(tx, plan, ctx.now);
+    await tx.query(
+      "UPDATE account_merges SET state = 'done', step = 'done', updated_at = $2, completed_at = $2 WHERE id = $1",
+      [a.linkCodeHash, ctx.now],
+      'accounts.executeMerge',
+    );
+    await tx.query('UPDATE users SET merge_state = NULL WHERE id = $1', [a.survivorId], 'accounts.executeMerge');
+    return { status: 'merged', preview: plan.preview } as const;
+  });
 }

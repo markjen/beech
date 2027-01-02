@@ -65,7 +65,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 118;
+export const BASELINE = 39; // merge extraction (§5.1): accountMerge 78 + app lock loop 1
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 

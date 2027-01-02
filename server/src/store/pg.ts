@@ -65,6 +65,7 @@ import { pgPets } from './pgPets.js';
 import { pgLiveShore, pgShoreReads } from './pgShore.js';
 import { pgAdmin } from './pgAdmin.js';
 import { pgCastleDesigns, pgCheckpoints, pgGameplayEconomy, pgSubmissionSessions } from './pgGameplay.js';
+import { pgExecuteMerge, pgPlanMerge } from './pgMerge.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
 // Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
@@ -116,12 +117,14 @@ export function createPgStore(db: Db): BeechStore {
       lookupLinkCode: (ctx, a) => pgLookupLinkCode(db, ctx, a),
       consumeLinkCode: (ctx, a) => pgConsumeLinkCode(db, ctx, a),
       claimEditSession: (ctx, a) => pgClaimEditSession(db, ctx, a),
+      planMerge: (ctx, a) => pgPlanMerge(db, ctx, a),
+      executeMerge: (ctx, a) => pgExecuteMerge(db, ctx, a),
       checkEditSession: (ctx, a) => pgCheckEditSession(db, ctx, a),
       // Verbatim from requireUser (app.ts): session row joined to its user.
       // Expiry is the caller's call against its clock, as today.
       sessionUser: async (_ctx, { tokenHash }) => {
         const rows = await db.query<{ id: string; name: string; expires_at: string }>(
-          'SELECT u.id, u.name, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1',
+          'SELECT u.id, u.name, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.session_generation = u.session_generation',
           [tokenHash],
           'accounts.sessionUser',
         );

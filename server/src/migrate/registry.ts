@@ -367,6 +367,12 @@ export const MAPPERS: TableMapper[] = [
     notes: 'component-keyed clawback marker (migration 60, plan §5.2); insert is the exactly-once claim',
   }),
   M({
+    table: 'account_merges',
+    target: 'accountMerges/{linkCodeHash}',
+    docPath: (r) => `accountMerges/${str(r, 'id')}`,
+    notes: 'merge job/progress record (migration 61, plan §5.1); id is the link-code hash, state/step are the saga cursor; no FKs, survives absorbed deletion. users.mergeState + sessionGeneration are the freeze fence',
+  }),
+  M({
     table: 'creator_royalties',
     target: 'creatorRoyalties/{hash(purchaseRef)} + royaltyStorePurchases sentinel',
     docPath: (r) => `creatorRoyalties/${sha256(str(r, 'purchase_ref'))}`,

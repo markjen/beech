@@ -120,6 +120,38 @@ export interface SessionInfo {
   expiresAt: number;
 }
 
+/** What merging absorbed into survivor would do (account link preview). */
+export interface MergePreview {
+  survivor: { id: string; name: string };
+  absorbed: { id: string; name: string };
+  /** the absorbed account holds nothing to move: the old empty-account fast path */
+  empty: boolean;
+  /** things that stop the merge; empty means it can go ahead */
+  blocks: string[];
+  beaches: { moved: number; survivorHas: number; allowanceAfter: number; overAllowance: boolean };
+  inventory: { rowsMerged: number; rowsMoved: number; quantitySummed: number };
+  /** beech-buck credit (cents) and creator-credit debt (cents) moving to the survivor */
+  creditCents: number;
+  debtCents: number;
+  purchases: number;
+  checkpoints: number;
+  favorites: { moved: number; deduped: number; discarded: number };
+  stars: { moved: number; deduped: number; discarded: number };
+  ratings: { moved: number; discarded: number };
+  neighbors: { linksRetired: number; requestsRetired: number };
+  referrals: { moved: number; dropped: number; reranked: number };
+  submissions: number;
+  inbox: { moved: number; folded: number };
+  sessionsInvalidated: number;
+  /** human-readable lines, in the order the UI shows them */
+  notes: string[];
+}
+
+export type MergeResult =
+  | { status: 'merged'; preview?: MergePreview }
+  | { status: 'blocked' | 'needs-confirm'; preview: MergePreview }
+  | { status: 'code-gone' | 'in-progress' };
+
 export interface Accounts {
   /** Sign-in identity resolution: the account a verified provider
       identity belongs to. Privacy-authoritative (§2.7): PG-served until
@@ -228,8 +260,20 @@ export interface Accounts {
       refreshes last_seen_at (only when active, as today; sampled via
       ctx.nowAfterLock). Write-set bound: ≤1 edit-session update. */
   checkEditSession(ctx: CommandContext, a: { userId: UserId; token: string; touch: boolean }): Promise<boolean>;
-  planMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number }): Promise<Dto>;
-  executeMerge(ctx: CommandContext, a: { plan: Dto; linkCodeHash: string }): Promise<'merged' | 'in-progress' | 'code-gone' | 'blocked'>;
+  /** Merge preview (plan §5.1): read-only analysis of folding absorbed
+      into survivor, incl. blocks and over-allowance (merged beaches may
+      exceed the creation cap; nothing is deleted to fit). 0 writes. */
+  planMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number }): Promise<MergePreview>;
+  /** Execute the merge. Postgres: freeze both accounts under their row
+      locks, consume the link code exactly once at freeze, record the
+      account_merges job, bump absorbed session generation, run every
+      step in the same transaction (crash = rollback, retry with the
+      same code; duplicate after success = 'merged'). Blocked /
+      needs-confirm / code-gone write nothing and don't spend the code.
+      Firestore: the §5.1 saga (tracked gap) may return 'in-progress'
+      while steps drain. Write-set bound: unbounded (whole-account
+      fold) on PG's one tx; saga steps bounded per step on Firestore. */
+  executeMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number; linkCodeHash: string; confirmed: boolean }): Promise<MergeResult>;
   /** Saga on Firestore (unbounded cascade, plan §5): may return
       'in-progress' while deletion steps drain; Postgres never does. */
   deleteAccount(ctx: CommandContext, a: { userId: UserId }): Promise<WithEffects<{ deleted: boolean }> | 'in-progress'>;
