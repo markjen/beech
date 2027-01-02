@@ -386,6 +386,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
 
 
   // --- catalog helpers (wave 4): submission doc -> snake_case row DTOs ---
+  // An unlinked submission (no product/item) is not an offer, so offerOf
+  // returns null where PG's offerById returns the row with null
+  // product_id/item_id (CreatorOffer's non-null fields are a type lie on
+  // that PG path — see store.ts). Harmless: the sole offerById caller
+  // rejects an unlinked row in matches() either way, and offers/
+  // offerForProduct only ever surface linked rows on both backends.
   const offerOf = (d: Doc): CreatorOffer | null =>
     d.productId && d.itemId
       ? {
@@ -1432,25 +1438,45 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       ...stubArea('catalog', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       listComments: async (_ctx: CommandContext, { itemId }: { itemId: string }) => {
         if (!validId(itemId)) return [];
-        const q = db.collection('items').doc(itemId).collection('comments')
-          .orderBy('createdAt', 'desc').orderBy('commentId', 'desc').limit(100);
-        const snap = ambientTx ? await ambientTx.get(q) : await q.get();
-        const rows = snap.docs.map((d) => d.data() as Doc);
-        const authorIds = [...new Set(rows.map((r) => String(r.userId)).filter(validId))];
-        const authors = authorIds.length
-          ? ambientTx
-            ? await ambientTx.getAll(...authorIds.map((id) => userRef(id)))
-            : await db.getAll(...authorIds.map((id) => userRef(id)))
-          : [];
-        const names = new Map(authors.filter((d) => d.exists).map((d) => [d.id, String((d.data() as Doc).name ?? '')]));
-        // Deleted author: PG's JOIN drops the comment; match it.
-        return rows.filter((r) => names.has(String(r.userId))).map((r) => ({
-          id: String(r.commentId), userId: String(r.userId),
-          name: names.get(String(r.userId)) || 'Someone',
-          body: String(r.body), createdAt: Number(r.createdAt),
-        }));
+        // PG's JOIN drops deleted-author comments before LIMIT 100, so
+        // page past dropped rows until 100 visible comments or the end
+        // (same paging shape as comms.inbox past blocked actors).
+        // Author existence/name is cached across pages: one batch read
+        // per page for authors not seen yet.
+        const names = new Map<string, string | null>();
+        const out: { id: string; userId: string; name: string; body: string; createdAt: number }[] = [];
+        const base = () => db.collection('items').doc(itemId).collection('comments')
+          .orderBy('createdAt', 'desc').orderBy('commentId', 'desc');
+        let q = base().limit(100);
+        for (;;) {
+          const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+          if (!snap.docs.length) break;
+          const rows = snap.docs.map((d) => d.data() as Doc);
+          const unseen = [...new Set(rows.map((r) => String(r.userId)).filter((id) => validId(id) && !names.has(id)))];
+          if (unseen.length) {
+            const authors = ambientTx
+              ? await ambientTx.getAll(...unseen.map((id) => userRef(id)))
+              : await db.getAll(...unseen.map((id) => userRef(id)));
+            // Deleted author: PG's JOIN drops the comment; match it.
+            authors.forEach((d, i) => names.set(unseen[i], d.exists ? String((d.data() as Doc).name ?? '') : null));
+          }
+          for (const r of rows) {
+            const name = names.get(String(r.userId));
+            if (name == null) continue;
+            out.push({
+              id: String(r.commentId), userId: String(r.userId),
+              name: name || 'Someone',
+              body: String(r.body), createdAt: Number(r.createdAt),
+            });
+            if (out.length >= 100) return out;
+          }
+          if (snap.docs.length < 100) break;
+          q = base().startAfter(snap.docs[snap.docs.length - 1]).limit(100);
+        }
+        return out;
       },
       addComment: async (ctx: CommandContext, { itemId, commentId, userId, userName, body }: { itemId: string; commentId: string; userId: string; userName: string; body: string }) => {
+        if (!validId(itemId)) throw new StoreError('conflict', 'catalog.addComment item id is not a document id');
         const ref = db.collection('items').doc(itemId).collection('comments')
           .doc(`${String(ctx.now).padStart(15, '0')}_${commentId}`);
         const data = { commentId, userId, body, createdAt: ctx.now };
@@ -1488,14 +1514,27 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           if (rx !== null && ry !== null && rx !== ry) return ry - rx;
           return Number(y.createdAt) - Number(x.createdAt);
         });
-        const top = rows[0];
-        if (!top) return null;
-        const creator = await get(userRef(String(top.submitterUserId)));
-        if (!creator.exists) return null; // PG JOIN drops a deleted creator
-        return {
-          name: String((creator.data() as Doc).name ?? '') || 'Someone',
-          priceCents: (top.approvedPriceCents as number | null) ?? null,
-        };
+        if (!rows.length) return null;
+        // PG's JOIN drops deleted creators before LIMIT 1, so fall
+        // through the sorted rows to the first whose creator still
+        // exists (batch-read the distinct submitters, as listComments
+        // batch-reads authors).
+        const submitterIds = [...new Set(rows.map((r) => String(r.submitterUserId)).filter(validId))];
+        const creators = submitterIds.length
+          ? ambientTx
+            ? await ambientTx.getAll(...submitterIds.map((id) => userRef(id)))
+            : await db.getAll(...submitterIds.map((id) => userRef(id)))
+          : [];
+        const names = new Map(creators.filter((d) => d.exists).map((d) => [d.id, String((d.data() as Doc).name ?? '')]));
+        for (const row of rows) {
+          const name = names.get(String(row.submitterUserId));
+          if (name === undefined) continue; // deleted creator
+          return {
+            name: name || 'Someone',
+            priceCents: (row.approvedPriceCents as number | null) ?? null,
+          };
+        }
+        return null;
       },
       creatorSubmissions: async (_ctx: CommandContext, { userId }: { userId: string }) => {
         const q = db.collection('itemSubmissions').where('submitterUserId', '==', userId)
@@ -1504,6 +1543,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return snap.docs.map((d) => creatorSubmissionRow(d.data() as Doc));
       },
       adminSubmissions: async (_ctx: CommandContext, { status, offset }: { status: string; offset: number }) => {
+        // Firestore has no cheap OFFSET: limit(offset + 26) reads (and
+        // bills) every skipped doc, and offset is admin-supplied, so cap
+        // the scan at 1000 skipped docs (40 admin pages). Past the cap
+        // the queue reads as ended — a divergence from PG's LIMIT 26
+        // OFFSET, accepted until the command takes a cursor instead.
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1000) return [];
         const q = db.collection('itemSubmissions').where('status', '==', status)
           .orderBy('createdAt', 'desc').orderBy('id', 'desc').limit(offset + 26);
         const snap = ambientTx ? await ambientTx.get(q) : await q.get();

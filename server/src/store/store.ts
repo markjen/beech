@@ -559,7 +559,11 @@ export interface ItemComment {
 /** A creator offer row: the submission linked to a shop product, with the
     fields pricing/royalty decisions read. Snake_case mirrors the Postgres
     row (and the admin/creator JSON built from these rows) so extraction
-    changes no wire shape; the Firestore doc is camelCase and maps here. */
+    changes no wire shape; the Firestore doc is camelCase and maps here.
+    Caveat: product_id/item_id are non-null only for a linked submission.
+    PG's offerById returns an unlinked submission's row with nulls in
+    both fields despite this type; Firestore's offerById returns null
+    for it instead. The sole caller rejects unlinked rows either way. */
 export interface CreatorOffer {
   id: string;
   submitter_user_id: UserId;

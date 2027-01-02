@@ -938,6 +938,56 @@ describe('Firestore BeechStore exemplars', () => {
       .toEqual({ count: 4, average: 4.3, mine: 5 });
     expect(await store.readModels.beachRating(ctx, { beachId: 'gone' }))
       .toEqual({ count: 0, average: null, mine: null });
+  it('catalog: creatorForItem falls through a deleted top creator (PG JOIN parity)', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/runnerup', { name: 'Runner Up' });
+    const sub = (id: string, submitterUserId: string, reviewedAt: number, approvedPriceCents: number) => ({
+      id, submitterUserId, status: 'approved', itemId: 'wavechair',
+      productId: `item_${id}`, approvedPriceCents, forSale: true,
+      reviewedAt, createdAt: reviewedAt,
+    });
+    // Latest approval's creator is deleted; the live runner-up wins,
+    // with the runner-up's price.
+    fake.docs.set('itemSubmissions/subTop', sub('subTop', 'gone', ctx.now + 20_000, 900));
+    fake.docs.set('itemSubmissions/subNext', sub('subNext', 'runnerup', ctx.now + 10_000, 500));
+    expect(await store.catalog.creatorForItem(ctx, { itemId: 'wavechair' }))
+      .toEqual({ name: 'Runner Up', priceCents: 500 });
+    // All creators deleted: null, as PG's JOIN yields no row.
+    fake.docs.delete('users/runnerup');
+    expect(await store.catalog.creatorForItem(ctx, { itemId: 'wavechair' })).toBeNull();
+  });
+
+  it('catalog: listComments pages past deleted authors to fill 100 visible', async () => {
+    const { fake, store } = seeded();
+    // 100 newest comments are by a deleted author; 3 older visible ones
+    // sit past the first page and must still surface (PG drops the
+    // deleted author's rows before LIMIT 100).
+    for (let i = 0; i < 100; i++) {
+      await store.catalog.addComment({ now: ctx.now + 10_000 + i }, { itemId: 'rock', commentId: `ghost${i}`, userId: 'gone', userName: 'Gone', body: 'ghost' });
+    }
+    for (let i = 0; i < 3; i++) {
+      await store.catalog.addComment({ now: ctx.now + i }, { itemId: 'rock', commentId: `live${i}`, userId: 'u1', userName: 'Store Tester', body: `live ${i}` });
+    }
+    expect((await store.catalog.listComments(ctx, { itemId: 'rock' })).map((c) => c.id))
+      .toEqual(['live2', 'live1', 'live0']);
+    await expect(store.catalog.addComment(ctx, { itemId: 'a/b', commentId: 'x', userId: 'u1', userName: 'T', body: 'b' }))
+      .rejects.toBeInstanceOf(StoreError);
+  });
+
+  it('catalog: adminSubmissions caps offset, offerById null for unlinked', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('itemSubmissions/subPending', {
+      id: 'subPending', submitterUserId: 'u1', submitterBeachCode: 'ABC123',
+      name: 'Pending Chair', status: 'pending', productId: null, itemId: null,
+      proposedPriceCents: 500, proposedFrequency: 'shop', createdAt: ctx.now,
+    });
+    expect((await store.catalog.adminSubmissions(ctx, { status: 'pending', offset: 0 })).map((r) => r.id))
+      .toEqual(['subPending']);
+    // Past the read-amplification cap the queue reads as ended.
+    expect(await store.catalog.adminSubmissions(ctx, { status: 'pending', offset: 1001 })).toEqual([]);
+    // Unlinked submission is not an offer (PG returns the null-linked
+    // row; matches() rejects it either way).
+    expect(await store.catalog.offerById(ctx, { submissionId: 'subPending' })).toBeNull();
   });
 
   it('every tracked command throws NotImplementedError on Firestore too', async () => {
