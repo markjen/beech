@@ -26,6 +26,14 @@ try {
 
 let db;
 if (process.env.DATABASE_URL) {
+  if (!process.env.SOURCE_SNAPSHOT) {
+    // Table-by-table reads with no snapshot: a live source can tear
+    // mid-run and produce a manifest matching no single point in time.
+    console.error(
+      'warning: DATABASE_URL without SOURCE_SNAPSHOT — source is not pinned; ' +
+        'the manifest may be torn if the source changes during the run (plan §8.1)',
+    );
+  }
   db = createPgDb({ url: process.env.DATABASE_URL, allowExitOnIdle: true });
 } else {
   // Synthetic empty source: proves the checklist/registry against a freshly

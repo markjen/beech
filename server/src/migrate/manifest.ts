@@ -13,7 +13,9 @@
 // presented token still matches the run that owns the target — a stale
 // worker or partial table run must never sweep another run's documents.
 // assertSweepAllowed is the guard; the write path that calls it does not
-// exist yet in this skeleton.
+// exist yet in this skeleton. The manifest itself carries only a HASH of
+// the fencing token, so the printed/shared manifest JSON (the §8.3 report
+// artifact) never leaks the token and defeats fencing.
 import type { Db } from '../db.js';
 import { assertExpectedCatalog, readCatalog, type Catalog } from './catalog.js';
 import { MAPPER_BY_TABLE, docHash, sha256, type Row } from './registry.js';
@@ -32,7 +34,8 @@ export interface DryRunManifest {
   kind: 'beech-firestore-migration-dry-run';
   version: 1;
   runId: string;
-  fencingToken: string;
+  /** sha256 of the run's fencing token — the raw token is never emitted */
+  fencingTokenHash: string;
   /** caller-supplied identity of the pinned source image, if any */
   sourceSnapshot: string | null;
   catalog: Catalog['totals'] & { flaggedTables: string[] };
@@ -41,7 +44,7 @@ export interface DryRunManifest {
   collections: Record<string, number>;
   totals: { rows: number; plannedDocs: number; plannedSentinels: number };
   /**
-   * Hash of the manifest content excluding runId/fencingToken/sourceSnapshot:
+   * Hash of the manifest content excluding runId/fencingTokenHash/sourceSnapshot:
    * re-running a dry-run over the same source yields the identical hash
    * (idempotency gate, plan §8.1).
    */
@@ -191,7 +194,7 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
     kind: 'beech-firestore-migration-dry-run',
     version: 1,
     runId: opts.runId,
-    fencingToken: opts.fencingToken,
+    fencingTokenHash: sha256(opts.fencingToken),
     sourceSnapshot: opts.sourceSnapshot ?? null,
     ...content,
     manifestHash: sha256(JSON.stringify(content)),
@@ -205,12 +208,12 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
  * refused. The future write path must call this before any delete.
  */
 export function assertSweepAllowed(args: {
-  manifest: Pick<DryRunManifest, 'fencingToken' | 'tables'>;
+  manifest: Pick<DryRunManifest, 'fencingTokenHash' | 'tables'>;
   presentedToken: string;
   /** number of live tables in the catalog the manifest was planned against */
   liveTableCount: number;
 }): void {
-  if (args.presentedToken !== args.manifest.fencingToken) {
+  if (sha256(args.presentedToken) !== args.manifest.fencingTokenHash) {
     throw new Error('sweep refused: fencing token does not match the run that owns the target');
   }
   if (args.manifest.tables.length !== args.liveTableCount) {

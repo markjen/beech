@@ -47,7 +47,12 @@ IDs owned by that run's manifest, only on a full run, and only while the
 presented token matches the run that owns the target — a stale worker or
 partial `--tables` run must never sweep another run's documents
 (`assertSweepAllowed`). Orphan sweeps must also respect backups and
-immutable blob versions (plan §9).
+immutable blob versions (plan §9). The manifest carries only
+`fencingTokenHash` (sha256 of the token), never the raw token, so the
+printed manifest JSON is safe to share as the §8.3 report artifact.
+Nullable path columns (`reports.reporter_id`, `pet_feed_log.feeder_id`,
+both `ON DELETE SET NULL`) get deterministic unique fallback IDs
+carrying the legacy row id, so preserved rows never crash the dry-run.
 
 ## Not in this skeleton
 

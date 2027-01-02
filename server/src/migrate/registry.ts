@@ -88,6 +88,8 @@ export const MAPPERS: TableMapper[] = [
     table: 'edit_sessions',
     target: 'users/{id}/private/editSession (no TTL)',
     docPath: (r) => `users/${str(r, 'user_id')}/private/editSession`,
+    // token is a live lease/bearer credential (migrations.ts edit_sessions)
+    secretColumns: ['token'],
   }),
   M({
     table: 'beach',
@@ -133,8 +135,17 @@ export const MAPPERS: TableMapper[] = [
   M({ table: 'notes', target: 'notes/{ts_id}', docPath: (r) => `notes/${logId(r)}` }),
   M({
     table: 'reports',
-    target: 'reports/{hash(reporter_note)}',
-    docPath: (r) => `reports/${sha256(`${str(r, 'reporter_id')}_${str(r, 'note_id')}`)}`,
+    target: 'reports/{hash(reporter_note)} (null reporter: hash(deleted_id_note))',
+    // reporter_id is ON DELETE SET NULL and the unique index permits
+    // multiple NULL-reporter rows per note, so the fallback must carry the
+    // legacy id to stay unique; 'null-reporter:' cannot collide with a
+    // reporter UUID in the hashed input.
+    docPath: (r) => {
+      const reporter = opt(r, 'reporter_id');
+      return reporter
+        ? `reports/${sha256(`${reporter}_${str(r, 'note_id')}`)}`
+        : `reports/${sha256(`null-reporter:${str(r, 'id')}:${str(r, 'note_id')}`)}`;
+    },
   }),
   M({
     table: 'beach_copies',
@@ -322,8 +333,15 @@ export const MAPPERS: TableMapper[] = [
   }),
   M({
     table: 'pet_feed_log',
-    target: 'beaches/{id}/petFeedLog/{paddedFedAt}_{feederId}',
-    docPath: (r) => `beaches/${str(r, 'beach_id')}/petFeedLog/${padTs(r, 'fed_at')}_${str(r, 'feeder_id')}`,
+    target: 'beaches/{id}/petFeedLog/{paddedFedAt}_{feederId|deleted_id}',
+    // feeder_id is ON DELETE SET NULL; null rows fall back to the legacy
+    // id so each preserved row keeps a deterministic, unique path. (Same
+    // feeder + same fed_at ms is not unique-backed; dryRun duplicate-path
+    // detection fails loudly on that collision instead of overwriting.)
+    docPath: (r) => {
+      const feeder = opt(r, 'feeder_id');
+      return `beaches/${str(r, 'beach_id')}/petFeedLog/${padTs(r, 'fed_at')}_${feeder ?? `deleted_${str(r, 'id')}`}`;
+    },
   }),
   M({
     table: 'pet_bag',
@@ -363,7 +381,8 @@ export const MAPPERS: TableMapper[] = [
     table: 'push_subscriptions',
     target: 'pushSubscriptions/{hash(endpoint)}',
     docPath: (r) => `pushSubscriptions/${sha256(str(r, 'endpoint'))}`,
-    secretColumns: ['p256dh', 'auth'],
+    // endpoint is a device token on iOS/Android (push URL on web)
+    secretColumns: ['endpoint', 'p256dh', 'auth'],
   }),
   M({ table: 'push_state', target: 'users/{id}/private/pushState', docPath: (r) => `users/${str(r, 'user_id')}/private/pushState` }),
   M({

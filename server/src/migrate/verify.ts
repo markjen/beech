@@ -25,7 +25,10 @@
 // collections, per-collection doc counts and canonical hash rollups
 // against the target, FK-turned-reference orphan scans, blob
 // count/bytes/sha256 (incl. object generations), and the redacted report
-// artifact. Do not treat a green report here as §8.3-complete.
+// artifact. Also note: promo surviving uses are compared count-only, not
+// by identity, and duplicate legacy ledger ids in the target would
+// collapse in the per-user map. Do not treat a green report here as
+// §8.3-complete.
 import type { Db } from '../db.js';
 
 export type TargetDocs = Map<string, Record<string, unknown>>;

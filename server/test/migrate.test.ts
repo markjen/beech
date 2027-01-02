@@ -127,6 +127,80 @@ describe('dry-run manifest', () => {
       assertSweepAllowed({ manifest: partial, presentedToken: 'tok-partial', liveTableCount: 59 }),
     ).toThrow(/partial/);
   });
+
+  it('NULL reporter/feeder rows (ON DELETE SET NULL) get unique fallback paths', async () => {
+    const owner = await seedUser('Null Path Owner');
+    const doomed = await seedUser('Null Path Doomed');
+    const beachId = randomUUID();
+    const beachCode = beachId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [beachId, owner.id, beachCode, 'null-path', NOW],
+    );
+    const note = await db.query<{ id: string }>(
+      'INSERT INTO notes (from_id, to_id, beach_id, body, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+      [owner.id, owner.id, beachId, 'report me', NOW],
+    );
+    try {
+      // Two reports on one note: one by the doomed user, one already NULL.
+      // The unique index permits multiple NULL-reporter rows per note, so
+      // after deletion both are NULL and must not collide.
+      await db.query(
+        'INSERT INTO reports (reporter_id, note_id, reason, created_at) VALUES ($1, $2, $3, $4)',
+        [doomed.id, note[0].id, 'spam', NOW],
+      );
+      await db.query(
+        'INSERT INTO reports (reporter_id, note_id, reason, created_at) VALUES (NULL, $1, $2, $3)',
+        [note[0].id, 'spam', NOW],
+      );
+      await db.query(
+        'INSERT INTO pet_feed_log (beach_id, feeder_id, feeder_name, fed_at) VALUES ($1, $2, $3, $4), ($1, $2, $3, $5)',
+        [beachId, doomed.id, 'doomed', NOW, NOW + 1],
+      );
+      await db.query('DELETE FROM users WHERE id = $1', [doomed.id]);
+
+      const manifest = await dryRun(db, {
+        runId: 'run-null-paths',
+        fencingToken: 'tok',
+        tables: ['reports', 'pet_feed_log'],
+      });
+      for (const t of manifest.tables) expect(t.plannedDocs).toBe(t.rows);
+      expect(manifest.tables.find((t) => t.table === 'reports')!.rows).toBeGreaterThanOrEqual(2);
+
+      // Mapper-level: distinct legacy ids -> distinct paths, deterministic.
+      const reports = MAPPERS.find((m) => m.table === 'reports')!;
+      const a = reports.docPath({ id: 1, reporter_id: null, note_id: 7 });
+      expect(a).not.toBe(reports.docPath({ id: 2, reporter_id: null, note_id: 7 }));
+      expect(a).toBe(reports.docPath({ id: 1, reporter_id: null, note_id: 7 }));
+      const feed = MAPPERS.find((m) => m.table === 'pet_feed_log')!;
+      expect(feed.docPath({ id: 9, beach_id: 'b1', feeder_id: null, fed_at: NOW })).toContain(
+        'deleted_9',
+      );
+    } finally {
+      await db.query('DELETE FROM reports WHERE note_id = $1', [note[0].id]);
+      await db.query('DELETE FROM pet_feed_log WHERE beach_id = $1', [beachId]);
+      await db.query('DELETE FROM notes WHERE id = $1', [note[0].id]);
+      await db.query('DELETE FROM beach WHERE id = $1', [beachId]);
+      await db.query('DELETE FROM users WHERE id = $1', [owner.id]);
+    }
+  });
+
+  it('manifest carries only the fencing token hash, never the raw token', async () => {
+    const manifest = await dryRun(db, {
+      runId: 'run-fencing-hash',
+      fencingToken: 'super-secret-fencing-token',
+      tables: ['users'],
+    });
+    expect(JSON.stringify(manifest)).not.toContain('super-secret-fencing-token');
+    expect(manifest.fencingTokenHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('secret policy covers edit-session tokens and push endpoints', () => {
+    expect(MAPPERS.find((m) => m.table === 'edit_sessions')!.secretColumns).toContain('token');
+    expect(MAPPERS.find((m) => m.table === 'push_subscriptions')!.secretColumns).toContain(
+      'endpoint',
+    );
+  });
 });
 
 describe('dry-run guards: collisions, schema, table filter', () => {
