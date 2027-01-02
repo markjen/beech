@@ -197,12 +197,32 @@ The single list of what's left to do, for the owner and for agents.
   migrations runner is now explicitly ratchet-excluded as offline
   schema tooling: **ratchet 0**. Firestore saga steps (merge +
   delete + fan-out) remain tracked gaps in stubs.ts.
-- [ ] **Shadow stream enablement** (mechanism landed dark, migration
-  62, `server/src/store/shadow.ts`): `SHADOW_STREAM` defaults off, no
-  serving path records. Before enablement: every writer participates
-  (counter lock first), dispatch-table coverage for journaled
-  commands, contention measurement of the serializing counter,
-  shadow worker with no provider credentials, §7.4 soak gates.
+- [ ] **Shadow stream enablement** (mechanism + bounded writer
+  participation landed dark, migration 62, `server/src/store/shadow.ts`):
+  `SHADOW_STREAM` defaults off; gift/trade-in/credit-shop buy/star/
+  visit journal through `withShadowCommand` at their app.ts call
+  sites only when the flag is explicitly on (snapshot pause answers
+  503 retryable). Coverage inventory in
+  `server/src/store/shadowCoverage.ts`: all 262 commands classified
+  5 participating / 122 read-only / 135 gap writers with reasons
+  (86 not-yet-wired, 12 external-effect, 10 saga, 9 secret-bearing,
+  8 blob, 5 composition, 3 read-with-side-effect, 2 dev-only),
+  asserted complete in `server/test/shadowWiring.test.ts`; dispatch
+  table in `server/src/store/shadowDispatch.ts`. Synthetic contention:
+  20 concurrent participating commands, contiguous seqs, ~68ms total
+  (~3.4ms/command) on PGlite's single connection (floor; same test on
+  real Postgres in CI). Enablement gate checklist — all required,
+  none claimed: [ ] gap list empty (every writer participates,
+  counter lock first; boundary fences only participants until then);
+  [ ] Firestore dispatch forms for gift/trade/buy/visit (inventory
+  lots; star landed) so replay doesn't stop at their first row;
+  [ ] same-region staging contention/latency measurement (D2);
+  [ ] shadow worker with no provider credentials + restricted IAM,
+  separate shadow database in beech-prod (D13); [ ] snapshot
+  boundary + backfill rehearsal; [ ] §7.4 soak gates (counts by
+  command/outcome, zero unexplained money/privacy mismatches, zero
+  missing commands, injected divergence detected). No production
+  enablement until every box is checked.
 - [ ] **Stage 2 gate remainder: unmodeled §6 saga invariants**
   (2027-01-02, PR #354 review): `AccountMergeSaga.tla` /
   `RefundSaga.tla` descope these explicitly in their headers and the

@@ -827,7 +827,9 @@ Design:
   detection of a deliberately omitted update.
 
 **Mechanism landed dark** (`server/src/store/shadow.ts`, migration 62,
-`SHADOW_STREAM` defaults off, no serving path records yet):
+`SHADOW_STREAM` defaults off; the bounded first participating set —
+gift/trade-in/credit-shop buy/star/visit — is wired at its app.ts
+call sites and journals only when the flag is explicitly on):
 transactional counter locked first by participating commands
 (commit-order seq, abort consumes none), journal row in the primary
 transaction (canonical redacted inputs + result/effect/post-state
@@ -838,9 +840,24 @@ missing/failed predecessor, version-matched compare with
 stale/skipped/incomparable counters. Acceptance tests in
 `server/test/shadowStream.test.ts` (41/42 incl. a real-Postgres
 two-connection variant in CI, two-user gift, worker death, source
-deletion, omitted update). Enablement still requires every writer
-participating, dispatch table coverage, and the §7.4 soak — none of
-that is claimed here.
+deletion, omitted update). Writer-participation coverage is inventoried
+in `server/src/store/shadowCoverage.ts` (all 262 commands classified:
+5 participating / 122 read-only / 135 gap writers with reasons,
+asserted complete in `server/test/shadowWiring.test.ts`) and the
+dispatch table in `server/src/store/shadowDispatch.ts` (one entry per
+participating command; gift/trade/buy/visit Firestore forms still wait
+on inventory lots, so replay stops at their first row until those
+land). Buy journals its priced claim args (grant + royalty refs) via
+an `argsOf` extractor; definite noes throw and roll back unjournaled.
+Synthetic counter contention: 20 concurrent participating commands
+serialize with contiguous seqs in ~68ms on PGlite (~3.4ms/command,
+single-connection floor; CI runs the same test on real Postgres) —
+far above the ~300–600 tuple writes/day production volume, but
+same-region staging measurement is still owed before enablement.
+Enablement still requires every writer participating (gap list empty),
+Firestore dispatch forms, shadow worker credentials/IAM, and the
+§7.4 soak — none of that is claimed here, and there is no production
+enablement.
 
 ### 7.2 Read-shadow
 
