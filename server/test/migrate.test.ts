@@ -1,0 +1,479 @@
+// Firestore migrator skeleton (plan §8, #330): catalog checklist against a
+// migrated PGlite DB, registry completeness, dry-run manifest idempotency
+// and redaction, run fencing, and the independent verifier's money rules
+// (merge ledger double-count is valid, promo lifetime counter survives
+// user deletion, sentinel owner swap is detected).
+import { randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Db } from '../src/db.js';
+import {
+  EXPECTED_CATALOG,
+  MAPPERS,
+  MAPPER_BY_TABLE,
+  SENTINEL_COLLECTIONS,
+  assertExpectedCatalog,
+  assertSweepAllowed,
+  canonicalDoc,
+  docHash,
+  dryRun,
+  parseMigrateCliArgs,
+  readCatalog,
+  verifyMoneyAndSentinels,
+  type TargetDocs,
+} from '../src/migrate/index.js';
+import { openTestDb } from './testDb.js';
+
+let db: Db;
+beforeAll(async () => {
+  db = await openTestDb();
+});
+afterAll(async () => {
+  await db.close();
+});
+
+const NOW = 1_700_000_000_000;
+
+async function seedUser(name: string, credit = 0, debt = 0): Promise<{ id: string; code: string }> {
+  const id = randomUUID();
+  const code = id.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+  await db.query(
+    'INSERT INTO users (id, provider, provider_sub, name, neighbor_code, created_at, credit_cents, creator_credit_debt_cents) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+    [id, 'dev', id, name, code, NOW, credit, debt],
+  );
+  return { id, code };
+}
+
+describe('catalog checklist (plan §1.1, §8.1)', () => {
+  it('matches expected counts on a migrated DB, flagged tables excluded', async () => {
+    const catalog = await readCatalog(db);
+    expect(catalog.totals).toEqual(EXPECTED_CATALOG);
+    expect(() => assertExpectedCatalog(catalog)).not.toThrow();
+    const flagged = catalog.tables.filter((t) => t.flagged).map((t) => t.name);
+    expect(flagged.sort()).toEqual(['beaches_v1', 'schema_migrations']);
+    for (const t of catalog.tables.filter((t) => !t.flagged)) {
+      expect(t.primaryKey.length, t.name).toBeGreaterThan(0);
+    }
+  });
+
+  it('registry covers exactly the live tables, sentinels match Appendix B', async () => {
+    const catalog = await readCatalog(db);
+    const live = catalog.tables.filter((t) => !t.flagged).map((t) => t.name).sort();
+    expect(MAPPERS.map((m) => m.table).sort()).toEqual(live);
+    expect(MAPPERS).toHaveLength(59);
+    expect(SENTINEL_COLLECTIONS).toContain('royaltyStorePurchases');
+    expect(SENTINEL_COLLECTIONS).toHaveLength(15);
+  });
+
+  it('doc paths are deterministic for the same row', () => {
+    const users = MAPPERS.find((m) => m.table === 'users')!;
+    const row = { id: 'u-1', neighbor_code: 'ABC123' };
+    expect(users.docPath(row)).toBe('users/u-1');
+    expect(users.docPath(row)).toBe(users.docPath({ ...row }));
+    expect(users.sentinels!(row)).toEqual([{ path: 'neighborCodes/ABC123', owner: 'u-1' }]);
+  });
+});
+
+describe('dry-run manifest', () => {
+  it('is idempotent: re-run over same source yields identical manifest hash', async () => {
+    const user = await seedUser('Dry Run');
+    await db.query(
+      "INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at) VALUES ($1, 'pack', 300, 'r1', $2)",
+      [user.id, NOW],
+    );
+    const a = await dryRun(db, { runId: 'run-a', fencingToken: 'tok-a' });
+    const b = await dryRun(db, { runId: 'run-b', fencingToken: 'tok-b' });
+    expect(b.manifestHash).toBe(a.manifestHash);
+    expect(a.tables).toHaveLength(59);
+    expect(a.totals.rows).toBeGreaterThanOrEqual(2);
+    expect(a.collections.users).toBeGreaterThanOrEqual(1);
+    expect(a.collections.neighborCodes).toBe(a.tables.find((t) => t.table === 'users')!.rows);
+    const ledger = a.tables.find((t) => t.table === 'credit_ledger')!;
+    expect(ledger.plannedDocs).toBe(ledger.rows);
+    // plannedDocs is unique planned paths; no collisions -> equals rows.
+    expect(a.tables.every((t) => t.plannedDocs === t.rows)).toBe(true);
+    expect(ledger.hashRollup).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('redacts secrets: raw Apple refresh token never appears in the manifest', async () => {
+    const user = await seedUser('Secret Holder');
+    const token = `apple-refresh-${randomUUID()}`;
+    await db.query(
+      'INSERT INTO user_identities (provider, provider_sub, user_id, created_at, apple_refresh_token) VALUES ($1, $2, $3, $4, $5)',
+      ['apple', `sub-${user.id}`, user.id, NOW, token],
+    );
+    const manifest = await dryRun(db, { runId: 'run-secret', fencingToken: 'tok' });
+    expect(JSON.stringify(manifest)).not.toContain(token);
+    expect(JSON.stringify(manifest)).not.toContain('Secret Holder');
+  });
+
+  it('run fencing: stale token and partial runs may never sweep', async () => {
+    const full = await dryRun(db, { runId: 'run-full', fencingToken: 'tok-full' });
+    expect(() =>
+      assertSweepAllowed({ manifest: full, presentedToken: 'tok-full', liveTableCount: 59 }),
+    ).not.toThrow();
+    expect(() =>
+      assertSweepAllowed({ manifest: full, presentedToken: 'tok-stale', liveTableCount: 59 }),
+    ).toThrow(/fencing token/);
+    const partial = await dryRun(db, {
+      runId: 'run-partial',
+      fencingToken: 'tok-partial',
+      tables: ['users'],
+    });
+    expect(partial.tables).toHaveLength(1);
+    expect(() =>
+      assertSweepAllowed({ manifest: partial, presentedToken: 'tok-partial', liveTableCount: 59 }),
+    ).toThrow(/partial/);
+  });
+
+  it('NULL reporter/feeder rows (ON DELETE SET NULL) get unique fallback paths', async () => {
+    const owner = await seedUser('Null Path Owner');
+    const doomed = await seedUser('Null Path Doomed');
+    const beachId = randomUUID();
+    const beachCode = beachId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [beachId, owner.id, beachCode, 'null-path', NOW],
+    );
+    const note = await db.query<{ id: string }>(
+      'INSERT INTO notes (from_id, to_id, beach_id, body, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+      [owner.id, owner.id, beachId, 'report me', NOW],
+    );
+    try {
+      // Two reports on one note: one by the doomed user, one already NULL.
+      // The unique index permits multiple NULL-reporter rows per note, so
+      // after deletion both are NULL and must not collide.
+      await db.query(
+        'INSERT INTO reports (reporter_id, note_id, reason, created_at) VALUES ($1, $2, $3, $4)',
+        [doomed.id, note[0].id, 'spam', NOW],
+      );
+      await db.query(
+        'INSERT INTO reports (reporter_id, note_id, reason, created_at) VALUES (NULL, $1, $2, $3)',
+        [note[0].id, 'spam', NOW],
+      );
+      await db.query(
+        'INSERT INTO pet_feed_log (beach_id, feeder_id, feeder_name, fed_at) VALUES ($1, $2, $3, $4), ($1, $2, $3, $5)',
+        [beachId, doomed.id, 'doomed', NOW, NOW + 1],
+      );
+      await db.query('DELETE FROM users WHERE id = $1', [doomed.id]);
+
+      const manifest = await dryRun(db, {
+        runId: 'run-null-paths',
+        fencingToken: 'tok',
+        tables: ['reports', 'pet_feed_log'],
+      });
+      for (const t of manifest.tables) expect(t.plannedDocs).toBe(t.rows);
+      expect(manifest.tables.find((t) => t.table === 'reports')!.rows).toBeGreaterThanOrEqual(2);
+
+      // Mapper-level: distinct legacy ids -> distinct paths, deterministic.
+      const reports = MAPPERS.find((m) => m.table === 'reports')!;
+      const a = reports.docPath({ id: 1, reporter_id: null, note_id: 7 });
+      expect(a).not.toBe(reports.docPath({ id: 2, reporter_id: null, note_id: 7 }));
+      expect(a).toBe(reports.docPath({ id: 1, reporter_id: null, note_id: 7 }));
+      const feed = MAPPERS.find((m) => m.table === 'pet_feed_log')!;
+      expect(feed.docPath({ id: 9, beach_id: 'b1', feeder_id: null, fed_at: NOW })).toContain(
+        'deleted_9',
+      );
+    } finally {
+      await db.query('DELETE FROM reports WHERE note_id = $1', [note[0].id]);
+      await db.query('DELETE FROM pet_feed_log WHERE beach_id = $1', [beachId]);
+      await db.query('DELETE FROM notes WHERE id = $1', [note[0].id]);
+      await db.query('DELETE FROM beach WHERE id = $1', [beachId]);
+      await db.query('DELETE FROM users WHERE id = $1', [owner.id]);
+    }
+  });
+
+  it('manifest carries only the fencing token hash, never the raw token', async () => {
+    const manifest = await dryRun(db, {
+      runId: 'run-fencing-hash',
+      fencingToken: 'super-secret-fencing-token',
+      tables: ['users'],
+    });
+    expect(JSON.stringify(manifest)).not.toContain('super-secret-fencing-token');
+    expect(manifest.fencingTokenHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('secret policy covers edit-session tokens and push endpoints', () => {
+    expect(MAPPERS.find((m) => m.table === 'edit_sessions')!.secretColumns).toContain('token');
+    expect(MAPPERS.find((m) => m.table === 'push_subscriptions')!.secretColumns).toContain(
+      'endpoint',
+    );
+  });
+});
+
+describe('dry-run guards: collisions, schema, table filter', () => {
+  it('duplicate planned doc paths throw, listing the collision', async () => {
+    const user = await seedUser('Collision');
+    const beachId = randomUUID();
+    const code = beachId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [beachId, user.id, code, '', NOW],
+    );
+    try {
+      // pet_feed_log doc id is beach+fed_at+feeder: two rows, one path.
+      for (let i = 0; i < 2; i++) {
+        await db.query(
+          'INSERT INTO pet_feed_log (beach_id, feeder_id, feeder_name, fed_at) VALUES ($1, $2, $3, $4)',
+          [beachId, user.id, 'Collision', NOW],
+        );
+      }
+      await expect(
+        dryRun(db, { runId: 'run-collide', fencingToken: 'tok', tables: ['pet_feed_log'] }),
+      ).rejects.toThrow(/collisions[\s\S]*petFeedLog/);
+    } finally {
+      await db.query('DELETE FROM pet_feed_log WHERE beach_id = $1', [beachId]);
+      await db.query('DELETE FROM beach WHERE id = $1', [beachId]);
+      await db.query('DELETE FROM users WHERE id = $1', [user.id]);
+    }
+  });
+
+  it('conflicting sentinel owners throw, listing the sentinel', async () => {
+    const user = await seedUser('Sentinel Collision');
+    const beachId = randomUUID();
+    const code = beachId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [beachId, user.id, code, '', NOW],
+    );
+    try {
+      // Two auto checkpoints claiming the same origin slot, different owners.
+      for (let i = 0; i < 2; i++) {
+        await db.query(
+          `INSERT INTO checkpoints (id, owner_id, name, kind, source, origin_beach_id, nx, ny, sand, bytes, objects, created_at)
+           VALUES ($1, $2, 'auto', 'auto', 'beach', $3, 1, 1, $4, 1, 0, $5)`,
+          [randomUUID(), user.id, beachId, new Uint8Array([1]), NOW],
+        );
+      }
+      await expect(
+        dryRun(db, { runId: 'run-sentinel', fencingToken: 'tok', tables: ['checkpoints'] }),
+      ).rejects.toThrow(/conflicting sentinel owners[\s\S]*checkpointSlots|checkpointSlots[\s\S]*conflicting sentinel owners/);
+    } finally {
+      await db.query('DELETE FROM checkpoints WHERE owner_id = $1', [user.id]);
+      await db.query('DELETE FROM beach WHERE id = $1', [beachId]);
+      await db.query('DELETE FROM users WHERE id = $1', [user.id]);
+    }
+  });
+
+  it('opts.schema mismatching current_schema fails loudly', async () => {
+    const current = (await db.query<{ s: string }>('SELECT current_schema() AS s'))[0].s;
+    await expect(
+      dryRun(db, { runId: 'run-schema', fencingToken: 'tok', schema: `${current}_nope` }),
+    ).rejects.toThrow(/schema mismatch/);
+    const ok = await dryRun(db, {
+      runId: 'run-schema-ok',
+      fencingToken: 'tok',
+      schema: current,
+      tables: ['users'],
+    });
+    expect(ok.tables).toHaveLength(1);
+  });
+
+  it('unknown or empty tables filter fails instead of planning less', async () => {
+    await expect(
+      dryRun(db, { runId: 'r', fencingToken: 't', tables: ['userz'] }),
+    ).rejects.toThrow(/unknown table.*userz/);
+    await expect(
+      dryRun(db, { runId: 'r', fencingToken: 't', tables: ['users', 'schema_migrations'] }),
+    ).rejects.toThrow(/unknown table.*schema_migrations/);
+    await expect(dryRun(db, { runId: 'r', fencingToken: 't', tables: [] })).rejects.toThrow(
+      /empty/,
+    );
+  });
+});
+
+describe('CLI args', () => {
+  it('accepts --dry-run with optional --tables', () => {
+    expect(parseMigrateCliArgs(['--dry-run'])).toEqual({ tables: undefined });
+    expect(parseMigrateCliArgs(['--dry-run', '--tables=users,beach'])).toEqual({
+      tables: ['users', 'beach'],
+    });
+  });
+  it('rejects unknown flags, positionals, and malformed --tables', () => {
+    expect(() => parseMigrateCliArgs(['--dry-run', '--wipe'])).toThrow(/unknown argument: --wipe/);
+    expect(() => parseMigrateCliArgs(['--dry-run', 'users'])).toThrow(/unknown argument/);
+    expect(() => parseMigrateCliArgs(['--tables=users'])).toThrow(/only --dry-run/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--tables='])).toThrow(/--tables/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--tables=users,'])).toThrow(/--tables/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--tables=users', '--tables=beach'])).toThrow(
+      /duplicate --tables/,
+    );
+    expect(() => parseMigrateCliArgs(['--dry-run', '--dry-run'])).toThrow(/duplicate --dry-run/);
+  });
+});
+
+describe('canonicalDoc', () => {
+  const beach = MAPPER_BY_TABLE.get('beach')!;
+  it('nested JSONB key order does not change the hash; array order does', () => {
+    const a = { id: 'b1', items: { shell: 2, meta: { z: 1, a: [{ y: 2, x: 1 }] } } };
+    const b = { items: { meta: { a: [{ x: 1, y: 2 }], z: 1 }, shell: 2 }, id: 'b1' };
+    expect(docHash(beach, a)).toBe(docHash(beach, b));
+    expect(canonicalDoc(beach, a)).toEqual(canonicalDoc(beach, b));
+    const reordered = { id: 'b1', items: { shell: 2, meta: { z: 1, a: [{ y: 2, x: 1 }, 3] } } };
+    expect(docHash(beach, reordered)).not.toBe(docHash(beach, a));
+  });
+  it('string-form blob hashes content bytes, not the text representation', () => {
+    const bytes = Buffer.from([0x00, 0xff, 0x10]);
+    const fromBuffer = canonicalDoc(beach, { id: 'b1', sand: bytes });
+    const fromHexText = canonicalDoc(beach, { id: 'b1', sand: '\\x00ff10' });
+    const fromJsonBuffer = canonicalDoc(beach, {
+      id: 'b1',
+      sand: { type: 'Buffer', data: [0, 255, 16] },
+    });
+    expect(fromHexText).toEqual(fromBuffer);
+    expect(fromJsonBuffer).toEqual(fromBuffer);
+    expect((fromBuffer.sand as { bytes: number }).bytes).toBe(3);
+    expect(() => canonicalDoc(beach, { id: 'b1', sand: 'not-hex-text' })).toThrow(/non-hex/);
+  });
+});
+
+describe('independent verifier (plan §8.3)', () => {
+  it('merge double-count is valid: 300 balance with 600 ledger sum passes', async () => {
+    // Survivor absorbed an account: original 300 entry moved over AND a
+    // merge entry added, balance 300. Ledger-sum equality would false-alarm.
+    const user = await seedUser('Merged', 300, 0);
+    const e1 = await db.query<{ id: string }>(
+      "INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at) VALUES ($1, 'pack', 300, 'orig', $2) RETURNING id",
+      [user.id, NOW],
+    );
+    const e2 = await db.query<{ id: string }>(
+      "INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at) VALUES ($1, 'merge', 300, 'merge-1', $2) RETURNING id",
+      [user.id, NOW + 1],
+    );
+    const target: TargetDocs = new Map([
+      [`users/${user.id}`, { credit_cents: 300, creator_credit_debt_cents: 0 }],
+      [
+        `users/${user.id}/creditLedger/${NOW}_${e1[0].id}`,
+        { legacy_id: String(e1[0].id), kind: 'pack', amount_cents: 300, ref: 'orig', created_at: NOW },
+      ],
+      [
+        `users/${user.id}/creditLedger/${NOW + 1}_${e2[0].id}`,
+        { legacy_id: String(e2[0].id), kind: 'merge', amount_cents: 300, ref: 'merge-1', created_at: NOW + 1 },
+      ],
+      [`neighborCodes/${user.code}`, { owner: user.id }],
+    ]);
+    const report = await verifyMoneyAndSentinels(db, target);
+    const mine = report.mismatches.filter((m) => m.subject.includes(user.id) || m.subject.includes(user.code));
+    expect(mine).toEqual([]);
+  });
+
+  it('credit/debt/ledger mismatches are reported per component', async () => {
+    const user = await seedUser('Mismatch', 100, 50);
+    const target: TargetDocs = new Map([
+      [`users/${user.id}`, { credit_cents: 90, creator_credit_debt_cents: 0 }],
+      [`neighborCodes/${user.code}`, { owner: user.id }],
+    ]);
+    const report = await verifyMoneyAndSentinels(db, target);
+    const kinds = report.mismatches.filter((m) => m.subject.includes(user.id)).map((m) => m.kind);
+    expect(kinds).toContain('credit');
+    expect(kinds).toContain('debt');
+  });
+
+  it('promo exhaustion survives user deletion; counter is not rebuilt from uses', async () => {
+    const user = await seedUser('Promo User');
+    const code = `P${randomUUID().slice(0, 8).toUpperCase()}`;
+    await db.query(
+      'INSERT INTO promo_codes (code, kind, value, max_uses, uses, active, created_at) VALUES ($1, $2, 100, 1, 1, true, $3)',
+      [code, 'bucks', NOW],
+    );
+    await db.query(
+      'INSERT INTO promo_uses (code, user_id, created_at) VALUES ($1, $2, $3)',
+      [code, user.id, NOW],
+    );
+    // Deleting the user cascades the use row away; the counter stays 1.
+    await db.query('DELETE FROM users WHERE id = $1', [user.id]);
+    const surviving = await db.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM promo_uses WHERE code = $1',
+      [code],
+    );
+    expect(surviving[0].n).toBe(0);
+
+    // Correct target: lifetime counter 1, zero surviving uses -> ok.
+    const good: TargetDocs = new Map([[`promoCodes/${code}`, { uses: 1 }]]);
+    const goodReport = await verifyMoneyAndSentinels(db, good);
+    expect(goodReport.mismatches.filter((m) => m.subject.includes(code))).toEqual([]);
+
+    // Rebuilt-from-uses target: counter 0 would reopen the exhausted promo.
+    const bad: TargetDocs = new Map([[`promoCodes/${code}`, { uses: 0 }]]);
+    const badReport = await verifyMoneyAndSentinels(db, bad);
+    const badKinds = badReport.mismatches.filter((m) => m.subject.includes(code)).map((m) => m.kind);
+    expect(badKinds).toEqual(['promo-lifetime-counter']);
+  });
+
+  it('sentinel owner swap is detected even though counts match', async () => {
+    const a = await seedUser('Owner A');
+    const b = await seedUser('Owner B');
+    const target: TargetDocs = new Map([
+      [`users/${a.id}`, { credit_cents: 0, creator_credit_debt_cents: 0 }],
+      [`users/${b.id}`, { credit_cents: 0, creator_credit_debt_cents: 0 }],
+      // swapped owners: two sentinels present, both wrong
+      [`neighborCodes/${a.code}`, { owner: b.id }],
+      [`neighborCodes/${b.code}`, { owner: a.id }],
+    ]);
+    const report = await verifyMoneyAndSentinels(db, target);
+    const swaps = report.mismatches.filter(
+      (m) => m.kind === 'sentinel-owner' && (m.subject.includes(a.code) || m.subject.includes(b.code)),
+    );
+    expect(swaps).toHaveLength(2);
+  });
+});
+
+describe('runtime isolation (ratchet exclusion guard)', () => {
+  // The migrate/ raw-SQL ratchet exclusion is only sound while no runtime
+  // file imports it, in any form: static from, side-effect import,
+  // dynamic import(), require(), and specifiers without a trailing slash
+  // ('./migrate', './migrate.js') that resolve to migrate/index.
+  const importsMigrate = (src: string): boolean => {
+    const specifier =
+      /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(['"`])([^'"`]+)\1/g;
+    for (const m of src.matchAll(specifier)) {
+      const segments = m[2].split('/');
+      if (segments.some((seg) => seg === 'migrate' || /^migrate\.(?:js|ts|mts|mjs)$/.test(seg))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  it('detector catches every import form', () => {
+    for (const src of [
+      "import { dryRun } from './migrate/manifest.js';",
+      "import { dryRun } from './migrate';",
+      "import { dryRun } from '../migrate.js';",
+      "import './migrate/index.js';",
+      "import './migrate';",
+      "const m = await import('./migrate/manifest.js');",
+      'const m = await import(`./migrate`);',
+      "export { dryRun } from './migrate/index.js';",
+      "const m = require('./migrate');",
+    ]) {
+      expect(importsMigrate(src), src).toBe(true);
+    }
+    for (const src of [
+      "import { x } from './migration.js';",
+      "import { x } from './migrated/index.js';",
+      "import { x } from './store/migrateHelper.js';",
+      "import { x } from './db.js';",
+    ]) {
+      expect(importsMigrate(src), src).toBe(false);
+    }
+  });
+
+  it('no server runtime file imports migrate/', () => {
+    const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
+    const walk = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+        e.isDirectory()
+          ? walk(join(dir, e.name))
+          : /\.(?:ts|mts|js|mjs)$/.test(e.name)
+            ? [join(dir, e.name)]
+            : [],
+      );
+    const offenders = walk(srcDir)
+      .filter((f) => !f.startsWith(join(srcDir, 'migrate') + '/'))
+      .filter((f) => importsMigrate(readFileSync(f, 'utf8')));
+    expect(offenders).toEqual([]);
+  });
+});
