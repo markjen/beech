@@ -307,26 +307,31 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       },
       // Home beach doc + beachCodes sentinel, created only when the
       // beach doc is missing (PG ON CONFLICT DO NOTHING on the PK).
+      // A sentinel naming another beach is that same conflict: succeed
+      // silently without a home beach, never fail the sign-in. When
+      // the beach doc exists but its sentinel is missing (migration
+      // gap), repair the sentinel so byCode heals on the next sign-in.
       ensureHomeBeach: async (_ctx, { userId }) => {
         if (!validId(userId)) return;
         const beachRef = db.collection('beaches').doc(userId);
         await runTx('accounts.ensureHomeBeach', async (tx) => {
           const [beach, user] = await tx.getAll(beachRef, userRef(userId));
-          if (beach.exists || !user.exists) return;
+          if (!user.exists) return;
           const u = user.data() as Doc;
-          const code = String(u.neighborCode ?? '');
+          const code = String((beach.exists ? (beach.data() as Doc).code : u.neighborCode) ?? '');
           if (!validId(code)) return;
-          const sentinel = await tx.get(db.collection('beachCodes').doc(code));
-          if (sentinel.exists && (sentinel.data() as Doc).beachId !== userId) {
-            throw new StoreError('conflict', 'accounts.ensureHomeBeach neighbor code already names another beach');
+          const sentinelRef = db.collection('beachCodes').doc(code);
+          const sentinel = await tx.get(sentinelRef);
+          if (sentinel.exists && (sentinel.data() as Doc).beachId !== userId) return;
+          if (!beach.exists) {
+            tx.set(beachRef, {
+              name: String(u.name ?? ''), beach_name: '', owner_id: userId, code,
+              created_at: String(u.createdAt ?? ''), location: null, updated_at: null,
+              version: 0, on_shore: true, saved: false, pier: false, sections: null,
+              rating_count: 0, rating_avg: null, home: true,
+            });
           }
-          tx.set(beachRef, {
-            name: String(u.name ?? ''), beach_name: '', owner_id: userId, code,
-            created_at: String(u.createdAt ?? ''), location: null, updated_at: null,
-            version: 0, on_shore: true, saved: false, pier: false, sections: null,
-            rating_count: 0, rating_avg: null, home: true,
-          });
-          if (!sentinel.exists) tx.set(db.collection('beachCodes').doc(code), { beachId: userId });
+          if (!sentinel.exists) tx.set(sentinelRef, { beachId: userId });
         });
       },
       refreshProviderName: async (_ctx, { userId, name }) => {
@@ -376,10 +381,14 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           throw new StoreError('conflict', 'accounts.startSession id/tokenHash is not a document id');
         }
         const expiresAt = ctx.now + ttlMs;
+        const sessionRef = db.collection('sessions').doc(tokenHash);
         await runTx('accounts.startSession', async (tx) => {
-          const user = await tx.get(userRef(userId));
+          const [user, existing] = await tx.getAll(userRef(userId), sessionRef);
           if (!user.exists) throw new StoreError('not-found', 'accounts.startSession user does not exist');
-          tx.set(db.collection('sessions').doc(tokenHash), {
+          // PG's PK insert throws on a duplicate token hash; never
+          // silently reassign an existing session to another user.
+          if (existing.exists) throw new StoreError('conflict', 'accounts.startSession token hash already exists');
+          tx.set(sessionRef, {
             userId, createdAt: ctx.now, expiresAt,
             sessionGeneration: Number((user.data() as Doc).sessionGeneration ?? 0),
             expireAt: new Date(expiresAt),
@@ -390,6 +399,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         if (!validId(userId)) return;
         const expired = () =>
           db.collection('sessions').where('userId', '==', userId).where('expiresAt', '<', ctx.now);
+        // Ambient: batches cannot commit separately, so the deletes join
+        // the caller's transaction — write set bounded by that
+        // composition (the user's expired sessions), as markRead's is.
         if (ambientTx) {
           const snap = await ambientTx.get(expired());
           for (const d of snap.docs) ambientTx.delete(d.ref);
@@ -441,10 +453,13 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         }
         const ref = db.collection('identities').doc(`${provider}_${sha256(sub)}`);
         return runTx('accounts.attachIdentity', async (tx) => {
-          const existing = await tx.get(ref);
+          const [existing, user] = await tx.getAll(ref, userRef(userId));
           if (existing.exists) {
             return (existing.data() as Doc).userId === userId ? ('already-mine' as const) : ('owned-by-other' as const);
           }
+          // PG's FK rejects a dangling identity; one left behind would
+          // block a later legitimate attach as owned-by-other.
+          if (!user.exists) throw new StoreError('not-found', 'accounts.attachIdentity user does not exist');
           tx.set(ref, {
             provider, sub, userId, createdAt: ctx.now,
             appleRefreshToken: null, appleClientId: null,
@@ -477,29 +492,52 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             : [];
         });
       },
-      // Own prior codes replaced in the same tx; expired codes elsewhere
-      // are TTL's job (PG sweeps them here — lookup/consume check expiry
-      // either way, so the difference is unobservable).
+      // Own prior codes replaced; expired codes elsewhere are TTL's job
+      // (PG sweeps them here — lookup/consume check expiry either way,
+      // so the difference is unobservable). Write set ≤500/tx: priors
+      // beyond 499 (only reachable via migration/concurrent issue —
+      // steady state is ≤1) drain in 499-delete batches before the
+      // final tx deletes the rest and sets the new code. Composed into
+      // an ambient transact, batches cannot commit separately, so all
+      // priors are read before any write in the one tx (write set then
+      // bounded by the caller's composition, as markRead's is).
       issueLinkCode: async (ctx, { userId, codeHash, ttlMs }) => {
         if (!validId(userId) || !validId(codeHash)) {
           throw new StoreError('conflict', 'accounts.issueLinkCode id/codeHash is not a document id');
         }
         const expiresAt = ctx.now + ttlMs;
         const ref = db.collection('accountLinkCodes').doc(codeHash);
-        await runTx('accounts.issueLinkCode', async (tx) => {
-          const [own, existing] = await Promise.all([
-            tx.get(db.collection('accountLinkCodes').where('userId', '==', userId)),
-            tx.get(ref),
-          ]);
-          if (existing.exists) {
-            const v = existing.data() as Doc;
-            if (v.userId !== userId && Number(v.expiresAt) > ctx.now) {
-              throw new StoreError('conflict', 'accounts.issueLinkCode code hash already issued');
-            }
+        const ownQuery = () => db.collection('accountLinkCodes').where('userId', '==', userId);
+        const checkExisting = (existing: { exists: boolean; data: () => unknown }) => {
+          if (!existing.exists) return;
+          const v = existing.data() as Doc;
+          if (v.userId !== userId && Number(v.expiresAt) > ctx.now) {
+            throw new StoreError('conflict', 'accounts.issueLinkCode code hash already issued');
           }
-          for (const d of own.docs) tx.delete(d.ref);
-          tx.set(ref, { userId, createdAt: ctx.now, expiresAt, expireAt: new Date(expiresAt) });
-        });
+        };
+        if (ambientTx) {
+          await runTx('accounts.issueLinkCode', async (tx) => {
+            const [own, existing] = await Promise.all([tx.get(ownQuery()), tx.get(ref)]);
+            checkExisting(existing);
+            for (const d of own.docs) tx.delete(d.ref);
+            tx.set(ref, { userId, createdAt: ctx.now, expiresAt, expireAt: new Date(expiresAt) });
+          });
+          return { expiresAt };
+        }
+        for (;;) {
+          const done = await runTx('accounts.issueLinkCode', async (tx) => {
+            const [own, existing] = await Promise.all([tx.get(ownQuery().limit(500)), tx.get(ref)]);
+            checkExisting(existing);
+            if (own.docs.length === 500) {
+              for (const d of own.docs.slice(0, 499)) tx.delete(d.ref);
+              return false;
+            }
+            for (const d of own.docs) tx.delete(d.ref);
+            tx.set(ref, { userId, createdAt: ctx.now, expiresAt, expireAt: new Date(expiresAt) });
+            return true;
+          });
+          if (done) break;
+        }
         return { expiresAt };
       },
       lookupLinkCode: async (_ctx, { codeHash }) => {
@@ -527,7 +565,10 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return runTx('accounts.claimEditSession', async (tx) => {
           const [user, prev] = await tx.getAll(userRef(userId), ref);
           if (!user.exists) throw new StoreError('not-found', 'accounts.claimEditSession user does not exist');
-          tx.set(ref, { token, createdAt: ctx.now, lastSeenAt: ctx.now });
+          // Sampled after the serializing read-set, not at handler time,
+          // so lock contention does not stale the timestamps.
+          const now = ctx.nowAfterLock?.() ?? ctx.now;
+          tx.set(ref, { token, createdAt: now, lastSeenAt: now });
           return { wasEditing: prev.exists };
         });
       },
@@ -541,7 +582,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return runTx('accounts.checkEditSession', async (tx) => {
           const doc = await tx.get(ref);
           const active = doc.exists && (doc.data() as Doc).token === token;
-          if (active) tx.update(ref, { lastSeenAt: ctx.now });
+          if (active) tx.update(ref, { lastSeenAt: ctx.nowAfterLock?.() ?? ctx.now });
           return active;
         });
       },

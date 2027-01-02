@@ -262,10 +262,13 @@ export async function pgClaimEditSession(
   return db.withTransaction(async (tx) => {
     await tx.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [a.userId], 'accounts.claimEditSession');
     const prev = await tx.query('SELECT 1 FROM edit_sessions WHERE user_id = $1', [a.userId], 'accounts.claimEditSession');
+    // Sampled inside the lock (the old handler stamped Date.now() here),
+    // not at handler time before the lock wait.
+    const now = ctx.nowAfterLock?.() ?? ctx.now;
     await tx.query(
       `INSERT INTO edit_sessions (user_id, token, created_at, last_seen_at) VALUES ($1, $2, $3, $3)
        ON CONFLICT (user_id) DO UPDATE SET token = EXCLUDED.token, created_at = EXCLUDED.created_at, last_seen_at = EXCLUDED.last_seen_at`,
-      [a.userId, a.token, ctx.now],
+      [a.userId, a.token, now],
       'accounts.claimEditSession',
     );
     return { wasEditing: prev.length > 0 };
@@ -283,7 +286,7 @@ export async function pgCheckEditSession(
   const rows = await db.query<{ token: string }>('SELECT token FROM edit_sessions WHERE user_id = $1', [a.userId], 'accounts.checkEditSession');
   const active = !!rows[0] && rows[0].token === a.token;
   if (active && a.touch) {
-    await db.query('UPDATE edit_sessions SET last_seen_at = $2 WHERE user_id = $1', [a.userId, ctx.now], 'accounts.checkEditSession');
+    await db.query('UPDATE edit_sessions SET last_seen_at = $2 WHERE user_id = $1', [a.userId, ctx.nowAfterLock?.() ?? ctx.now], 'accounts.checkEditSession');
   }
   return active;
 }

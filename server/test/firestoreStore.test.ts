@@ -688,6 +688,51 @@ describe('Firestore BeechStore exemplars', () => {
     expect(fake.docs.get('users/u-link/private/editSession')).toMatchObject({ token: 'edit-2', lastSeenAt: ctx.now + 5000 });
   });
 
+  it('accounts: review-nit invariants (sentinel repair/conflict, session PK, identity FK, batched link codes, post-lock stamps)', async () => {
+    const { fake, store } = seeded();
+    await store.accounts.createAccount(ctx, {
+      id: 'u-nits', provider: 'dev', sub: 'nits', name: 'Nits', neighborCode: 'NITS01', email: null,
+    });
+    // Beach exists, sentinel missing: ensure repairs the byCode gap.
+    fake.docs.set('beaches/u-nits', { name: 'Nits', beach_name: '', owner_id: 'u-nits', code: 'NITS01' });
+    await store.accounts.ensureHomeBeach(ctx, { userId: 'u-nits' });
+    expect(fake.docs.get('beachCodes/NITS01')).toEqual({ beachId: 'u-nits' });
+    // Sentinel naming another beach: silent success, no beach created
+    // (PG ON CONFLICT DO NOTHING), sign-in never fails on it.
+    await store.accounts.createAccount(ctx, {
+      id: 'u-nits2', provider: 'dev', sub: 'nits2', name: 'Two', neighborCode: 'NITS02', email: null,
+    });
+    fake.docs.set('beachCodes/NITS02', { beachId: 'someone-else' });
+    await store.accounts.ensureHomeBeach(ctx, { userId: 'u-nits2' });
+    expect(fake.docs.has('beaches/u-nits2')).toBe(false);
+    expect(fake.docs.get('beachCodes/NITS02')).toEqual({ beachId: 'someone-else' });
+    // Duplicate session hash throws and leaves the original owner.
+    await store.accounts.startSession(ctx, { userId: 'u-nits', tokenHash: 'dup-hash', ttlMs: 1000 });
+    await expect(store.accounts.startSession(ctx, { userId: 'u-nits2', tokenHash: 'dup-hash', ttlMs: 1000 }))
+      .rejects.toBeInstanceOf(StoreError);
+    expect(fake.docs.get('sessions/dup-hash')).toMatchObject({ userId: 'u-nits' });
+    // Attach for a missing user throws, leaving no dangling identity.
+    await expect(store.accounts.attachIdentity(ctx, { userId: 'ghost', provider: 'apple', sub: 'ghost-1' }))
+      .rejects.toBeInstanceOf(StoreError);
+    expect(await store.accounts.listIdentities(ctx, { userId: 'ghost' })).toEqual([]);
+    // >499 prior link codes drain in batches; only the new code remains.
+    for (let i = 0; i < 501; i++) {
+      fake.docs.set(`accountLinkCodes/prior-${i}`, { userId: 'u-nits', createdAt: ctx.now, expiresAt: ctx.now + 600_000 });
+    }
+    await store.accounts.issueLinkCode(ctx, { userId: 'u-nits', codeHash: 'fresh-code', ttlMs: 600_000 });
+    expect([...fake.docs.keys()].filter((k) => k.startsWith('accountLinkCodes/'))).toEqual(['accountLinkCodes/fresh-code']);
+    // Edit-session stamps come from nowAfterLock, not handler-time now.
+    const locked = { now: ctx.now, nowAfterLock: () => ctx.now + 7000 };
+    await store.accounts.claimEditSession(locked, { userId: 'u-nits', token: 'edit-nits' });
+    expect(fake.docs.get('users/u-nits/private/editSession'))
+      .toMatchObject({ createdAt: ctx.now + 7000, lastSeenAt: ctx.now + 7000 });
+    await store.accounts.checkEditSession(
+      { now: ctx.now + 8000, nowAfterLock: () => ctx.now + 9000 },
+      { userId: 'u-nits', token: 'edit-nits', touch: true },
+    );
+    expect(fake.docs.get('users/u-nits/private/editSession')).toMatchObject({ lastSeenAt: ctx.now + 9000 });
+  });
+
   it('every tracked command throws NotImplementedError on Firestore too', async () => {
     const { store } = seeded();
     const s = store as unknown as Record<string, Record<string, () => Promise<unknown>>>;

@@ -95,7 +95,10 @@ export interface Accounts {
       Write-set bound: user + identity + neighborCodes sentinel. */
   createAccount(ctx: CommandContext, a: { id: UserId; provider: string; sub: string; name: string; neighborCode: string; email: string | null }): Promise<CreateAccountResult>;
   /** Everyone has a home beach (id == user id, code == neighbor code);
-      create it if missing, else no-op. Write-set bound: ≤1 beach +
+      create it if missing, else no-op (PG ON CONFLICT DO NOTHING: a
+      code already naming another beach succeeds without one, never
+      fails sign-in; Firestore also repairs a missing beachCodes
+      sentinel for an existing beach). Write-set bound: ≤1 beach +
       ≤1 beachCodes sentinel. */
   ensureHomeBeach(ctx: CommandContext, a: { userId: UserId }): Promise<void>;
   /** Provider name refresh on sign-in: applies only while the user has
@@ -114,12 +117,13 @@ export interface Accounts {
       issue; a generation bump (merge freeze, §5.1) invalidates it
       without deleting the doc. Expiry stays the caller's call. */
   sessionUser(ctx: CommandContext, a: { tokenHash: string }): Promise<SessionUser | null>;
-  /** Start a session for a caller-minted token hash. Write-set bound:
+  /** Start a session for a caller-minted token hash; a duplicate hash
+      throws (PG PK), never reassigns. Write-set bound:
       1 session doc/row (Firestore stamps sessionGeneration + TTL). */
   startSession(ctx: CommandContext, a: { userId: UserId; tokenHash: string; ttlMs: number }): Promise<void>;
   /** Delete the user's expired sessions (sign-in cleanup).
       Write-set bound: the user's expired sessions, batched ≤500/tx on
-      Firestore. */
+      Firestore (ambient transact: bounded by the caller's composition). */
   pruneExpiredSessions(ctx: CommandContext, a: { userId: UserId }): Promise<void>;
   /** The user's sessions, newest first. 0 writes; reads the user's
       sessions (index sessions(userId, expiresAt), Appendix C). */
@@ -133,7 +137,8 @@ export interface Accounts {
       Write-set bound: ≤1 user (owner-name projection as above). */
   updateProfile(ctx: CommandContext, a: { userId: UserId; name: string }): Promise<{ id: UserId; name: string } | null>;
   /** Attach a verified identity to the signed-in account; never moves
-      data. Write-set bound: ≤1 identity sentinel. */
+      data. A missing user throws (PG FK), leaving no dangling identity.
+      Write-set bound: ≤1 identity sentinel. */
   attachIdentity(ctx: CommandContext, a: { userId: UserId; provider: string; sub: string }): Promise<'attached' | 'already-mine' | 'owned-by-other'>;
   /** Providers attached to the account, alphabetical. 0 writes. */
   listIdentities(ctx: CommandContext, a: { userId: UserId }): Promise<string[]>;
@@ -147,7 +152,9 @@ export interface Accounts {
   /** Issue a one-time link code (caller-minted hash), replacing the
       user's previous code. Postgres also sweeps every expired code;
       Firestore leaves expired codes to TTL (lookup/consume check
-      expiry either way). Write-set bound: 1 code + own prior codes. */
+      expiry either way). Write-set bound: 1 code + own prior codes,
+      Firestore batched ≤500 writes/tx (ambient transact: bounded by
+      the caller's composition). */
   issueLinkCode(ctx: CommandContext, a: { userId: UserId; codeHash: string; ttlMs: number }): Promise<{ expiresAt: number }>;
   /** The account a link code belongs to, expiry included for the
       caller's check. 0 writes; reads ≤1 code. */
@@ -162,11 +169,12 @@ export interface Accounts {
       users/{id}/private/editSession doc is the serializing read set
       (beach saves must include it when they extract — shape
       commitment). No TTL: fencing never expires (§4.7).
-      Write-set bound: 1 edit-session row/doc. */
+      created_at/last_seen_at sampled after the lock/read-set
+      (ctx.nowAfterLock). Write-set bound: 1 edit-session row/doc. */
   claimEditSession(ctx: CommandContext, a: { userId: UserId; token: string }): Promise<{ wasEditing: boolean }>;
   /** Is this token the current editor? With touch, the heartbeat also
-      refreshes last_seen_at (only when active, as today).
-      Write-set bound: ≤1 edit-session update. */
+      refreshes last_seen_at (only when active, as today; sampled via
+      ctx.nowAfterLock). Write-set bound: ≤1 edit-session update. */
   checkEditSession(ctx: CommandContext, a: { userId: UserId; token: string; touch: boolean }): Promise<boolean>;
   planMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number }): Promise<Dto>;
   executeMerge(ctx: CommandContext, a: { plan: Dto; linkCodeHash: string }): Promise<'merged' | 'in-progress' | 'code-gone' | 'blocked'>;
