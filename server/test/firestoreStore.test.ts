@@ -41,21 +41,37 @@ class FakeQuery {
     private dir: 'asc' | 'desc' = 'asc',
     private max?: number,
     private cursorId?: string,
+    private filters: { field: string; op: string; value: unknown }[] = [],
   ) {}
   orderBy(field: string, dir: 'asc' | 'desc' = 'asc') {
-    return new FakeQuery(this.db, this.path, field, dir, this.max, this.cursorId);
+    return new FakeQuery(this.db, this.path, field, dir, this.max, this.cursorId, this.filters);
+  }
+  where(field: string, op: string, value: unknown) {
+    return new FakeQuery(this.db, this.path, this.field, this.dir, this.max, this.cursorId, [
+      ...this.filters,
+      { field, op, value },
+    ]);
   }
   limit(n: number) {
-    return new FakeQuery(this.db, this.path, this.field, this.dir, n, this.cursorId);
+    return new FakeQuery(this.db, this.path, this.field, this.dir, n, this.cursorId, this.filters);
   }
   startAfter(doc: { id: string }) {
-    return new FakeQuery(this.db, this.path, this.field, this.dir, this.max, doc.id);
+    return new FakeQuery(this.db, this.path, this.field, this.dir, this.max, doc.id, this.filters);
   }
   async get() {
     const prefix = `${this.path}/`;
     let docs = [...this.db.docs.entries()]
       .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
-      .map(([p]) => this.db.snapshot(p));
+      .map(([p]) => this.db.snapshot(p))
+      .filter((d) =>
+        this.filters.every(({ field, op, value }) => {
+          const v = d.data()?.[field] ?? null;
+          if (op === '==') return v === value;
+          if (op === '<') return Number(v) < Number(value);
+          if (op === '<=') return Number(v) <= Number(value);
+          throw new Error(`fake where op ${op} not modeled`);
+        }),
+      );
     if (this.field) {
       const f = this.field;
       // Fake-only divergence: a doc missing the orderBy field sorts as 0
@@ -123,6 +139,7 @@ class FakeFirestore {
     const data = this.docs.get(path);
     return {
       id: path.split('/').pop()!,
+      ref: new FakeDocRef(this, path),
       exists: data !== undefined,
       data: () => (data ? { ...data } : undefined),
     };
@@ -375,6 +392,123 @@ describe('Firestore BeechStore exemplars', () => {
     fake.docs.set('items/shell/votes/u1', { createdAt: ctx.now });
     expect(await store.readModels.myVote(ctx, { itemId: 'shell', userId: 'u1' })).toBe(true);
     expect(await store.readModels.myVote(ctx, { itemId: 'shell/extra', userId: 'u1' })).toBe(false);
+  });
+
+
+  it('comms: old-client ack does not cover a fold that lands after its page', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 0, unreadInboxCount: 0 });
+    fake.docs.set('users/actor', { name: 'Actor' });
+    fake.docs.set('beaches/b9', { name: 'Owner', beach_name: 'B9', owner_id: 'owner', code: 'B9B9B9' });
+    const fold = (now: number) =>
+      store.comms.foldDay({ now }, { userId: 'owner', kind: 'rating', actorId: 'actor', beachId: 'b9', day: '2027-01-01' });
+
+    await fold(ctx.now);
+    // Deterministic fold identity: one doc, seq assigned from the counter.
+    expect(fake.docs.has('users/owner/inbox/fold_rating_b9_2027-01-01')).toBe(true);
+    const page = await store.comms.inbox(ctx, { userId: 'owner' });
+    expect(page.unread).toBe(1);
+    expect(page.entries).toHaveLength(1);
+    expect(page.entries[0]).toMatchObject({ id: 1, kind: 'rating', count: 1, read: false });
+    expect(page.entries[0].from).toEqual({ name: 'Actor', code: null });
+    expect(page.entries[0].beach).toEqual({ code: 'B9B9B9', name: 'B9' });
+
+    await fold(ctx.now + 1000);
+    const afterAck = await store.comms.markRead({ now: ctx.now + 2000 }, { userId: 'owner', upToSeq: page.entries[0].id });
+    expect(afterAck.unread).toBe(1);
+    const refreshed = await store.comms.inbox(ctx, { userId: 'owner' });
+    expect(refreshed.entries).toHaveLength(1);
+    expect(refreshed.entries[0]).toMatchObject({ id: 2, count: 2, read: false });
+    expect(fake.docs.get('users/owner')).toMatchObject({ inboxSeq: 2, unreadInboxCount: 1 });
+
+    expect((await store.comms.markRead(ctx, { userId: 'owner', upToSeq: 2 })).unread).toBe(0);
+    expect(fake.docs.get('users/owner')).toMatchObject({ unreadInboxCount: 0 });
+    expect((await store.comms.inbox(ctx, { userId: 'owner', beforeSeq: 2 })).entries).toEqual([]);
+  });
+
+  it('comms: block drops unread + hides before paginate; unblock restores', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 0, unreadInboxCount: 0 });
+    fake.docs.set('users/actor', { name: 'Actor' });
+    fake.docs.set('users/other', { name: 'Other' });
+    fake.docs.set('neighborRequests/frombeach_left', {
+      fromBeach: 'frombeach', toBeach: 'tobeach', side: 'left', fromOwnerId: 'actor', toOwnerId: 'owner',
+    });
+    await store.comms.appendInbox(ctx, { userId: 'owner', kind: 'visit', actorId: 'actor', beachId: null });
+    await store.comms.appendInbox(ctx, { userId: 'owner', kind: 'visit', actorId: 'other', beachId: null });
+    expect((await store.comms.inboxSummary(ctx, { userId: 'owner' })).unread).toBe(2);
+
+    await store.comms.block(ctx, { userId: 'owner', blockedId: 'actor' });
+    expect(await store.comms.isBlocked(ctx, { userId: 'owner', actorId: 'actor' })).toBe(true);
+    expect(fake.docs.has('neighborRequests/frombeach_left')).toBe(false);
+    expect(fake.docs.get('users/owner')).toMatchObject({ unreadInboxCount: 1 });
+    // Repeat block does not double-subtract.
+    await store.comms.block(ctx, { userId: 'owner', blockedId: 'actor' });
+    expect(fake.docs.get('users/owner')).toMatchObject({ unreadInboxCount: 1 });
+
+    // Newer blocked entry must not eat the single page slot.
+    await store.comms.appendInbox({ now: ctx.now + 1000 }, { userId: 'owner', kind: 'visit', actorId: 'actor', beachId: null });
+    const one = await store.comms.inbox(ctx, { userId: 'owner', limit: 1 });
+    expect(one.entries).toHaveLength(1);
+    expect(one.entries[0].from?.name).toBe('Other');
+    expect(one.unread).toBe(1);
+    expect(one.latest?.id).toBe(one.entries[0].id);
+    expect(await store.comms.listBlocks(ctx, { userId: 'owner' })).toEqual([{ name: 'Actor', code: null }]);
+
+    await store.comms.unblock(ctx, { userId: 'owner', blockedId: 'actor' });
+    expect((await store.comms.inboxSummary(ctx, { userId: 'owner' })).unread).toBe(3);
+    expect(await store.comms.listBlocks(ctx, { userId: 'owner' })).toEqual([]);
+  });
+
+  it('comms: fold actor change to a blocked actor moves the unread counter', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 0, unreadInboxCount: 0 });
+    await store.comms.block(ctx, { userId: 'owner', blockedId: 'blocked-actor' });
+    await store.comms.foldDay(ctx, { userId: 'owner', kind: 'rating', actorId: 'fine-actor', beachId: 'b9', day: '2027-01-01' });
+    expect(fake.docs.get('users/owner')).toMatchObject({ unreadInboxCount: 1 });
+    // Same fold, latest actor is blocked: entry hides, counter drops.
+    await store.comms.foldDay(ctx, { userId: 'owner', kind: 'rating', actorId: 'blocked-actor', beachId: 'b9', day: '2027-01-01' });
+    expect(fake.docs.get('users/owner')).toMatchObject({ unreadInboxCount: 0 });
+    expect((await store.comms.inbox(ctx, { userId: 'owner' })).entries).toEqual([]);
+    // respectBlock suppresses entirely: no seq spent.
+    const seqBefore = fake.docs.get('users/owner')?.inboxSeq;
+    await store.comms.foldDay(ctx, {
+      userId: 'owner', kind: 'star', actorId: 'blocked-actor', beachId: 'b9', day: '2027-01-01', respectBlock: true,
+    });
+    expect(fake.docs.get('users/owner')?.inboxSeq).toBe(seqBefore);
+    expect(fake.docs.has('users/owner/inbox/fold_star_b9_2027-01-01')).toBe(false);
+  });
+
+  it('star folds owner inbox once; blocked starrer never notifies; counter exact', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 0, unreadInboxCount: 0 });
+    fake.docs.set('beaches/b9', { name: 'Owner', beach_name: 'B9', owner_id: 'owner', code: 'B9B9B9', stars: 0 });
+    const star = (now: number) =>
+      store.beaches.star({ now }, { userId: 'starrer', beachId: 'b9', ownerId: 'owner', day: '2027-01-01' });
+    await star(ctx.now);
+    await star(ctx.now + 1000);
+    expect(fake.docs.get('beaches/b9')).toMatchObject({ stars: 1 });
+    expect(fake.docs.get('users/owner')).toMatchObject({ inboxSeq: 1, unreadInboxCount: 1 });
+    expect(fake.docs.get('users/owner/inbox/fold_star_b9_2027-01-01')).toMatchObject({ count: 1, seq: 1 });
+    await store.beaches.unstar(ctx, { userId: 'starrer', beachId: 'b9' });
+    await star(ctx.now + 2000);
+    expect(fake.docs.get('beaches/b9')).toMatchObject({ stars: 1 });
+    expect(fake.docs.get('users/owner')).toMatchObject({ inboxSeq: 1, unreadInboxCount: 1 });
+
+    await store.comms.block(ctx, { userId: 'owner', blockedId: 'bad-actor' });
+    await store.beaches.star(ctx, { userId: 'bad-actor', beachId: 'b9', ownerId: 'owner', day: '2027-01-01' });
+    expect(fake.docs.get('users/owner')).toMatchObject({ inboxSeq: 1 });
+    expect(fake.docs.has('users/bad-actor/favorites/b9')).toBe(true);
+  });
+
+  it('comms: reportNote is recipient-only and idempotent', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('notes/note1', { fromId: 'sender', toId: 'owner', body: 'hi', legacyId: 42, hiddenAt: null });
+    expect(await store.comms.reportNote(ctx, { userId: 'sender', noteId: 42, reason: 'mine' })).toBe('not-found');
+    expect(await store.comms.reportNote(ctx, { userId: 'owner', noteId: 42, reason: 'spam' })).toBe('reported');
+    expect(await store.comms.reportNote(ctx, { userId: 'owner', noteId: 42, reason: 'again' })).toBe('reported');
+    expect([...fake.docs.keys()].filter((k) => k.startsWith('reports/'))).toHaveLength(1);
+    expect(await store.comms.reportNote(ctx, { userId: 'owner', noteId: 43, reason: 'ghost' })).toBe('not-found');
   });
 
   it('every tracked command throws NotImplementedError on Firestore too', async () => {

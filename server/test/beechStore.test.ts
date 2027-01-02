@@ -1,5 +1,5 @@
 // BeechStore contract tests (Firestore migration #330): implemented
-// commands (Stage 1 exemplars + Stage 3 waves 1-2) behave exactly as
+// commands (Stage 1 exemplars + Stage 3 waves 1-3) behave exactly as
 // the code they were lifted from, everything else is a tracked
 // NotImplemented, DATA_BACKEND parsing fails fast, and the raw-SQL
 // ratchet holds its baseline.
@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 81 declared - 13
-    // implemented = 68 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 86 declared - 23
+    // implemented = 63 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', ReadModels: 'readModels',
@@ -175,9 +175,12 @@ describe('BeechStore exemplars (Postgres)', () => {
       'beaches.star', 'beaches.unstar', 'beaches.listFavorites',
       'beaches.linkNeighbors', 'readModels.voteCount', 'readModels.myVote',
       'readModels.toggleVote',
+      'comms.inbox', 'comms.inboxSummary', 'comms.markRead',
+      'comms.appendInbox', 'comms.foldDay', 'comms.reportNote',
+      'comms.block', 'comms.unblock', 'comms.listBlocks', 'comms.isBlocked',
     ];
-    expect(declared.length).toBe(81);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(68);
+    expect(declared.length).toBe(86);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(63);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -322,6 +325,107 @@ describe('BeechStore wave 2 beaches/social (Postgres)', () => {
     expect(await store.readModels.toggleVote(ctx, { itemId: 'wave2-shell', userId: user })).toBe(false);
     expect(await store.readModels.voteCount(ctx, { itemId: 'wave2-shell' })).toBe(1);
     expect(await store.readModels.myVote(ctx, { itemId: 'wave2-shell', userId: user })).toBe(false);
+  });
+});
+
+
+describe('BeechStore wave 3 comms (Postgres)', () => {
+  async function seedBeach(owner: string, code: string): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [id, owner, code, `Beach ${code}`, ctx.now],
+    );
+    return id;
+  }
+
+  it('old-client ack does not cover a fold that lands after its page', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const actor = await seedUser();
+    const beach = await seedBeach(owner, 'COMMS1');
+    const fold = (now: number) =>
+      store.comms.foldDay({ now }, { userId: owner, kind: 'rating', actorId: actor, beachId: beach, day: '2027-01-01' });
+
+    await fold(ctx.now);
+    const page = await store.comms.inbox(ctx, { userId: owner });
+    expect(page.unread).toBe(1);
+    expect(page.entries).toHaveLength(1);
+    expect(page.entries[0]).toMatchObject({ kind: 'rating', count: 1, read: false });
+    const ackedUpTo = page.entries[0].id;
+
+    // A new fold for the same (kind, beach, day) lands after the page:
+    // it takes a fresh seq, so acking the old page leaves it unread.
+    await fold(ctx.now + 1000);
+    const afterAck = await store.comms.markRead({ now: ctx.now + 2000 }, { userId: owner, upToSeq: ackedUpTo });
+    expect(afterAck.unread).toBe(1);
+    const refreshed = await store.comms.inbox(ctx, { userId: owner });
+    expect(refreshed.entries).toHaveLength(1);
+    expect(refreshed.entries[0].id).toBeGreaterThan(ackedUpTo);
+    expect(refreshed.entries[0]).toMatchObject({ count: 2, read: false });
+
+    // Acking the refreshed page clears it; paging before it is empty.
+    expect((await store.comms.markRead(ctx, { userId: owner, upToSeq: refreshed.entries[0].id })).unread).toBe(0);
+    expect((await store.comms.inbox(ctx, { userId: owner, beforeSeq: refreshed.entries[0].id })).entries).toEqual([]);
+  });
+
+  it('block hides entries and unread immediately; unblock restores both', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const actor = await seedUser();
+    const other = await seedUser();
+    await store.comms.appendInbox(ctx, { userId: owner, kind: 'visit', actorId: actor, beachId: null });
+    await store.comms.appendInbox(ctx, { userId: owner, kind: 'visit', actorId: other, beachId: null });
+    expect((await store.comms.inboxSummary(ctx, { userId: owner })).unread).toBe(2);
+
+    await store.comms.block(ctx, { userId: owner, blockedId: actor });
+    expect(await store.comms.isBlocked(ctx, { userId: owner, actorId: actor })).toBe(true);
+    const blockedPage = await store.comms.inbox(ctx, { userId: owner });
+    expect(blockedPage.unread).toBe(1);
+    expect(blockedPage.entries.map((e) => e.from?.name)).toEqual(['Store Tester']);
+    expect(blockedPage.latest?.id).toBe(blockedPage.entries[0].id);
+    expect(await store.comms.listBlocks(ctx, { userId: owner })).toHaveLength(1);
+
+    // Filter before paginate: with limit 1 the visible entry still fills
+    // the page even though the blocked entry is newer.
+    await store.comms.appendInbox({ now: ctx.now + 1000 }, { userId: owner, kind: 'visit', actorId: actor, beachId: null });
+    const one = await store.comms.inbox(ctx, { userId: owner, limit: 1 });
+    expect(one.entries).toHaveLength(1);
+    expect(one.unread).toBe(1);
+
+    await store.comms.unblock(ctx, { userId: owner, blockedId: actor });
+    expect(await store.comms.isBlocked(ctx, { userId: owner, actorId: actor })).toBe(false);
+    expect((await store.comms.inboxSummary(ctx, { userId: owner })).unread).toBe(3);
+    expect(await store.comms.listBlocks(ctx, { userId: owner })).toEqual([]);
+  });
+
+  it('foldDay respectBlock suppresses a blocked actor entirely (star semantics)', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const actor = await seedUser();
+    const beach = await seedBeach(owner, 'COMMS2');
+    await store.comms.block(ctx, { userId: owner, blockedId: actor });
+    await store.comms.foldDay(ctx, {
+      userId: owner, kind: 'star', actorId: actor, beachId: beach, day: '2027-01-01', respectBlock: true,
+    });
+    expect(await db.query('SELECT 1 FROM inbox WHERE user_id = $1', [owner])).toEqual([]);
+  });
+
+  it('reportNote is recipient-only and idempotent', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const sender = await seedUser();
+    const beach = await seedBeach(owner, 'COMMS3');
+    const [note] = await db.query<{ id: string }>(
+      'INSERT INTO notes (from_id, to_id, beach_id, body, quick, created_at) VALUES ($1, $2, $3, $4, false, $5) RETURNING id',
+      [sender, owner, beach, 'Lovely beach!', ctx.now],
+    );
+    const noteId = Number(note.id);
+    expect(await store.comms.reportNote(ctx, { userId: sender, noteId, reason: 'mine' })).toBe('not-found');
+    expect(await store.comms.reportNote(ctx, { userId: owner, noteId, reason: 'spam' })).toBe('reported');
+    expect(await store.comms.reportNote(ctx, { userId: owner, noteId, reason: 'spam again' })).toBe('reported');
+    expect(await db.query('SELECT 1 FROM reports WHERE reporter_id = $1 AND note_id = $2', [owner, noteId])).toHaveLength(1);
+    expect(await store.comms.reportNote(ctx, { userId: owner, noteId: noteId + 999999, reason: 'ghost' })).toBe('not-found');
   });
 });
 

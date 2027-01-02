@@ -7,15 +7,44 @@
 // balance+ledger in one statement), Stage 3 wave 1 reads (beaches.byId,
 // accounts.sessionUser, readModels.voteCounts), and wave 2 beaches/social
 // (beaches.star/unstar/listFavorites/linkNeighbors, readModels.voteCount/
-// myVote/toggleVote), whose call sites are migrated. Everything else
+// myVote/toggleVote), and wave 3 comms (inbox/inboxSummary/markRead/
+// appendInbox/foldDay/block/unblock/listBlocks/isBlocked/reportNote),
+// whose call sites are migrated. Everything else
 // throws NotImplementedError;
 // NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
 
 import type { Db } from '../db.js';
+import { INBOX_KEEP, INBOX_READ_TTL_MS } from '../inbox.js';
+import { lockPush } from '../push.js';
 import { BEACH, NODE, normalizeCode, type NodeRow } from '../shore.js';
 import { stubArea } from './stubs.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
-import type { BeechStore, CommandContext, UnitOfWork } from './store.js';
+import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
+
+
+// Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
+// latest is the newest visible row — filter before limit (§2.7).
+async function inboxSummaryPg(db: Db, userId: string): Promise<InboxSummary> {
+  const rows = await db.query<{ unread: string; id: string | null; kind: string | null; name: string | null }>(
+    `SELECT (SELECT COUNT(*) FROM inbox i WHERE i.user_id = $1 AND i.read_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM blocks k WHERE k.blocker_id = $1 AND k.blocked_id = i.actor_id)) AS unread,
+            l.id, l.kind, u.name
+       FROM (SELECT 1) one
+       LEFT JOIN LATERAL (
+         SELECT i.id, i.kind, i.actor_id FROM inbox i
+          WHERE i.user_id = $1 AND NOT EXISTS (SELECT 1 FROM blocks k WHERE k.blocker_id = $1 AND k.blocked_id = i.actor_id)
+          ORDER BY i.id DESC LIMIT 1
+       ) l ON true
+       LEFT JOIN users u ON u.id = l.actor_id`,
+    [userId],
+    'comms.inboxSummary',
+  );
+  const r = rows[0];
+  return {
+    unread: Number(r?.unread ?? 0),
+    latest: r?.id ? { id: Number(r.id), kind: r.kind!, name: r.name?.trim() || null } : null,
+  };
+}
 
 export function createPgStore(db: Db): BeechStore {
   const store: BeechStore = {
@@ -175,7 +204,142 @@ export function createPgStore(db: Db): BeechStore {
     } as BeechStore['money'],
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],
-    comms: stubArea('comms') as unknown as BeechStore['comms'],
+comms: {
+      ...stubArea('comms'),
+      // Verbatim from GET /inbox (app.ts): trim, then newest-first page
+      // with blocked actors filtered before LIMIT, then the summary.
+      // Entry mapping verbatim; rating enrichment stays in the handler.
+      inbox: async (ctx, { userId, beforeSeq = 0, limit = 30 }) => {
+        await db.query(
+          `DELETE FROM inbox WHERE user_id = $1 AND (
+             (read_at IS NOT NULL AND created_at < $2)
+             OR id < (SELECT MIN(id) FROM (SELECT id FROM inbox WHERE user_id = $1 ORDER BY id DESC LIMIT $3) keep)
+           )`,
+          [userId, ctx.now - INBOX_READ_TTL_MS, INBOX_KEEP],
+          'comms.inbox',
+        );
+        const rows = await db.query<{
+          id: string; kind: string; actor_id: string | null; actor_name: string | null; actor_code: string | null;
+          beach_id: string | null; beach_code: string | null; beach_name: string | null; item_id: string | null; shells: number | null;
+          note_id: string | null; note: string | null; note_hidden: string | null; count: number; payload: Record<string, unknown>;
+          created_at: string; read_at: string | null;
+        }>(
+          `SELECT i.id, i.kind, i.actor_id, u.name AS actor_name, h.code AS actor_code,
+                  i.beach_id, b.code AS beach_code, b.name AS beach_name, i.item_id, i.shells,
+                  i.note_id, n.body AS note, n.hidden_at AS note_hidden, i.count, i.payload, i.created_at, i.read_at
+             FROM inbox i
+             LEFT JOIN users u ON u.id = i.actor_id
+             LEFT JOIN beach h ON h.id = i.actor_id
+             LEFT JOIN beach b ON b.id = i.beach_id
+             LEFT JOIN notes n ON n.id = i.note_id
+            WHERE i.user_id = $1 AND ($2::bigint = 0 OR i.id < $2::bigint)
+              AND NOT EXISTS (SELECT 1 FROM blocks k WHERE k.blocker_id = $1 AND k.blocked_id = i.actor_id)
+            ORDER BY i.id DESC LIMIT $3`,
+          [userId, Number.isSafeInteger(beforeSeq) && beforeSeq > 0 ? beforeSeq : 0, limit],
+          'comms.inbox',
+        );
+        const entries: InboxEntry[] = rows.map((r) => ({
+          id: Number(r.id),
+          kind: r.kind,
+          // a deleted sender: no name, no code (the app says "a former visitor")
+          from: r.actor_id ? { name: r.actor_name?.trim() || 'Someone', code: r.actor_code } : null,
+          beach: r.beach_code ? { code: r.beach_code, name: r.beach_name || null } : null,
+          beachId: r.beach_id,
+          item: r.item_id,
+          shells: r.shells === null ? null : Number(r.shells),
+          note: r.note_id ? (r.note_hidden ? { id: Number(r.note_id), removed: true as const } : { id: Number(r.note_id), text: r.note }) : null,
+          count: Number(r.count),
+          payload: r.payload ?? {},
+          at: Number(r.created_at),
+          read: r.read_at !== null,
+        }));
+        return { ...(await inboxSummaryPg(db, userId)), entries };
+      },
+      inboxSummary: async (_ctx, { userId }) => inboxSummaryPg(db, userId),
+      // Verbatim from POST /inbox/read (app.ts). upToSeq is the row id an
+      // old client acked; a fold landing after its page has a higher id
+      // (the fold upsert bumps id), so it stays unread.
+      markRead: async (ctx, { userId, upToSeq }) => {
+        await db.query('UPDATE inbox SET read_at = $3 WHERE user_id = $1 AND id <= $2 AND read_at IS NULL', [userId, upToSeq, ctx.now], 'comms.markRead');
+        return inboxSummaryPg(db, userId);
+      },
+      // Verbatim from inboxRow (app.ts).
+      appendInbox: async (ctx, { userId, kind, actorId, beachId, payload = {} }) => {
+        await db.query('INSERT INTO inbox (user_id, kind, actor_id, beach_id, payload, created_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6)', [
+          userId,
+          kind,
+          actorId,
+          beachId,
+          JSON.stringify(payload),
+          ctx.now,
+        ], 'comms.appendInbox');
+      },
+      // The day-fold upsert from beaches.star / the visit rating fold,
+      // standalone: repeat folds bump id (fresh seq), count, latest
+      // actor, reopen unread. With respectBlock, a blocked actor's fold
+      // is suppressed entirely (star semantics).
+      foldDay: async (ctx, { userId, kind, actorId, beachId, day, respectBlock = false }) => {
+        await db.query(
+          `INSERT INTO inbox (user_id, kind, actor_id, beach_id, day, created_at)
+           SELECT $1, $2, $3, $4, $5, $6
+            WHERE NOT $7::boolean OR NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = $1 AND blocked_id = $3)
+           ON CONFLICT (user_id, kind, beach_id, day) WHERE day IS NOT NULL
+           DO UPDATE SET id = EXCLUDED.id, count = inbox.count + 1, actor_id = EXCLUDED.actor_id, created_at = EXCLUDED.created_at, read_at = NULL`,
+          [userId, kind, actorId, beachId, day, ctx.now, respectBlock],
+          'comms.foldDay',
+        );
+      },
+      // Verbatim from POST /notes/:id/report (app.ts); the 404 mapping
+      // and event log stay in the handler.
+      reportNote: async (ctx, { userId, noteId, reason }) => {
+        const note = (await db.query<{ to_id: string }>('SELECT to_id FROM notes WHERE id = $1', [noteId], 'comms.reportNote'))[0];
+        if (!note || note.to_id !== userId) return 'not-found' as const;
+        await db.query(
+          `INSERT INTO reports (reporter_id, note_id, reason, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (reporter_id, note_id) DO NOTHING`,
+          [userId, noteId, reason.slice(0, 200), ctx.now],
+          'comms.reportNote',
+        );
+        return 'reported' as const;
+      },
+      // Verbatim from PUT /blocks/:code (app.ts) minus beach-code
+      // resolution: under the push lock, so this serializes against a
+      // push claim and its pre-dispatch recheck; their pending neighbor
+      // requests go too. Unread excludes blocked actors in the summary
+      // query, so the count drops in the same step.
+      block: async (ctx, { userId, blockedId }) => {
+        await db.withTransaction(async (tx) => {
+          await lockPush(tx, userId);
+          await tx.query('INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [
+            userId,
+            blockedId,
+            ctx.now,
+          ], 'comms.block');
+        });
+        await db.query(
+          `DELETE FROM neighbor_requests r USING beach f, beach t
+            WHERE f.id = r.from_beach AND t.id = r.to_beach AND f.owner_id = $2 AND t.owner_id = $1`,
+          [userId, blockedId],
+          'comms.block',
+        );
+      },
+      // Verbatim from DELETE /blocks/:code (app.ts).
+      unblock: async (_ctx, { userId, blockedId }) => {
+        await db.query('DELETE FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [userId, blockedId], 'comms.unblock');
+      },
+      // Verbatim from GET /blocks (app.ts).
+      listBlocks: async (_ctx, { userId }) => {
+        const rows = await db.query<{ name: string; code: string | null }>(
+          `SELECT u.name, h.code FROM blocks k JOIN users u ON u.id = k.blocked_id LEFT JOIN beach h ON h.id = k.blocked_id
+            WHERE k.blocker_id = $1 ORDER BY k.created_at DESC`,
+          [userId],
+          'comms.listBlocks',
+        );
+        return rows.map((r) => ({ name: r.name?.trim() || 'Someone', code: r.code }));
+      },
+      // Verbatim from blocked() (app.ts).
+      isBlocked: async (_ctx, { userId, actorId }) =>
+        (await db.query('SELECT 1 FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [userId, actorId], 'comms.isBlocked')).length > 0,
+    } as BeechStore['comms'],
     readModels: {
       ...stubArea('readModels'),
       // Verbatim from itemCatalog.voteCounts.

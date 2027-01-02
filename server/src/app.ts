@@ -146,8 +146,6 @@ import {
 } from './castleDesigns.js';
 import {
   FREE_TEXT_AFTER_MS,
-  INBOX_KEEP,
-  INBOX_READ_TTL_MS,
   NOTES_PER_BEACH_DAY,
   NOTES_PER_HOUR,
   QUICK_NOTES,
@@ -4753,41 +4751,15 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   /** has `owner` blocked `actor`? (blocked people can't reach you; they're told only "didn't go through") */
   const blocked = async (owner: string, actor: string): Promise<boolean> =>
-    (await db.query('SELECT 1 FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [owner, actor])).length > 0;
+    store.comms.isBlocked(sctx(), { userId: owner, actorId: actor });
 
   /** one inbox row on its own (for actions with no statement to join) */
   const inboxRow = async (user: string, kind: string, actor: string | null, beach: string | null, payload: Record<string, unknown> = {}) => {
-    await db.query('INSERT INTO inbox (user_id, kind, actor_id, beach_id, payload, created_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6)', [
-      user,
-      kind,
-      actor,
-      beach,
-      JSON.stringify(payload),
-      clock(),
-    ]);
+    await store.comms.appendInbox(sctx(), { userId: user, kind, actorId: actor, beachId: beach, payload });
   };
 
   /** the unread count and the newest row, for the 30 s poll */
-  const inboxSummary = async (user: string) => {
-    const rows = await db.query<{ unread: string; id: string | null; kind: string | null; name: string | null }>(
-      `SELECT (SELECT COUNT(*) FROM inbox i WHERE i.user_id = $1 AND i.read_at IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM blocks k WHERE k.blocker_id = $1 AND k.blocked_id = i.actor_id)) AS unread,
-              l.id, l.kind, u.name
-         FROM (SELECT 1) one
-         LEFT JOIN LATERAL (
-           SELECT i.id, i.kind, i.actor_id FROM inbox i
-            WHERE i.user_id = $1 AND NOT EXISTS (SELECT 1 FROM blocks k WHERE k.blocker_id = $1 AND k.blocked_id = i.actor_id)
-            ORDER BY i.id DESC LIMIT 1
-         ) l ON true
-         LEFT JOIN users u ON u.id = l.actor_id`,
-      [user],
-    );
-    const r = rows[0];
-    return {
-      unread: Number(r?.unread ?? 0),
-      latest: r?.id ? { id: Number(r.id), kind: r.kind, name: r.name?.trim() || null } : null,
-    };
-  };
+  const inboxSummary = async (user: string) => store.comms.inboxSummary(sctx(), { userId: user });
 
   /** a beach's average, in shells (null until it has RATING_SHOWN_AT ratings) */
   const ratingOf = async (beach: string) => {
@@ -4890,7 +4862,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
            RETURNING id
          ), r AS (
            INSERT INTO ratings (rater_id, beach_id, shells, updated_at)
-           SELECT $1, $3, $11, $7 WHERE $11::int IS NOT NULL
+           SELECT $1, $3, $10, $7 WHERE $10::int IS NOT NULL
            ON CONFLICT (rater_id, beach_id) DO UPDATE SET shells = EXCLUDED.shells, updated_at = EXCLUDED.updated_at
            RETURNING 1
          ), upd AS (
@@ -4902,16 +4874,18 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
            SELECT $2, 'visit', $1, $3, $6, (SELECT id FROM n), $7
             WHERE $8::bigint IS NULL AND NOT $9::boolean
            RETURNING 1
-         ), rated AS (
-           INSERT INTO inbox (user_id, kind, actor_id, beach_id, day, created_at)
-           SELECT $2, 'rating', $1, $3, $10, $7 WHERE $9::boolean AND $11::int IS NOT NULL
-           ON CONFLICT (user_id, kind, beach_id, day) WHERE day IS NOT NULL
-           DO UPDATE SET id = EXCLUDED.id, count = inbox.count + 1, actor_id = EXCLUDED.actor_id, created_at = EXCLUDED.created_at, read_at = NULL
-           RETURNING 1
          )
          SELECT (SELECT COUNT(*) FROM n) AS noted`,
-        [me, them!.owner_id, them!.id, note, quick, shells, now, giftRow, alone, utcDay(now), changedRating],
+        [me, them!.owner_id, them!.id, note, quick, shells, now, giftRow, alone, changedRating],
       );
+      // a rating alone folds into the day's "ratings" row (same tx, so
+      // note/rating/fold still commit together; comms.foldDay)
+      if (alone && changedRating !== null) {
+        await createPgStore(tx).comms.foldDay(
+          { now },
+          { userId: them!.owner_id, kind: 'rating', actorId: me, beachId: them!.id, day: utcDay(now) },
+        );
+      }
     });
     return c.json({ rated: shells !== null, noted: note !== null, gifted: item, rating: await ratingOf(them!.id) });
   });
@@ -4919,67 +4893,30 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // GET /inbox?before=ID: newest first, 30 a page; trims old rows as it goes
   app.get('/inbox', requireUser, async (c) => {
     const me = c.get('user').id;
-    const now = clock();
-    await db.query(
-      `DELETE FROM inbox WHERE user_id = $1 AND (
-         (read_at IS NOT NULL AND created_at < $2)
-         OR id < (SELECT MIN(id) FROM (SELECT id FROM inbox WHERE user_id = $1 ORDER BY id DESC LIMIT $3) keep)
-       )`,
-      [me, now - INBOX_READ_TTL_MS, INBOX_KEEP],
-    );
     const before = Number(c.req.query('before') ?? 0);
-    const rows = await db.query<{
-      id: string; kind: string; actor_id: string | null; actor_name: string | null; actor_code: string | null;
-      beach_id: string | null; beach_code: string | null; beach_name: string | null; item_id: string | null; shells: number | null;
-      note_id: string | null; note: string | null; note_hidden: string | null; count: number; payload: Record<string, unknown>;
-      created_at: string; read_at: string | null;
-    }>(
-      `SELECT i.id, i.kind, i.actor_id, u.name AS actor_name, h.code AS actor_code,
-              i.beach_id, b.code AS beach_code, b.name AS beach_name, i.item_id, i.shells,
-              i.note_id, n.body AS note, n.hidden_at AS note_hidden, i.count, i.payload, i.created_at, i.read_at
-         FROM inbox i
-         LEFT JOIN users u ON u.id = i.actor_id
-         LEFT JOIN beach h ON h.id = i.actor_id
-         LEFT JOIN beach b ON b.id = i.beach_id
-         LEFT JOIN notes n ON n.id = i.note_id
-        WHERE i.user_id = $1 AND ($2::bigint = 0 OR i.id < $2::bigint)
-          AND NOT EXISTS (SELECT 1 FROM blocks k WHERE k.blocker_id = $1 AND k.blocked_id = i.actor_id)
-        ORDER BY i.id DESC LIMIT 30`,
-      [me, Number.isSafeInteger(before) && before > 0 ? before : 0],
-    );
+    const { unread, latest, entries: rows } = await store.comms.inbox(sctx(), {
+      userId: me,
+      beforeSeq: Number.isSafeInteger(before) && before > 0 ? before : 0,
+      limit: 30,
+    });
     const ratings = new Map<string, { count: number; average: number | null }>();
     const entries = [];
-    for (const r of rows) {
+    for (const { beachId, ...r } of rows) {
       let rating: { count: number; average: number | null } | undefined;
-      if (r.kind === 'rating' && r.beach_id) {
-        rating = ratings.get(r.beach_id) ?? (await ratingOf(r.beach_id));
-        ratings.set(r.beach_id, rating);
+      if (r.kind === 'rating' && beachId) {
+        rating = ratings.get(beachId) ?? (await ratingOf(beachId));
+        ratings.set(beachId, rating);
       }
-      entries.push({
-        id: Number(r.id),
-        kind: r.kind,
-        // a deleted sender: no name, no code (the app says "a former visitor")
-        from: r.actor_id ? { name: r.actor_name?.trim() || 'Someone', code: r.actor_code } : null,
-        beach: r.beach_code ? { code: r.beach_code, name: r.beach_name || null } : null,
-        item: r.item_id,
-        shells: r.shells === null ? null : Number(r.shells),
-        note: r.note_id ? (r.note_hidden ? { id: Number(r.note_id), removed: true } : { id: Number(r.note_id), text: r.note }) : null,
-        count: Number(r.count),
-        rating,
-        payload: r.payload ?? {},
-        at: Number(r.created_at),
-        read: r.read_at !== null,
-      });
+      entries.push({ ...r, rating });
     }
-    return c.json({ ...(await inboxSummary(me)), entries });
+    return c.json({ unread, latest, entries });
   });
 
   // POST /inbox/read { upTo }: everything up to that row has been seen
   app.post('/inbox/read', requireUser, async (c) => {
     const { upTo } = await body<{ upTo?: number }>(c);
     if (!Number.isSafeInteger(upTo)) fail(400, 'upTo is a row id');
-    await db.query('UPDATE inbox SET read_at = $3 WHERE user_id = $1 AND id <= $2 AND read_at IS NULL', [c.get('user').id, upTo, clock()]);
-    return c.json(await inboxSummary(c.get('user').id));
+    return c.json(await store.comms.markRead(sctx(), { userId: c.get('user').id, upToSeq: upTo! }));
   });
 
   // POST /notes/:id/report { reason }: only the note's recipient can report it
@@ -4987,51 +4924,34 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const id = Number(c.req.param('id'));
     if (!Number.isSafeInteger(id)) fail(404, 'no such note');
     const { reason } = await body<{ reason?: string }>(c);
-    const note = (await db.query<{ to_id: string }>('SELECT to_id FROM notes WHERE id = $1', [id]))[0];
-    if (!note || note.to_id !== c.get('user').id) fail(404, 'no such note');
-    await db.query(
-      `INSERT INTO reports (reporter_id, note_id, reason, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (reporter_id, note_id) DO NOTHING`,
-      [c.get('user').id, id, String(reason ?? '').slice(0, 200), clock()],
-    );
+    const outcome = await store.comms.reportNote(sctx(), {
+      userId: c.get('user').id,
+      noteId: id,
+      reason: String(reason ?? ''),
+    });
+    if (outcome === 'not-found') fail(404, 'no such note');
     logEvent('note_reported', { note: id });
     return c.body(null, 204);
   });
 
   // blocks: by any beach code of theirs. Silent: they're never told.
   app.get('/blocks', requireUser, async (c) => {
-    const rows = await db.query<{ name: string; code: string | null }>(
-      `SELECT u.name, h.code FROM blocks k JOIN users u ON u.id = k.blocked_id LEFT JOIN beach h ON h.id = k.blocked_id
-        WHERE k.blocker_id = $1 ORDER BY k.created_at DESC`,
-      [c.get('user').id],
-    );
-    return c.json({ blocked: rows.map((r) => ({ name: r.name?.trim() || 'Someone', code: r.code })) });
+    return c.json({ blocked: await store.comms.listBlocks(sctx(), { userId: c.get('user').id }) });
   });
   app.put('/blocks/:code', requireUser, async (c) => {
     const them = await nodeByCode(c.req.param('code') ?? '');
     if (!them) fail(404, 'no beach has that code');
     if (them!.owner_id === c.get('user').id) fail(400, "that's you");
-    // under the push lock, so this serializes against a push claim and its
-    // pre-dispatch recheck: no dispatch initiated after a recheck observing
-    // the block carries them; one already in flight may complete (D1)
-    await db.withTransaction(async (tx) => {
-      await lockPush(tx, c.get('user').id);
-      await tx.query('INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [
-        c.get('user').id,
-        them!.owner_id,
-        clock(),
-      ]);
-    });
-    // their pending requests to you go too
-    await db.query(
-      `DELETE FROM neighbor_requests r USING beach f, beach t
-        WHERE f.id = r.from_beach AND t.id = r.to_beach AND f.owner_id = $2 AND t.owner_id = $1`,
-      [c.get('user').id, them!.owner_id],
-    );
+    // under the push lock inside comms.block, so this serializes against
+    // a push claim and its pre-dispatch recheck: no dispatch initiated
+    // after a recheck observing the block carries them; one already in
+    // flight may complete (D1)
+    await store.comms.block(sctx(), { userId: c.get('user').id, blockedId: them!.owner_id });
     return c.body(null, 204);
   });
   app.delete('/blocks/:code', requireUser, async (c) => {
     const them = await nodeByCode(c.req.param('code') ?? '');
-    if (them) await db.query('DELETE FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [c.get('user').id, them.owner_id]);
+    if (them) await store.comms.unblock(sctx(), { userId: c.get('user').id, blockedId: them.owner_id });
     return c.body(null, 204);
   });
 

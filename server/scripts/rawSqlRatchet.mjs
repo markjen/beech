@@ -19,14 +19,16 @@
 // extracted 12 (beaches.star/unstar/listFavorites, beaches.linkNeighbors
 // x4, readModels.voteCount/myVote/toggleVote x3): 525. Push claim tokens
 // (migration 58) consolidated the claim mark+state writes into one
-// statement: 524. When extraction PRs lower the count, lower BASELINE in
+// statement: 524. Wave 3 (comms) extracted 12 (inbox trim+page+summary,
+// markRead, appendInbox, reportNote x2, block x2, unblock, listBlocks,
+// isBlocked): 512. When extraction PRs lower the count, lower BASELINE in
 // the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 524;
+export const BASELINE = 512;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
