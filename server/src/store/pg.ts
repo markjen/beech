@@ -27,7 +27,9 @@
 // random/sitemap, copy provenance, share meta, unique finders —
 // pgShore.ts), and wave 8 admin remainder + money.ledger
 // (pgAdmin.ts), whose call sites are migrated.
-// Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS
+// pgShore.ts), and wave 9a app gameplay part 1 (checkpoints/castle
+// designs, pulls/dig/guide/referrals, unique claim, submission
+// sessions — pgGameplay.ts), whose call sites are migrated.// Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS
 // is the tracked list later waves shrink.
 
 import type { Db } from '../db.js';
@@ -62,6 +64,7 @@ import { pgMerch } from './pgMerch.js';
 import { pgPets } from './pgPets.js';
 import { pgLiveShore, pgShoreReads } from './pgShore.js';
 import { pgAdmin } from './pgAdmin.js';
+import { pgCastleDesigns, pgCheckpoints, pgGameplayEconomy, pgSubmissionSessions } from './pgGameplay.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
 // Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
@@ -245,6 +248,9 @@ export function createPgStore(db: Db): BeechStore {
       takeLease: (ctx, a) => pgTakeLease(db, ctx, a),
       giveUpLease: (_ctx, a) => pgGiveUpLease(db, a),
       leaseState: (_ctx, { beachId }) => pgLeaseState(db, beachId),
+      // Wave 9a: checkpoints + castle designs (pgGameplay.ts).
+      ...pgCheckpoints(db),
+      ...pgCastleDesigns(db),
     } as BeechStore['beaches'],
     economy: {
       ...stubArea('economy'),
@@ -255,6 +261,8 @@ export function createPgStore(db: Db): BeechStore {
       placedShort: (ctx, a) => pgPlacedShort(db, ctx, a),
       giftItem: (ctx, a) => pgGiftItem(db, ctx, a),
       tradeIn: (ctx, a) => pgTradeIn(db, ctx, a),
+      // Wave 9a: pulls/dig/guide/referrals (pgGameplay.ts).
+      ...pgGameplayEconomy(db),
     } as BeechStore['economy'],
     money: {
       ...stubArea('money'),
@@ -443,7 +451,7 @@ export function createPgStore(db: Db): BeechStore {
         (await db.query('SELECT 1 FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [userId, actorId], 'comms.isBlocked')).length > 0,
       visitBeach: (ctx, a) => pgVisitBeach(db, ctx, a, (tx) => createPgStore(tx)),
     } as BeechStore['comms'],
-    catalog: pgCatalog(db),
+    catalog: { ...pgCatalog(db), ...pgSubmissionSessions(db) } as BeechStore['catalog'],
     readModels: {
       ...stubArea('readModels'),
       ...pgShoreReads(db),

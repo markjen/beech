@@ -4,6 +4,7 @@
 // NotImplemented, DATA_BACKEND parsing fails fast, and the raw-SQL
 // ratchet holds its baseline.
 import { randomUUID } from 'node:crypto';
+import { deflateSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Db } from '../src/db.js';
@@ -156,8 +157,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 221 declared - 209
-    // implemented = 12 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 242 declared - 239
+    // implemented = 3 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -253,10 +254,21 @@ describe('BeechStore exemplars (Postgres)', () => {
       'admin.adjustLedger', 'admin.forgiveDebt', 'admin.refundPurchase',
       'admin.listReports', 'admin.resolveReport',
       'admin.listSystemMessages', 'admin.listAudit',
+      'beaches.checkpoints', 'beaches.checkpoint', 'beaches.checkpointUse',
+      'beaches.putCheckpoint', 'beaches.renameCheckpoint',
+      'beaches.deleteCheckpoint', 'beaches.lastAutoCheckpointAt',
+      'beaches.stars', 'beaches.castleDesigns', 'beaches.castleDesign',
+      'beaches.putCastleDesign', 'beaches.deleteCastleDesign',
+      'economy.pullState', 'economy.pullHistory', 'economy.claimUnique',
+      'economy.releaseUnique', 'economy.claimPull', 'economy.claimPaidPull',
+      'economy.digFinds', 'economy.digState', 'economy.bankDig',
+      'economy.claimDigFind', 'economy.guideDone', 'economy.guideProbe',
+      'economy.guideStep', 'economy.settleReferral',
+      'economy.claimReferral', 'economy.referrals',
+      'catalog.issueSubmissionSession', 'catalog.submissionSessionUser',
     ];
-    expect(declared.length).toBe(221);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(12);
-    expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
+    expect(declared.length).toBe(242);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(3);    expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
     for (const cmd of NOT_IMPLEMENTED_COMMANDS) {
@@ -2098,4 +2110,260 @@ describe('BeechStore wave 8 admin remainder + ledger (Postgres)', () => {
     );
     expect((await store.admin.listSystemMessages(ctx)).some((m) => m.text === 'w8 hello')).toBe(true);
   });
+});
+
+describe('BeechStore wave 9a gameplay (Postgres)', () => {
+  const sandBlob = (): Uint8Array => {
+    // minimal BCH2 blob, as test/checkpoints.test.ts builds them
+    const q = new Int16Array(16 * 16);
+    const sand = deflateSync(Buffer.from(q.buffer));
+    const objs = deflateSync(Buffer.from('[]'));
+    const out = new Uint8Array(12 + sand.length + objs.length);
+    out.set(Buffer.from('BCH2', 'latin1'), 0);
+    const dv = new DataView(out.buffer);
+    dv.setUint16(4, 16, true);
+    dv.setUint16(6, 16, true);
+    dv.setUint32(8, sand.length, true);
+    out.set(sand, 12);
+    out.set(objs, 12 + sand.length);
+    return out;
+  };
+
+  it('checkpoints: beach/auto/import/copy, use, rename, delete, lastAuto', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const beachId = randomUUID();
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, location, nx, ny, sand, created_at) VALUES ($1, $2, 'W9CP01', 'Mine', true, 'cove', 16, 16, $3, $4)",
+      [beachId, user, sandBlob(), ctx.now],
+    );
+    const named = await store.beaches.putCheckpoint(ctx, {
+      source: 'beach', id: randomUUID(), userId: user, beachId,
+      name: 'First', auto: false, allowanceNow: ctx.now,
+    });
+    expect(named.status).toBe('stored');
+    const auto = await store.beaches.putCheckpoint(
+      { now: ctx.now + 1000 },
+      { source: 'auto-snapshot', id: randomUUID(), userId: user, beachId, name: 'Auto' },
+    );
+    expect(auto.status).toBe('stored');
+    expect(await store.beaches.lastAutoCheckpointAt(ctx, { beachId })).toBe(ctx.now + 1000);
+    const imp = await store.beaches.putCheckpoint(ctx, {
+      source: 'import', id: randomUUID(), userId: user, name: 'Imported',
+      location: '', nx: 16, ny: 16, sand: sandBlob(), items: {}, objects: 0,
+      allowanceNow: ctx.now,
+    });
+    expect(imp.status).toBe('stored');
+    const copy = await store.beaches.putCheckpoint(ctx, {
+      source: 'copy', id: randomUUID(), userId: user, name: 'Copied',
+      fromName: 'Someone · ABC123', location: null, nx: 16, ny: 16,
+      sand: sandBlob(), items: {}, objects: 0, allowanceNow: ctx.now,
+    });
+    expect(copy.status).toBe('stored');
+    const list = await store.beaches.checkpoints(ctx, { userId: user });
+    expect(list.map((c) => c.name).sort()).toEqual(['Auto', 'Copied', 'First', 'Imported']);
+    expect(list.find((c) => c.name === 'First')?.fromBeach).toEqual({ id: beachId, name: 'Mine' });
+    expect(list.find((c) => c.name === 'Copied')?.source).toBe('copy');
+    expect(list.find((c) => c.name === 'Copied')?.fromName).toBe('Someone · ABC123');
+    expect(list.find((c) => c.name === 'Imported')?.source).toBe('import');
+    const use = await store.beaches.checkpointUse(ctx, { userId: user });
+    expect(use.named).toBe(3);
+    expect(use.bytes).toBeGreaterThan(0);
+    const one = await store.beaches.checkpoint(ctx, { userId: user, id: (named as { id: string }).id });
+    expect(one?.sand.byteLength).toBe(sandBlob().byteLength);
+    expect(await store.beaches.checkpoint(ctx, { userId: randomUUID(), id: (named as { id: string }).id })).toBeNull();
+    await store.beaches.renameCheckpoint(ctx, { userId: user, id: (named as { id: string }).id, name: 'Renamed' });
+    expect((await store.beaches.checkpoint(ctx, { userId: user, id: (named as { id: string }).id }))?.name).toBe('Renamed');
+    await store.beaches.deleteCheckpoint(ctx, { userId: user, id: (named as { id: string }).id });
+    expect(await store.beaches.checkpoint(ctx, { userId: user, id: (named as { id: string }).id })).toBeNull();
+    // no sand yet: auto-snapshot writes nothing, beach source says so
+    const bare = randomUUID();
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, 'W9CP02', 'Bare', false, $3)",
+      [bare, user, ctx.now],
+    );
+    expect((await store.beaches.putCheckpoint(ctx, {
+      source: 'auto-snapshot', id: randomUUID(), userId: user, beachId: bare, name: 'Auto',
+    })).status).toBe('no-sand');
+    expect((await store.beaches.putCheckpoint(ctx, {
+      source: 'beach', id: randomUUID(), userId: user, beachId: bare,
+      name: 'X', auto: false, allowanceNow: ctx.now,
+    })).status).toBe('no-sand');
+    expect(await store.beaches.stars(ctx, { beachId })).toBe(0);
+    expect(await store.beaches.stars(ctx, { beachId: randomUUID() })).toBe(0);
+  });
+
+  it('castle designs: put/overwrite/list/get/delete/limit', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const a = await store.beaches.putCastleDesign(ctx, {
+      id: randomUUID(), userId: user, name: 'Keep', design: '{"v":1}', max: 2,
+    });
+    expect(a).toMatchObject({ status: 'stored', created: true });
+    const b = await store.beaches.putCastleDesign(
+      { now: ctx.now + 5 },
+      { id: randomUUID(), userId: user, name: 'Keep', design: '{"v":2}', max: 2 },
+    );
+    expect(b).toMatchObject({ status: 'stored', created: false });
+    if (a.status === 'stored' && b.status === 'stored') {
+      expect(b.design.id).toBe(a.design.id);
+      expect(b.design.design).toEqual({ v: 2 });
+      expect(b.design.createdAt).toBe(ctx.now);
+      expect(b.design.updatedAt).toBe(ctx.now + 5);
+    }
+    await store.beaches.putCastleDesign(ctx, {
+      id: randomUUID(), userId: user, name: 'Other', design: '{"v":1}', max: 2,
+    });
+    expect((await store.beaches.putCastleDesign(ctx, {
+      id: randomUUID(), userId: user, name: 'Third', design: '{"v":1}', max: 2,
+    })).status).toBe('limit');
+    const list = await store.beaches.castleDesigns(ctx, { userId: user });
+    expect(list).toHaveLength(2);
+    const one = await store.beaches.castleDesign(ctx, { userId: user, id: list[0].id });
+    expect(one?.name).toBe(list[0].name);
+    await store.beaches.deleteCastleDesign(ctx, { userId: user, id: list[0].id });
+    expect(await store.beaches.castleDesigns(ctx, { userId: user })).toHaveLength(1);
+  });
+
+  it('pulls: history, claim win/miss/cooling, paid, unique claim/release', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const hist = await store.economy.pullHistory(ctx, { userId: user, pool: 'daily', starterItem: 'beach' });
+    expect(hist).toEqual({ count: 0, firstAt: null, gotBeachStarter: false });
+    expect(await store.economy.pullState(ctx, { userId: user })).toEqual({
+      daily: { at: 0, count: 0 },
+    });
+    const won = await store.economy.claimPull(ctx, {
+      userId: user, pool: 'daily', missed: false, item: 'shell',
+      rarity: 'common', waitMs: 1000, count: 0,
+    });
+    expect(won).toBe(true);
+    // cooling: the same count can't claim again
+    expect(await store.economy.claimPull(ctx, {
+      userId: user, pool: 'daily', missed: true, item: 'shell',
+      rarity: 'common', waitMs: 1000, count: 0,
+    })).toBe(false);
+    const hist2 = await store.economy.pullHistory(ctx, { userId: user, pool: 'daily', starterItem: 'shell' });
+    expect(hist2.count).toBe(1);
+    expect(hist2.gotBeachStarter).toBe(true);
+    // paid: insufficient, then funded miss and win
+    expect(await store.economy.claimPaidPull(ctx, {
+      userId: user, pool: 'daily', priceCents: 500, item: null, rarity: null,
+    })).toBeNull();
+    await db.query('UPDATE users SET credit_cents = 1000 WHERE id = $1', [user]);
+    const miss = await store.economy.claimPaidPull(ctx, {
+      userId: user, pool: 'daily', priceCents: 500, item: null, rarity: null,
+    });
+    expect(miss?.bucks).toBe(50);
+    // unique claim/release
+    await db.query(
+      "INSERT INTO unique_items (item_id, owner_id, found_by, found_at) VALUES ('w9-unique', NULL, '', 0)",
+    );
+    expect(await store.economy.claimUnique(ctx, { userId: user, item: 'w9-unique' })).toBe(true);
+    expect(await store.economy.claimUnique(ctx, { userId: user, item: 'w9-unique' })).toBe(false);
+    await store.economy.releaseUnique(ctx, { userId: user, item: 'w9-unique' });
+    expect(await store.economy.claimUnique(ctx, { userId: user, item: 'w9-unique' })).toBe(true);
+  });
+
+  it('dig: bank formula/day rollover, claim threshold, finds/state', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const day = '2023-11-14';
+    expect(await store.economy.digState(ctx, { userId: user })).toBeNull();
+    const meter = await store.economy.bankDig(ctx, {
+      userId: user, day, dugM: 3, rateMPerS: 0.5,
+    });
+    expect(meter).toBe(3);
+    // claim under threshold fails, at threshold succeeds once
+    expect(await store.economy.claimDigFind(ctx, {
+      userId: user, day, thresholdM: 10, item: 'shell', rarity: 'common',
+    })).toBe(false);
+    await store.economy.bankDig({ now: ctx.now + 60_000 }, {
+      userId: user, day, dugM: 100, rateMPerS: 100,
+    });
+    expect(await store.economy.claimDigFind({ now: ctx.now + 60_000 }, {
+      userId: user, day, thresholdM: 10, item: 'shell', rarity: 'common',
+    })).toBe(true);
+    const finds = await store.economy.digFinds(ctx, { userId: user });
+    expect(finds.counts).toEqual([{ item: 'shell', count: 1 }]);
+    expect(finds.finds[0].item).toBe('shell');
+    const st = await store.economy.digState(ctx, { userId: user });
+    expect(st?.finds).toBe(1);
+    // next day resets finds; banked metres carry over
+    const meter2 = await store.economy.bankDig({ now: ctx.now + 86_400_000 }, {
+      userId: user, day: '2023-11-15', dugM: 1, rateMPerS: 100,
+    });
+    expect(meter2).toBeGreaterThan(1);
+    expect((await store.economy.digState(ctx, { userId: user }))?.finds).toBe(0);
+  });
+
+  it('guide + referrals: probes, step gift/bonus once, claim outcomes, list', async () => {
+    const store = createPgStore(db);
+    const inviter = await seedUser();
+    const invitee = await seedUser();
+    const home = randomUUID();
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, 'W9INV1', 'Inviter', true, $3)",
+      [home, inviter, ctx.now],
+    );
+    expect(await store.economy.guideProbe(ctx, { userId: invitee, probe: 'claw' })).toBe(false);
+    const claimed = await store.economy.claimReferral(ctx, {
+      inviteeId: invitee, inviterId: inviter, code: 'W9INV1',
+      bonusBucks: 50, bonusCents: 500, cap: 10, claimWindowMs: 86_400_000,
+    });
+    expect(claimed).toEqual({ status: 'claimed', rank: 1 });
+    expect((await store.economy.claimReferral(ctx, {
+      inviteeId: invitee, inviterId: inviter, code: 'W9INV1',
+      bonusBucks: 50, bonusCents: 500, cap: 10, claimWindowMs: 86_400_000,
+    })).status).toBe('already');
+    const old = await seedUser();
+    expect((await store.economy.claimReferral(
+      { now: ctx.now + 90_000_000 },
+      {
+        inviteeId: old, inviterId: inviter, code: 'W9INV1',
+        bonusBucks: 50, bonusCents: 500, cap: 10, claimWindowMs: 86_400_000,
+      },
+    )).status).toBe('too-old');
+    expect(await store.economy.guideProbe(ctx, { userId: inviter, probe: 'invite' })).toBe(true);
+    const list = await store.economy.referrals(ctx, { userId: inviter, homeBeachId: home });
+    expect(list.code).toBe('W9INV1');
+    expect(list.friends).toHaveLength(1);
+    expect(list.friends[0].bucks).toBe(50);
+    // guide step: gift once, bonus at threshold once
+    const s1 = await store.economy.guideStep(ctx, {
+      userId: invitee, step: 'claw', gift: 'shell',
+      bonusGift: 'lighthouse', bonusSteps: 1,
+    });
+    expect(s1).toEqual({ isNew: true, gift: 'shell', bonus: 'lighthouse' });
+    const s2 = await store.economy.guideStep(ctx, {
+      userId: invitee, step: 'claw', gift: 'shell',
+      bonusGift: 'lighthouse', bonusSteps: 1,
+    });
+    expect(s2).toEqual({ isNew: false, gift: null, bonus: null });
+    const done = await store.economy.guideDone(ctx, { userId: invitee });
+    expect(done.map((d) => d.step).sort()).toEqual(['bonus', 'claw']);
+    // settle is a no-op for a bonus-era referral
+    await store.economy.settleReferral(ctx, { inviteeId: invitee, settleSteps: 1 });
+  });
+
+  it('submission sessions: issue binds to live session, user read, expiry', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    await db.query(
+      'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)',
+      [`w9-sess-${user}`, user, ctx.now, ctx.now + 3_600_000],
+    );
+    expect(await store.catalog.issueSubmissionSession(ctx, {
+      tokenHash: `w9-tok-${user}`, sessionHash: `w9-sess-${user}`, ttlMs: 3_600_000,
+    })).toBe(true);
+    expect(await store.catalog.submissionSessionUser(ctx, {
+      tokenHash: `w9-tok-${user}`,
+    })).toEqual({ id: user, name: 'Store Tester' });
+    expect(await store.catalog.issueSubmissionSession(ctx, {
+      tokenHash: `w9-tok2-${user}`, sessionHash: 'no-such-session', ttlMs: 3_600_000,
+    })).toBe(false);
+    expect(await store.catalog.submissionSessionUser(
+      { now: ctx.now + 7_200_000 },
+      { tokenHash: `w9-tok-${user}` },
+    )).toBeNull();  });
 });

@@ -72,7 +72,13 @@
 // and tracked gaps elsewhere (stubs.ts); the system-message
 // fan-out and admin beach delete stay saga-blocked in
 // adminApp.ts (plan §5.4). The rest throw
-// NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
+// push.ts, outside any transaction); wave 9a (app gameplay part 1)
+// adds checkpoints/castle designs, pull/dig state + claims, guide
+// steps/probes, referral claim/list/settle, unique-item claim, and
+// item-submission sessions on Postgres (pgGameplay.ts), with
+// Firestore forms for the metadata/state shapes and tracked gaps
+// where a grant writes inventory lots or sand bytes belong in GCS
+// (stubs.ts). The rest throw// NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
 // ratchet (scripts/rawSqlRatchet.mjs) keeps the un-migrated count from
@@ -286,6 +292,46 @@ export interface InventoryRow {
   foundAt?: number;
 }
 
+/** One checkpoint as the API serves it (sand bytes only via
+    beaches.checkpoint). `fromBeach.name` is the beach's current name
+    when it still exists, else the name it had when checkpointed. */
+export interface CheckpointSummary {
+  id: string;
+  name: string;
+  kind: 'named' | 'auto' | 'tide';
+  source: 'beach' | 'import' | 'copy';
+  fromBeach: { id: string; name: string } | null;
+  originBeachId: string | null;
+  fromName: string;
+  location: string | null;
+  nx: number;
+  ny: number;
+  items: Record<string, number>;
+  objects: number;
+  bytes: number;
+  createdAt: number;
+}
+
+export type PutCheckpointArgs =
+  | { source: 'beach'; id: string; userId: UserId; beachId: BeachId; name: string; auto: boolean; allowanceNow: number }
+  | { source: 'auto-snapshot'; id: string; userId: UserId; beachId: BeachId; name: string }
+  | { source: 'copy'; id: string; userId: UserId; name: string; fromName: string; location: string | null; nx: number; ny: number; sand: Uint8Array; items: Record<string, number>; objects: number; allowanceNow: number }
+  | { source: 'import'; id: string; userId: UserId; name: string; location: string; nx: number; ny: number; sand: Uint8Array; items: Record<string, number>; objects: number; allowanceNow: number };
+
+export type PutCheckpointResult =
+  | { status: 'stored'; id: string }
+  | { status: 'no-sand' | 'full-bytes' }
+  | { status: 'full-count'; limit: number };
+
+export interface CastleDesign {
+  id: string;
+  name: string;
+  /** the validated design, parsed (stored as canonical JSON) */
+  design: unknown;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface Beaches {
   /** Shore read exemplar (pg.ts): beach node by its 6-char shore code.
       Write-set bound: 0 writes; reads ≤1 beach. */
@@ -488,10 +534,68 @@ export interface Beaches {
   /** Which beach is on beachId's side, if any. 0 writes; Firestore
       point-gets via the beach doc's neighbor denorm (plan §4.6). */
   linkedNeighbor(ctx: CommandContext, a: { beachId: BeachId; side: Side }): Promise<NodeRow | null>;
-  checkpoints(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
-  putCheckpoint(ctx: CommandContext, a: { userId: UserId; slot: 'auto' | 'tide' | 'named'; checkpoint: Dto }): Promise<'stored' | 'full' | 'name-taken'>;
-  castleDesigns(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
-  putCastleDesign(ctx: CommandContext, a: { id: string; userId: UserId; name: string; design: unknown }): Promise<'stored' | 'name-taken' | 'limit'>;
+  /** My checkpoints, newest first. 0 writes; metadata only (sand
+      bytes are beaches.checkpoint). Firestore: users/{id}/
+      checkpoints scan (named+auto+tide are allowance-bounded) +
+      from-beach name point-gets. */
+  checkpoints(ctx: CommandContext, a: { userId: UserId }): Promise<CheckpointSummary[]>;
+  /** One of my checkpoints with its sand bytes, or null (not mine /
+      no such id — the handler 404s either way). 0 writes. The
+      Firestore form waits on the sand-blob shape (registry
+      blobColumns: checkpoints sand belongs in GCS beside the
+      metadata doc + sand subdoc the tide slot already uses). */
+  checkpoint(ctx: CommandContext, a: { userId: UserId; id: string }): Promise<(CheckpointSummary & { sand: Uint8Array }) | null>;
+  /** Named count + non-tide bytes toward the checkpoint limits
+      (docs/CHECKPOINTS.md). 0 writes. Firestore sums the metadata
+      docs (allowance-bounded); a maintained counter can replace the
+      scan when putCheckpoint's Firestore form lands. */
+  checkpointUse(ctx: CommandContext, a: { userId: UserId }): Promise<{ named: number; bytes: number }>;
+  /** Store a checkpoint under the player lock, room check and write
+      together (Checkpoints.tla): from-beach (named, or the beach's
+      one auto slot replacing the last), auto-snapshot (the save
+      path's safety copy: 'no-sand'/'full-bytes' write nothing and
+      never block the save), or import (caller-inspected bytes).
+      Caller minted id and validated the name/bytes; allowanceNow is
+      the caller's Date.now() reading the allowance helper used
+      (item-expiry clock, distinct from ctx.now in tests). The command
+      inspects from-beach/auto sand itself, as today. Write-set
+      bound: 1 checkpoint (+ checkpointSlots sentinel on
+      Firestore). Firestore form waits on the sand-blob shape and
+      the byte-accounting counter (stubs.ts). */
+  putCheckpoint(ctx: CommandContext, a: PutCheckpointArgs): Promise<PutCheckpointResult>;
+  /** Rename one of my checkpoints (caller resolved ownership via
+      beaches.checkpoint first, so 404 precedes name validation, as
+      today; the update is by id with no owner check). Write-set
+      bound: <=1 checkpoint. */
+  renameCheckpoint(ctx: CommandContext, a: { userId: UserId; id: string; name: string }): Promise<void>;
+  /** Delete a checkpoint by id (caller resolved ownership first,
+      as renameCheckpoint). Write-set bound: <=1 checkpoint
+      (+ its sand blob/slot sentinel on Firestore). */
+  deleteCheckpoint(ctx: CommandContext, a: { userId: UserId; id: string }): Promise<void>;
+  /** When the beach's auto checkpoint was last written, or null
+      (the daily auto-save clock). 0 writes; Firestore reads the
+      checkpointSlots/{beachId}_auto sentinel's checkpoint doc. */
+  lastAutoCheckpointAt(ctx: CommandContext, a: { beachId: BeachId }): Promise<number | null>;
+  /** Stars standing on a beach (the status pane chip). 0 writes;
+      Firestore reads the beaches/{id}.stars counter star/unstar
+      maintain in-tx. */
+  stars(ctx: CommandContext, a: { beachId: BeachId }): Promise<number>;
+  /** My castle designs, most recently saved first. 0 writes;
+      Firestore: users/{id}/castleDesigns scan (cap-bounded). */
+  castleDesigns(ctx: CommandContext, a: { userId: UserId }): Promise<CastleDesign[]>;
+  /** One of my designs, or null. 0 writes. */
+  castleDesign(ctx: CommandContext, a: { userId: UserId; id: string }): Promise<CastleDesign | null>;
+  /** Save a design under the player lock: same name overwrites
+      (last write wins, createdAt kept), a new name at the cap is
+      'limit' and writes nothing (Sandcastles.tla). Caller validated
+      name + design (canonical JSON string) and minted id for the
+      create case. Write-set bound: 1 design doc/row (Firestore doc
+      id is hash(name), registry target; the legacy id rides as a
+      field so castleDesign/delete by id still resolve). */
+  putCastleDesign(ctx: CommandContext, a: { id: string; userId: UserId; name: string; design: string; max: number }): Promise<{ status: 'stored'; design: CastleDesign; created: boolean } | { status: 'limit' }>;
+  /** Delete a design by id (caller resolved ownership via
+      castleDesign first). Write-set bound: <=1 design. */
+  deleteCastleDesign(ctx: CommandContext, a: { userId: UserId; id: string }): Promise<void>;
 }
 
 export type GiftItemResult =
@@ -525,9 +629,61 @@ export interface Economy {
       what the beach already holds (checkpoints.saveShort). 0 writes;
       the same reads saveSand re-checks inside its transaction. */
   placedShort(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; placed: Record<string, number> }): Promise<{ item: string; need: number; have: number }[]>;
-  claimPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<'granted' | 'cooling-down'>;
-  claimPaidPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<Dto>;
-  recordDigFind(ctx: CommandContext, a: { userId: UserId; beachId?: BeachId; found: string | null; meterM: number }): Promise<Dto>;
+  /** When each machine is free again + go count, by pool (no row =
+      free now). 0 writes; Firestore: users/{id}/pullState scan. */
+  pullState(ctx: CommandContext, a: { userId: UserId }): Promise<Record<string, { at: number; count: number }>>;
+  /** Free-go prep, in today's order: ensure the pull_state row,
+      read its count, and (claw only) the starter-gift history —
+      first pull time + whether the beach starter was ever won.
+      The draw itself (random) stays with the caller between this
+      and claimPull, as today. Write-set bound: <=1 pull_state row. */
+  pullHistory(ctx: CommandContext, a: { userId: UserId; pool: string; starterItem: string | null }): Promise<{ count: number; firstAt: number | null; gotBeachStarter: boolean }>;
+  /** Claim a one-of-a-kind item before granting it: true = won
+      (owner/foundBy/foundAt stamped), false = someone owns it and
+      the caller draws its fallback. Write-set bound: 1 uniqueItems
+      doc/row. */
+  claimUnique(ctx: CommandContext, a: { userId: UserId; item: string }): Promise<boolean>;
+  /** Undo a claimUnique whose grant then didn't happen (lost race /
+      failed claim): only the exact (owner, foundAt=ctx.now) claim
+      releases. Write-set bound: <=1 uniqueItems doc/row. */
+  releaseUnique(ctx: CommandContext, a: { userId: UserId; item: string }): Promise<void>;
+  /** Claim the free go the caller drew: one statement flips
+      pull_state only if still free at the count pullHistory read;
+      on a win it also logs the pull and grants the prize lot, on a
+      miss only the claim runs (the go is spent). False = cooling
+      down / lost race, nothing written. Write-set bound: <=3
+      (pull_state + pull log + inventory lot). Firestore form waits
+      on the inventory-lot grant shape with gift/trade/buy
+      (stubs.ts). */
+  claimPull(ctx: CommandContext, a: { userId: UserId; pool: string; missed: boolean; item: string; rarity: string; waitMs: number; count: number }): Promise<boolean>;
+  /** Paid go: debit the price only if covered, log spend + pull,
+      grant the prize — one statement, all or nothing; a miss
+      deducts and grants nothing. Null = balance didn't cover it,
+      nothing changed. Write-set bound: <=4 (user + ledger + pull
+      log + inventory lot). Firestore form waits on the lot grant
+      shape as claimPull (stubs.ts). */
+  claimPaidPull(ctx: CommandContext, a: { userId: UserId; pool: string; priceCents: number; item: string | null; rarity: string | null }): Promise<{ bucks: number } | null>;
+  /** The found collection: newest 200 dig finds + per-item totals
+      past the cap. 0 writes; Firestore: users/{id}/pulls where
+      pool == 'dig' (index pulls(pool, createdAt desc); totals scan
+      the same set — dig finds are one player's, unbounded over
+      years, so a maintained per-item counter is the eventual
+      shape, noted in the firestore header). */
+  digFinds(ctx: CommandContext, a: { userId: UserId }): Promise<{ finds: { item: string; rarity: string; at: number }[]; counts: { item: string; count: number }[] }>;
+  /** Dig meter state, or null before the first bank. 0 writes. */
+  digState(ctx: CommandContext, a: { userId: UserId }): Promise<{ day: string; finds: number; meterM: number } | null>;
+  /** Bank dug metres in one atomic statement: day rollover resets
+      finds, the bank is capped by real time since the last bank
+      (rateMPerS) and rounded to the millimetre. Returns the meter
+      after banking. Write-set bound: 1 dig_state doc/row. */
+  bankDig(ctx: CommandContext, a: { userId: UserId; day: string; dugM: number; rateMPerS: number }): Promise<number>;
+  /** Claim one meter threshold for the find the caller drew: the
+      statement re-checks the meter, logs the find (created_at
+      strictly increasing per player) and grants the lot. False =
+      a racing stroke claimed it first; metres stay banked.
+      Write-set bound: <=3 (dig_state + pull log + inventory lot).
+      Firestore form waits on the lot grant shape (stubs.ts). */
+  claimDigFind(ctx: CommandContext, a: { userId: UserId; day: string; thresholdM: number; item: string; rarity: string }): Promise<boolean>;
   /** Move one owned unit to the recipient (resolved from their beach code
       by the caller), log it, fold its inbox row — one statement, sender
       row locked, hourly limit and block checked inside. ctx.requestId is
@@ -549,8 +705,44 @@ export interface Economy {
       (unit value, royalty ref) groups,
       hard-capped by 1,000 units worst case (plan §3.4) + <=1 receipt. */
   tradeIn(ctx: CommandContext, a: { userId: UserId; lines: TradeInLine[] }): Promise<TradeInResult>;
-  guideStep(ctx: CommandContext, a: { userId: UserId; step: string }): Promise<{ isNew: boolean; gift: string | null }>;
-  claimReferral(ctx: CommandContext, a: { userId: UserId; code: string }): Promise<'claimed' | 'already' | 'cap' | 'own-code' | 'no-such-code'>;
+  /** Guide steps done, oldest first. 0 writes; Firestore:
+      users/{id}/guideSteps scan (step-bounded). */
+  guideDone(ctx: CommandContext, a: { userId: UserId }): Promise<{ step: string; at: number }[]>;
+  /** A server-checked guide step's evidence (a claw/vending go, a
+      named checkpoint, a first star, a joined invite). 0 writes. */
+  guideProbe(ctx: CommandContext, a: { userId: UserId; probe: 'claw' | 'vending' | 'checkpoint' | 'star' | 'invite' }): Promise<boolean>;
+  /** Mark a guide step done once, its gift in the same statement;
+      completing every counted step also claims the bonus marker +
+      gift once. Caller resolved the step definition (gift,
+      server-check) and the bonus parameters. Write-set bound:
+      <=4 (step + gift lot + bonus marker + bonus lot). Firestore
+      form waits on the lot grant shape (stubs.ts). */
+  guideStep(ctx: CommandContext, a: { userId: UserId; step: string; gift: string | null; bonusGift: string; bonusSteps: number }): Promise<{ isNew: boolean; gift: string | null; bonus: string | null }>;
+  /** Legacy-referral settle: if the invitee came through an invite
+      before the buck bonus and has done enough counted guide
+      steps, qualify them and give the inviter the next ladder
+      rung (unique rank per inviter, retrying rank races) + inbox
+      row, one statement. No-op otherwise. Write-set bound: <=3
+      (referral + gift lot + inbox). Firestore form waits on the
+      lot grant shape (stubs.ts). */
+  settleReferral(ctx: CommandContext, a: { inviteeId: UserId; settleSteps: number }): Promise<void>;
+  /** Claim an invite once (Invites.tla ClaimAtomic): referral row
+      with its rank (unique per inviter, cap-bounded; rank races
+      retry), both buck bonuses credited in user-id order, the
+      inviter's guide step + inbox row — one transaction. Caller
+      resolved the code to the inviter and refused own-code.
+      'too-old' = past the new-player claim window (nothing
+      written); 'already' = a referral already exists. Write-set
+      bound: referral + <=2 credit/ledger pairs + guide step +
+      inbox. Firestore form waits on the referralRanks sentinel +
+      inbox-sequence composition landing together (stubs.ts). */
+  claimReferral(ctx: CommandContext, a: { inviteeId: UserId; inviterId: UserId; code: string; bonusBucks: number; bonusCents: number; cap: number; claimWindowMs: number }): Promise<{ status: 'claimed'; rank: number | null } | { status: 'already' | 'too-old' }>;
+  /** Your invites: home code + who joined and what each earned,
+      oldest first. 0 writes; Firestore: referrals where
+      inviterId == me (index referrals(inviterId, createdAt)) +
+      invitee name point-gets (a deleted invitee drops out, PG
+      JOIN parity). */
+  referrals(ctx: CommandContext, a: { userId: UserId; homeBeachId: BeachId }): Promise<{ code: string; friends: { name: string; joinedAt: number; settled: boolean; reward: string | null; bucks: number }[] }>;
 }
 
 export interface CreditPurchaseGrant { item: string; quantity: number; unitCents: number; mergeable: boolean; royaltyRef: string | null }
@@ -1358,6 +1550,21 @@ export interface Catalog {
   /** Price in force at purchasedAt from price history; 0 = none/free.
       Append-log read, newest revision at/before the purchase. */
   priceAt(ctx: CommandContext, a: { submissionId: string; purchasedAt: number }): Promise<number>;
+  /** Mint a short-lived item-submission session bound to a live
+      game session (the shore account token): expired sessions are
+      swept, the new one expires at min(session expiry, ctx.now +
+      ttlMs). Caller minted the token and hashed it (purity);
+      false = no live session to bind to. Write-set bound: <=1
+      session doc/row + expired sweep (Firestore: TTL deletes,
+      the sweep is a bounded query delete, deferred when composed
+      into an ambient transact — expiry is rechecked on read; the
+      session read itself must run in the composition's read
+      phase, before the caller's writes). */
+  issueSubmissionSession(ctx: CommandContext, a: { tokenHash: string; sessionHash: string; ttlMs: number }): Promise<boolean>;
+  /** Who a submission-session token belongs to, if both it and the
+      game session it binds are still live. Privacy-authoritative
+      auth read: PG-served until cutover. 0 writes. */
+  submissionSessionUser(ctx: CommandContext, a: { tokenHash: string }): Promise<{ id: UserId; name: string } | null>;
 }
 
 /** Rising-board velocity parameters, shared by the query that computes

@@ -16,10 +16,8 @@
 // the machines show them before the player buys (the store rule for paid
 // random items — see the note in server/src/pulls.ts).
 
-import type { Db } from './db.js';
-import { LOT_UPSERT } from './inventoryLots.js';
-import { RARITY_BUCKS, centsToBucks } from './bucks.js';
-import { GRAB_CHANCE, POOLS, pullDay, type Rarity } from './pulls.js';
+import { RARITY_BUCKS } from './bucks.js';
+import { GRAB_CHANCE, POOLS, type Rarity } from './pulls.js';
 import { VENDING_ODDS } from './vending.js';
 
 /** what a won item of each rarity is worth, in beech bucks (see above) */
@@ -65,67 +63,5 @@ export const CLAW_EXTRA_GO_BUCKS = 10;
 export const paidTryPrice = (poolId: string): number | null =>
   poolId === 'vending' ? VENDING_EXTRA_BALL_BUCKS : poolId === 'daily' ? CLAW_EXTRA_GO_BUCKS : null;
 
-/**
- * A paid try, as one statement: debit the price (only if the balance covers
- * it), log the spend, record the pull and grant the prize — all or nothing.
- * A miss deducts and logs, and grants nothing (the go is spent, same as a
- * free miss). Returns the new balance in beech bucks, or null when the
- * balance didn't cover the price — in which case nothing changed: no bucks
- * debited, no prize granted, no pull logged. Mirrors claimCreditPurchase
- * (server/src/giftCards.ts).
- */
-export async function claimPaidPull(
-  db: Db,
-  args: {
-    userId: string;
-    pool: string;
-    /** what the try costs, in cents of beech bucks (whole bucks) */
-    priceCents: number;
-    /** null: the claw dropped the ball — the try is spent, nothing is won */
-    item: string | null;
-    rarity: string | null;
-    now: number;
-  },
-): Promise<{ bucks: number } | null> {
-  const win = args.item !== null && args.rarity !== null;
-  const rows = win
-    ? await db.query<{ credit_cents: number }>(
-        `WITH paid AS (
-           UPDATE users SET credit_cents = credit_cents - $3
-            WHERE id = $1 AND credit_cents >= $3
-            RETURNING credit_cents
-         ), logged AS (
-           INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at)
-           SELECT $1, 'spend', -$3, $4, $5 FROM paid
-           RETURNING 1
-         ), history AS (
-           INSERT INTO pulls (user_id, pool, day, item_id, rarity, created_at)
-           SELECT $1, $2, $6, $7, $8, $5 FROM paid
-           RETURNING 1
-         ), granted AS (
-           INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
-           SELECT $1, $7, 1, 'pull', $5, NULL FROM paid
-           ${LOT_UPSERT}
-           RETURNING 1
-         )
-         SELECT credit_cents FROM paid`,
-        [args.userId, args.pool, args.priceCents, `pull:${args.pool}`, args.now, pullDay(args.now), args.item, args.rarity],
-      )
-    : await db.query<{ credit_cents: number }>(
-        // a miss has no pool to record, so the parameters are renumbered:
-        // every parameter must be used, or Postgres can't tell its type
-        `WITH paid AS (
-           UPDATE users SET credit_cents = credit_cents - $2
-            WHERE id = $1 AND credit_cents >= $2
-            RETURNING credit_cents
-         ), logged AS (
-           INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at)
-           SELECT $1, 'spend', -$2, $3, $4 FROM paid
-           RETURNING 1
-         )
-         SELECT credit_cents FROM paid`,
-        [args.userId, args.priceCents, `pull:${args.pool}`, args.now],
-      );
-  if (!rows[0]) return null;
-  return { bucks: centsToBucks(Number(rows[0].credit_cents)) };
-}
+// The paid-try statement itself lives behind BeechStore
+// (economy.claimPaidPull, server/src/store/pgGameplay.ts, #330 wave 9a).
