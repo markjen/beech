@@ -66,22 +66,33 @@ jobs:
         working-directory: desktop
         env:
           # Consumed by the afterPack hook (desktop/scripts/after-pack.cjs),
-          # which writes steam_appid.txt next to the packaged executable so
-          # Steamworks can init when the game is launched outside Steam.
+          # which writes steam_appid.txt into the packaged output dir so
+          # Steamworks can init when launched outside Steam. On macOS it
+          # lands next to beech.app, not inside the bundle — harmless, since
+          # init(appId) is explicit and Steam sets the env var.
           STEAM_APP_ID: ${{ vars.STEAM_APP_ID }}
-          # macOS: no Developer ID signing (identity: null in
+          # macOS: ad-hoc signing only (identity: "-" in
           # electron-builder.yml); don't let electron-builder hunt for a
-          # signing identity on the runner. Harmless on win/linux.
+          # Developer ID identity on the runner. Harmless on win/linux.
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           npm ci
           ${{ matrix.pack_cmd }}
 
+      # macOS: upload-artifact does not preserve executable bits or symlinks,
+      # which would mangle beech.app (non-executable Contents/MacOS/beech,
+      # dereferenced Electron Framework symlinks, broken ad-hoc seal).
+      # Tar it so the artifact round-trip is lossless; untar before depot
+      # upload (manual Web Uploads need the tar extracted, then zipped).
+      - name: Tar macOS app bundle
+        if: ${{ matrix.platform == 'mac' }}
+        run: tar -czf steam-depot-mac.tar.gz -C ${{ matrix.out_dir }} .
+
       - name: Upload unpacked depot artifact
         uses: actions/upload-artifact@v4
         with:
           name: steam-depot-${{ matrix.platform }}
-          path: ${{ matrix.out_dir }}
+          path: ${{ matrix.platform == 'mac' && 'steam-depot-mac.tar.gz' || matrix.out_dir }}
           retention-days: 7
 
   upload:
@@ -107,6 +118,13 @@ jobs:
           name: steam-depot-mac
           path: steam-content/mac
 
+      - name: Untar macOS app bundle
+        run: |
+          tar -xzf steam-content/mac/steam-depot-mac.tar.gz -C steam-content/mac
+          rm steam-content/mac/steam-depot-mac.tar.gz
+
+      # depot3Id defaults to depot1+2 (expected 6041483); if Steamworks
+      # assigns the mac depot a different ID, set depot3Id explicitly here.
       - name: Deploy depots via SteamPipe
         uses: game-ci/steam-deploy@v3
         with:

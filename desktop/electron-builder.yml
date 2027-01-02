@@ -44,12 +44,17 @@ mac:
   category: public.app-category.games
   icon: ../public/icons/icon-512.png
   # Steam-distributed, not Mac App Store / direct download: no Developer ID
-  # signing or notarization. identity: null skips code signing (the workflow
-  # also sets CSC_IDENTITY_AUTO_DISCOVERY=false); electron-builder still
-  # ad-hoc signs the merged universal app, which arm64 requires to launch.
-  # Steam downloads carry no quarantine attribute, so Gatekeeper does not
-  # block an ad-hoc-signed app delivered through Steam. Revisit if beech is
-  # ever distributed outside Steam on macOS (docs/STEAM.md).
-  identity: null
+  # signing or notarization. identity "-" is ad-hoc signing (null would skip
+  # signing entirely, and the universal lipo merge invalidates linker
+  # signatures — arm64 macOS refuses to launch an unsealed app). Steam
+  # downloads carry no quarantine attribute, so Gatekeeper does not block an
+  # ad-hoc-signed app delivered through Steam. Revisit if beech is ever
+  # distributed outside Steam on macOS (docs/STEAM.md).
+  identity: "-"
   hardenedRuntime: false
   gatekeeperAssess: false
+  # steamworks.js ships both darwin .node prebuilds + a universal
+  # libsteam_api.dylib in every pack, so the x64 and arm64 apps contain
+  # byte-identical Mach-O files; @electron/universal rejects those unless
+  # covered by x64ArchFiles.
+  x64ArchFiles: "**/node_modules/steamworks.js/dist/osx/**"
