@@ -27,6 +27,7 @@ rest of `npm test` in `server/`. No E2E, no rendering.
 | Checkpoints | `Checkpoints.tla` | `checkpoints.test.ts` | more named checkpoints than the limit, the 16 MB store overfilled by two at once |
 | Sandcastle designs | `Sandcastles.tla` | `sandcastles.test.ts` | two devices saving at the limit, a design saved half-written |
 | Firestore transaction primitives | `FirestoreTx.tla`, `FirestoreSpend.tla` | — (migration plan §6; no server code yet) | a lost commit ack applying a request twice, a stale read overwriting a committed write, a retried callback repeating its side effect, two spends taking the last credit |
+| Shadow write-replay stream | `ShadowReplay.tla` | — (migration plan §6/§7.1; no server code yet) | a command reserved before commit skipped forever by a watermark snapshot, a two-user gift applied once per aggregate queue, out-of-commit-order shadow history, a crash/restart replay resurrecting a deleted row |
 
 ## How it fits together
 

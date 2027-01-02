@@ -28,4 +28,4 @@ jobs:
       # forms find their bugs. Their cfgs are marked EXPECTED-VIOLATIONS,
       # so --bugs fails if a naive counterexample stops being violated.
       - name: Model-check Firestore naive forms (--bugs)
-        run: specs/tla/check.sh --bugs FirestoreTx FirestoreSpend
+        run: specs/tla/check.sh --bugs FirestoreTx FirestoreSpend ShadowReplay
