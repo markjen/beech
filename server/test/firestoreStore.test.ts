@@ -49,6 +49,13 @@ class FakeQuery {
     return new FakeQuery(this.db, this.path, [...this.orders, { field: name, dir }], this.max, this.cursorId, this.filters, this.group);
   }
   where(field: string, op: string, value: unknown) {
+    // Real Firestore rejects inequality filters on two fields in one
+    // query (wave 7 candidates bug) — model it so it cannot regress.
+    const inequality = ['!=', '<', '<=', '>', '>='].includes(op);
+    if (inequality && this.filters.some(
+      (f) => f.field !== field && ['!=', '<', '<=', '>', '>='].includes(f.op))) {
+      throw new Error(`fake: inequality filters on two fields (${field}) — real Firestore rejects this query`);
+    }
     return new FakeQuery(this.db, this.path, this.orders, this.max, this.cursorId, [
       ...this.filters,
       { field, op, value },
@@ -1822,14 +1829,15 @@ describe('Firestore wave 7 push + live + shore', () => {
     expect([...state!.sand]).toEqual([1, 2, 3, 4]);
     await store.beaches.markSimulated(pctx, { beachId: 'w7pop1', version: 99, until: pctx.now });
     expect(fake.docs.get('beaches/w7pop1')?.simulated_until).toBeNull();
-    const apply = (version: number) => store.beaches.applyCatchUp(pctx, {
+    const apply = (version: number, id = 'cp-1', until = pctx.now + 1000, ownerSeenAt = 0) =>
+      store.beaches.applyCatchUp(pctx, {
       beachId: 'w7pop1', version, sand: Buffer.from([9, 9]), nx: 2, ny: 2, items: {},
-      until: pctx.now + 1000,
+      until,
       checkpoint: {
-        id: 'cp-1', ownerId: 'u1', name: 'Before the tide', beachName: 'Popular Cove',
+        id, ownerId: 'u1', name: 'Before the tide', beachName: 'Popular Cove',
         location: 'cove', nx: 4, ny: 4, sand: Buffer.from([1, 2, 3, 4]), items: {}, objects: 0,
       },
-      keepBefore: true, ownerSeenAt: 0,
+      keepBefore: true, ownerSeenAt,
       event: { from: pctx.now, tides: 2, sandMoved: 5, lost: 1, brought: 0 },
       day: '2023-11-14', pruneEventsBefore: pctx.now - 1000,
     });
@@ -1852,6 +1860,20 @@ describe('Firestore wave 7 push + live + shore', () => {
     expect((fold?.payload as Data).tides).toBe(2);
     expect((fold?.payload as Data).checkpoint).toBe('cp-1');
     expect(fold?.pushedAt).toBeNull();
+    // Second kept catch-up replaces the tide checkpoint: the
+    // superseded doc + sand are deleted in the same tx, not orphaned.
+    expect(await apply(4, 'cp-2', pctx.now + 3000, pctx.now + 2000)).toEqual({ version: 5 });
+    expect(fake.docs.get('checkpointSlots/w7pop1_tide')?.owner).toBe('cp-2');
+    expect(fake.docs.has('users/u1/checkpoints/cp-1')).toBe(false);
+    expect(fake.docs.has('users/u1/checkpoints/cp-1/sand/current')).toBe(false);
+    expect([...fake.docs.keys()].filter((p) => /^users\/u1\/checkpoints\/[^/]+$/.test(p)))
+      .toEqual(['users/u1/checkpoints/cp-2']);
+    // Guard-kept checkpoint (created after ownerSeenAt) is NOT
+    // deleted and no new checkpoint doc is written.
+    expect(await apply(5, 'cp-3', pctx.now + 4000, 0)).toEqual({ version: 6 });
+    expect(fake.docs.get('checkpointSlots/w7pop1_tide')?.owner).toBe('cp-2');
+    expect(fake.docs.has('users/u1/checkpoints/cp-2')).toBe(true);
+    expect(fake.docs.has('users/u1/checkpoints/cp-3')).toBe(false);
     const here = await store.beaches.here(pctx, { beachId: 'w7pop1', holder: 'h1', hereMs: 60_000, leaseTtlMs: 60_000 });
     expect(here?.leased).toBe(true);
     await store.beaches.viewed(pctx, { beachId: 'w7pop1', viewMs: 60_000 });
@@ -1859,7 +1881,38 @@ describe('Firestore wave 7 push + live + shore', () => {
     expect(here2?.leased).toBe(false);
     expect(here2?.watched).toBe(true);
     expect(await store.beaches.liveStatus(pctx, { beachId: 'w7pop1' })).toEqual({
-      version: 4, updatedAt: pctx.now - 1000, hereUntil: pctx.now + 60_000,
+      version: 6, updatedAt: pctx.now - 1000, hereUntil: pctx.now + 60_000,
     });
+  });
+
+  it('subscribe guards: maxDevices 0 keeps none, nonexistent user writes no orphans', async () => {
+    const { fake, store } = pushSeeded();
+    await store.comms.subscribePush(pctx, { ...sub('u1', 'hash1', 'https://push.example/zero'), maxDevices: 0 });
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('pushSubscriptions/'))).toEqual([]);
+    await store.comms.subscribePush(pctx, sub('ghost', 'hash1', 'https://push.example/ghost'));
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('pushSubscriptions/'))).toEqual([]);
+    await store.comms.setNotifyPrefs(pctx, { userId: 'ghost', patch: { news: false } });
+    expect(fake.docs.has('users/ghost/private/pushState')).toBe(false);
+    expect(fake.docs.has('users/ghost/private/notifyPrefs')).toBe(false);
+  });
+
+  it('candidates: a fresh (non-stale) claim is not a stale candidate', async () => {
+    const { fake, store } = pushSeeded();
+    fake.docs.set('users/u2/private/pushState', {
+      lastPushAt: pctx.now, claimId: 'claim-fresh', claimedAt: pctx.now,
+    });
+    expect(await store.comms.pushCandidates(pctx, { limit: 10 })).not.toContain('u2');
+  });
+
+  it('shore null updated_at: first in list (PG DESC), last in sitemap (NULLS LAST)', async () => {
+    const { fake, store } = shoreSeeded();
+    fake.docs.set('beaches/w7nul1', {
+      ...fake.docs.get('beaches/w7new1'), code: 'W7NUL1',
+      beach_name: 'Null Cove', updated_at: null,
+    });
+    const fresh = await store.readModels.shoreList(pctx, { sort: 'new', limit: 10, offset: 0, ...windows });
+    expect(fresh[0].code).toBe('W7NUL1');
+    const sitemap = await store.readModels.sitemapBeaches(pctx, { limit: 10 });
+    expect(sitemap.at(-1)?.code).toBe('W7NUL1');
   });
 });

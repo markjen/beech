@@ -31,7 +31,9 @@
 //   miss the entry).
 //
 // Indexes: pushSubscriptions(userId, createdAt), CG inbox(pushedAt,
-// kind), CG private(claimId, claimedAt) for stale-claim candidates,
+// kind), CG private(claimId) for stale-claim candidates (single-field
+// inequality; claimedAt is filtered in app — Firestore rejects
+// inequalities on two fields in one query),
 // inbox(pushedAt, seq) for the recheck row re-read. Emulator/fake
 // tests do not enforce indexes — fresh indexed staging DB proves
 // them (plan §10).
@@ -164,10 +166,15 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
       if (!validId(a.userId)) return;
       await runTx('comms.subscribePush', async (tx) => {
         const ref = subRef(a.endpoint);
-        const [existing, mine] = await Promise.all([
+        const [user, existing, mine] = await Promise.all([
+          tx.get(userRef(a.userId)),
           tx.get(ref),
           tx.get(subsCol().where('userId', '==', a.userId)),
         ]);
+        // PG FK-fails for a nonexistent user; never create an orphan
+        // subscription doc (caller validated the session, so this is
+        // the deleted-mid-request race only).
+        if (!user.exists) return;
         tx.set(ref, {
           userId: a.userId,
           sessionHash: a.sessionHash,
@@ -185,6 +192,9 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
           .filter((d) => d.id !== ref.id)
           .map((d) => ({ id: d.id, ref: d.ref, createdAt: Number((d.data() as Doc).createdAt ?? 0) }))
           .sort((x, y) => y.createdAt - x.createdAt || (x.id < y.id ? 1 : x.id > y.id ? -1 : 0));
+        // maxDevices 0 keeps nothing — PG's LIMIT 0 prune deletes the
+        // new row too, not just the excess.
+        if (a.maxDevices <= 0) tx.delete(ref);
         for (const extra of others.slice(Math.max(0, a.maxDevices - 1))) tx.delete(extra.ref);
       });
     },
@@ -205,11 +215,15 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
     setNotifyPrefs: async (_ctx, { userId, patch }) => {
       if (!validId(userId)) return { ...prefsOf(undefined), ...patch };
       return runTx('comms.setNotifyPrefs', async (tx) => {
-        const [state, prefsDoc] = await Promise.all([
+        const [user, state, prefsDoc] = await Promise.all([
+          tx.get(userRef(userId)),
           tx.get(pushStateRef(userId)),
           tx.get(notifyPrefsRef(userId)),
         ]);
         const prefs = { ...prefsOf(prefsDoc.data() as Doc | undefined), ...patch };
+        // PG FK-fails for a nonexistent user; write no orphan
+        // pushState/notifyPrefs docs under a missing user.
+        if (!user.exists) return prefs;
         if (!state.exists) {
           tx.set(pushStateRef(userId), { lastPushAt: 0, claimId: null, claimedAt: null });
         }
@@ -457,13 +471,16 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
       const now = ctx.now;
       // Stale claims first (CG over private/pushState docs), so the
       // limit cannot starve recovery.
-      const staleQ = db.collectionGroup('private')
-        .where('claimId', '!=', null)
-        .where('claimedAt', '<=', now - PUSH_CLAIM_STALE_MS);
+      // Single-field inequality only: Firestore rejects inequalities
+      // on two fields in one query, so claimedAt is filtered in app
+      // over the (small) set of pushState docs holding a claim.
+      const staleQ = db.collectionGroup('private').where('claimId', '!=', null);
       const staleSnap = ambientTx ? await ambientTx.get(staleQ) : await staleQ.get();
       const stale: string[] = [];
       for (const d of staleSnap.docs) {
         if (d.id !== 'pushState') continue;
+        const claimedAt = (d.data() as Doc).claimedAt;
+        if (typeof claimedAt !== 'number' || claimedAt > now - PUSH_CLAIM_STALE_MS) continue;
         const userId = d.ref.path.split('/')[1];
         if (userId && !stale.includes(userId)) stale.push(userId);
       }

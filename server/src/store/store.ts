@@ -1145,7 +1145,9 @@ export interface Comms {
       device signing in as someone else moves to them, every rebind
       bumps `generation` so a stale claim's 410 cleanup can never
       delete the rebound subscription (migration 58). Then the oldest
-      devices past `maxDevices` go. Caller validated platform,
+      devices past `maxDevices` go (`maxDevices` 0 keeps none, the new
+      one included). A nonexistent user writes nothing on Firestore
+      (Postgres FK-fails). Caller validated platform,
       endpoint, and keys. Write-set bound: 1 subscription + pruned
       excess (bounded by the caller's device cap). */
   subscribePush(ctx: CommandContext, a: {
@@ -1163,7 +1165,8 @@ export interface Comms {
   /** Merge a prefs patch under the push lock, serializing against
       claim/recheck: a mute observed at recheck initiates no dispatch
       carrying the muted kind; one already in flight may complete
-      (D1). Returns the merged prefs. Write-set bound: 1 prefs
+      (D1). Returns the merged prefs; a nonexistent user writes
+      nothing on Firestore (Postgres FK-fails). Write-set bound: 1 prefs
       row/doc (+ pushState creation on PG, the lock row). */
   setNotifyPrefs(ctx: CommandContext, a: { userId: UserId; patch: Partial<NotifyPrefs> }): Promise<NotifyPrefs>;
   /** Claim-token step 1 (plan §5.3, migration 58): under the push

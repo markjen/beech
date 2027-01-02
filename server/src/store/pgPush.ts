@@ -1,4 +1,4 @@
-// Postgres push commands (plan §3/§5.3, #330 wave 6): SQL moved
+// Postgres push commands (plan §3/§5.3, #330 wave 7): SQL moved
 // verbatim from push.ts (claim/recheck/complete, tick candidates) and
 // app.ts (subscribe/unsubscribe, notify prefs). Provider dispatch,
 // message building, and tick orchestration stay in push.ts; only the

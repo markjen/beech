@@ -544,9 +544,13 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     };
   };
   const byIdAsc = (x: { id: string }, y: { id: string }) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
-  const updatedDesc = (x: ShoreListRow, y: ShoreListRow) =>
-    (y.updated_at === null ? -Infinity : Number(y.updated_at)) -
-    (x.updated_at === null ? -Infinity : Number(x.updated_at));
+  // PG `ORDER BY b.updated_at DESC` (shoreList/search) puts nulls
+  // FIRST; only sitemap says NULLS LAST (handled there, not here).
+  const updatedDesc = (x: ShoreListRow, y: ShoreListRow) => {
+    if (x.updated_at === null) return y.updated_at === null ? 0 : -1;
+    if (y.updated_at === null) return 1;
+    return Number(y.updated_at) - Number(x.updated_at);
+  };
 
 
   // --- catalog helpers (wave 4): submission doc -> snake_case row DTOs ---
@@ -1591,6 +1595,18 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
               sand: Buffer.from(cp.sand.buffer, cp.sand.byteOffset, cp.sand.byteLength),
             });
             tx.set(slotRef, { owner: cp.id });
+            // Delete the superseded checkpoint doc + sand in the same
+            // tx (PG updates its single tide row in place; leaving the
+            // old doc orphans a "Before the tide" + sand bytes per
+            // kept catch-up). Only on replacement: when the
+            // after-ownerSeenAt guard keeps the old checkpoint,
+            // keepCheckpoint is false and nothing here runs. The two
+            // deletes fit the write bound: 490 prune + ~9 apply.
+            if (slotOwner && validId(slotOwner) && slotOwner !== cp.id) {
+              const oldRef = userRef(cp.ownerId).collection('checkpoints').doc(slotOwner);
+              tx.delete(oldRef.collection('sand').doc('current'));
+              tx.delete(oldRef);
+            }
           }
           tx.set(beachRef(a.beachId).collection('events').doc(logId(a.until, randomUUID())), {
             fromAt: a.event.from, toAt: a.until, tides: a.event.tides,
@@ -2355,7 +2371,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         if (!validId(userId) || !validId(actorId)) return false;
         return (await get(blocksCol(userId).doc(actorId))).exists;
       },
-      // Wave 6 push/tick (firestorePush.ts): subscriptions, prefs,
+      // Wave 7 push/tick (firestorePush.ts): subscriptions, prefs,
       // claim/recheck/complete, candidates.
       ...firestorePush(db, { ambientTx, runTx, get, userRef, sha256, blockedSet, inboxCol, validId }),
     } as BeechStore['comms'],
