@@ -98,7 +98,10 @@
 //   carries fromOwnerId/toOwnerId, the denormalized owner ids of the
 //   from/to beaches. Request creation must write them and the migrator
 //   must populate them (registry.ts neighbor_requests note), else
-//   block's cleanup query matches nothing and silently no-ops.
+//   block's cleanup query matches nothing and silently no-ops. Docs
+//   must also carry numeric createdAt (askNeighbor writes it, migrator
+//   populates from PG created_at): the incoming list orderBys it, and
+//   Firestore orderBy excludes docs missing the field.
 // - notes/{noteId}: { fromId, toId, beachId, body, quick, createdAt,
 //   hiddenAt, legacyId }; reports/{hash(reporterId_noteId)}.
 // Composite indexes these queries need (Appendix C, generated from the
@@ -233,7 +236,11 @@
 //   owner_seen_at/copied_from (explicit nulls), events subcollection
 //   beaches/{id}/events/{logId} { fromAt, toAt, tides, sandMoved,
 //   lost, brought, checkpoint, createdAt } (30d prune in applyCatchUp,
-//   TTL backstop), tide checkpoint via checkpointSlots/{beachId}_tide
+//   TTL backstop; createdAt always numeric — applyCatchUp writes it,
+//   migrator populates from PG created_at — or awaySummary's range
+//   query and the prune both miss the doc; awaySummary's exact scan
+//   is bounded by that 30d window, firestoreFinal.ts header), tide
+//   checkpoint via checkpointSlots/{beachId}_tide
 //   sentinel -> users/{owner}/checkpoints/{id} + sand subdoc. Shore
 //   reads scan publicEligible beaches + collection-group starFirst
 //   where active == true (owner self-star subtracted in app; index

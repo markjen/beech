@@ -18,6 +18,27 @@
 // for outgoing/decline; beaches events(createdAt) single-field
 // subcollection query for awaySummary.
 //
+// awaySummary read bound: the aggregate is exact (no cap — a capped
+// scan would silently understate tides/lost/brought, where PG
+// aggregates DB-side), so it reads every unseen event doc. That set
+// is bounded by the 30d event retention: applyCatchUp prunes
+// createdAt older than 30d on each landed catch-up and the registry
+// TTL is the backstop for beaches nobody catches up, so the scan is
+// at most one beach's catch-up events inside a 30d window (one event
+// per catch-up that changed something). The checkpoint resolution
+// then point-gets serially, newest first, only checkpoint-bearing
+// events, stopping at the first still-existing checkpoint — worst
+// case one get per such event in the same window.
+//
+// createdAt field-presence obligation: events and neighborRequests
+// docs must always carry a numeric createdAt (applyCatchUp and
+// askNeighbor write it; the migrator must populate it from the PG
+// created_at, never omit it). Firestore range/orderBy queries
+// exclude docs missing the field, so an omitted createdAt makes an
+// event invisible to awaySummary (and to the 30d prune) and drops a
+// request from the incoming neighborRequests list (orderBy createdAt
+// desc limit 50) while outgoing/by-side reads still see it.
+//
 // Transaction contract (store.ts): reads all precede writes; the
 // user/beach doc read sets are the serialization points the PG row
 // locks were.

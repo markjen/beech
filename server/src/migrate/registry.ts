@@ -139,7 +139,9 @@ export const MAPPERS: TableMapper[] = [
       'shape commitment (comms.block, store/firestore.ts): each doc carries fromOwnerId/toOwnerId ' +
       'denormalized owner ids of the from/to beaches, indexed neighborRequests(toOwnerId, fromOwnerId); ' +
       'the migrator must populate them (join beach.owner_id) and request creation must write them, ' +
-      'else block cleanup silently no-ops on Firestore',
+      'else block cleanup silently no-ops on Firestore; createdAt must be numeric on every doc ' +
+      '(migrator from PG created_at, askNeighbor writes it) or the incoming orderBy(createdAt desc) ' +
+      'list silently drops the request',
   }),
   M({
     table: 'favorites',
@@ -244,7 +246,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'beach_events',
     target: 'beaches/{id}/events/{ts_id} + TTL 30d',
     docPath: (r) => `beaches/${str(r, 'beach_id')}/events/${logId(r)}`,
-    notes: 'shape commitment (wave 7 live): {fromAt, toAt, tides, sandMoved, lost, brought, checkpoint, createdAt}; applyCatchUp prunes createdAt past 30d, TTL is the backstop',
+    notes: 'shape commitment (wave 7 live): {fromAt, toAt, tides, sandMoved, lost, brought, checkpoint, createdAt}; applyCatchUp prunes createdAt past 30d, TTL is the backstop; createdAt must be numeric on every doc (migrator from PG created_at, applyCatchUp writes it) or awaySummary range query and the prune miss it; that 30d window bounds awaySummary exact scan',
   }),
   M({
     table: 'inventory',

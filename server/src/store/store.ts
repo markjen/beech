@@ -681,9 +681,14 @@ export interface Beaches {
   ageBeachForDev(ctx: CommandContext, a: { beachId: BeachId; simulatedUntil: number }): Promise<void>;
   /** Unseen catch-up events aggregated (docs/LIVE_SIM.md), or null
       when nothing happened since owner_seen_at. 0 writes; Firestore
-      scans the beach's events subcollection past owner_seen_at
-      (30d-pruned, so bounded by catch-up cadence) and resolves the
-      latest still-existing tide checkpoint. */
+      reads every unseen event doc (exact aggregate, no cap — PG
+      aggregates DB-side) bounded by the 30d event retention
+      (applyCatchUp prune + TTL backstop: at most one beach's
+      catch-up events in a 30d window), then resolves the latest
+      still-existing tide checkpoint with serial newest-first
+      point-gets over checkpoint-bearing events only. Event docs
+      must carry numeric createdAt or the range query misses them
+      (firestoreFinal.ts header). */
   awaySummary(ctx: CommandContext, a: { beachId: BeachId }): Promise<AwaySummary | null>;
   /** Mark the away summary seen: stamp owner_seen_at = ctx.now.
       Write-set bound: <=1 beach. */
@@ -693,7 +698,9 @@ export interface Beaches {
       side). 0 writes; Firestore queries neighborRequests by
       fromBeach / toBeach (index neighborRequests(toBeach,
       createdAt desc)) + beach point-gets, dangling beaches dropped
-      (PG JOIN parity). */
+      (PG JOIN parity). Request docs must carry numeric createdAt
+      or the incoming orderBy drops them (firestoreFinal.ts
+      header). */
   neighborRequests(ctx: CommandContext, a: { beachId: BeachId }): Promise<{
     outgoing: (NodeRow & { side: Side })[];
     incoming: (NodeRow & { side: Side })[];
