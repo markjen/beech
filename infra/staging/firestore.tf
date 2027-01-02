@@ -23,6 +23,14 @@ resource "google_firestore_database" "fs_stage1" {
   location_id = var.region
   type        = "FIRESTORE_NATIVE"
 
+  # Pinned to the live database (verified 2027-01-02 via
+  # `gcloud firestore databases describe`): databaseEdition STANDARD,
+  # pointInTimeRecoveryEnablement POINT_IN_TIME_RECOVERY_DISABLED.
+  # Declared explicitly so the import plan is clean instead of
+  # proposing edition/PITR changes. Edition is immutable.
+  edition                            = "STANDARD"
+  point_in_time_recovery_enablement  = "POINT_IN_TIME_RECOVERY_DISABLED"
+
   # Server-library default for Standard; the Stage 1 contention proof
   # flips it to OPTIMISTIC and back via gcloud to measure both modes.
   concurrency_mode = "PESSIMISTIC"
@@ -35,10 +43,12 @@ resource "google_firestore_database" "fs_stage1" {
 
 # Composite indexes the Stage 1 proof exercises (plan Appendix C shapes).
 # Created via gcloud during the proof to time index build; declared here
-# so the staging shape is reproducible. Import before next apply:
+# so the staging shape is reproducible. Import before next apply
+# (ids verified READY 2027-01-02):
 #   terraform import 'google_firestore_index.trade_ins_user_created' \
-#     'projects/beech-staging/databases/fs-stage1-20270101/collectionGroups/tradeIns/indexes/<index-id>'
-# (index ids are printed by `gcloud firestore indexes composite list`).
+#     'projects/beech-staging/databases/fs-stage1-20270101/collectionGroups/tradeIns/indexes/CICAgOjXh4EK'
+#   terraform import 'google_firestore_index.creator_royalties_creator_created' \
+#     'projects/beech-staging/databases/fs-stage1-20270101/collectionGroups/creatorRoyalties/indexes/CICAgJiUpoMK'
 resource "google_firestore_index" "trade_ins_user_created" {
   project    = var.project_id
   database   = google_firestore_database.fs_stage1.name

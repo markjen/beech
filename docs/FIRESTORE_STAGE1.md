@@ -22,8 +22,9 @@ synthetic fixtures only.
   existing `BeechStore` interface — `beaches.byCode` (sentinel
   `beachCodes/{code}` → `beaches/{id}`, two point reads),
   `money.balance`, `money.credit` (debt-first, ledger subcollection,
-  receipt doc `users/{id}/receipts/{sha256(requestId)}` bound to a
-  payload digest when `ctx.requestId` is supplied; replay returns the
+  receipt doc `users/{id}/receipts/{sha256(requestId)}` bound to
+  actor (`ctx.actorId`) + operation + payload digest when
+  `ctx.requestId` is supplied; replay returns the
   stored delta, payload mismatch is a conflict, contention exhaustion
   maps to `StoreError` kind `retryable`). Everything else throws the
   tracked `NotImplementedError`, same list as Postgres
@@ -55,7 +56,7 @@ Run. What transfers is the round-trip count:
 | op | Firestore p50 | p95 | round trips |
 |---|---|---|---|
 | money.balance | 154 ms | 160 ms | 1 |
-| beaches.byCode | 308 ms | 319 ms | 2 (sentinel + beach) |
+| beaches.byCode | 308 ms | 319 ms | 2 reads (sentinel + beach, now one read-only tx) |
 | money.credit | 311 ms | 377 ms | 2 (tx read + commit) |
 
 PGlite in-process lower bound (no network): balance p50 0.43 ms,
@@ -90,6 +91,13 @@ Findings:
 - Byte counts are JSON approximations, not wire size; index entries
   count one single-field entry per field per doc (composite indexes
   add more).
+- Read-set footnote: the credit-shop shapes read only the user doc
+  (1 read) because the synthetic fixture pre-decides pricing/royalty
+  provenance. The real `claimCreditPurchase` read set is larger —
+  submission/creator docs, royalty uniqueness sentinels, receipt,
+  inventory summary — so its duration/bytes here are a lower bound,
+  and Stage 3 must re-measure with the full read set. (Trade-in reads
+  its lots, so its read set is representative.)
 
 ## Hot contention (50 concurrent, same doc)
 
@@ -101,8 +109,11 @@ Findings:
 - Correctness held in both modes: retrying aborted credits with the
   same requestId (receipt) landed exactly 500¢ total, no double-apply.
 - Abort rates are WAN-inflated (each transaction spans ~300 ms of
-  contention window from this VM). Raising `maxAttempts` 5 → 20 barely
-  helped (5 → 4 aborted). Optimistic was modestly better here, but this
+  contention window from this VM). All counts above are at the client
+  library's default `maxAttempts` — the proof script sets no override,
+  so there is no maxAttempts comparison in this evidence (an earlier
+  draft's "5 → 20 barely helped" line did not come from this script
+  and is withdrawn). Optimistic was modestly better here, but this
   does not decide §14-D2 — same-region measurement must.
 - Caller contract confirmed necessary: money commands must surface
   `retryable` and callers must retry with the same requestId; the
@@ -124,9 +135,11 @@ and was abandoned). Query then succeeds (5 docs). A second index,
 ## Blockers / open items
 
 - Terraform state import for the database + indexes pending (no
-  terraform binary on the agent VM); import commands are in
-  `infra/staging/firestore.tf`. Until imported, a staging
-  `terraform apply` would try to recreate them.
+  terraform binary on the agent VM); import commands with live index
+  ids are in `infra/staging/firestore.tf`, and edition/PITR are pinned
+  to the live values for a clean import plan. Until imported and a
+  clean plan confirmed, do not run a staging `terraform apply` — it
+  would try to recreate them. Tracked in docs/BACKLOG.md.
 - Same-region latency/contention unmeasured (needs staging Cloud Run).
 - Sleepy staging-Postgres alternative (§15) not priced in this PR.
 - Synthetic proof data remains in the disposable database under

@@ -16,8 +16,9 @@
 //   ID-ordered scans chronological (plan §4.1).
 // - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
 //   written in the same transaction as the balance/ledger mutation when
-//   the caller supplies ctx.requestId, bound to a payload digest
-//   (plan §3.1). Replay returns the stored delta without re-applying;
+//   the caller supplies ctx.requestId, bound to actor + operation +
+//   payload digest (plan §3.1; actor is ctx.actorId, null when the
+//   caller is the subject user themselves). Replay returns the stored delta without re-applying;
 //   same requestId with a different payload is a conflict. Without a
 //   requestId, credit has exactly Postgres' semantics today: no
 //   idempotency beyond the transaction itself.
@@ -47,6 +48,16 @@ interface UserMoney {
   debtCents?: number;
 }
 
+/** Contention exhaustion is retryable, never a domain conflict
+    (types.ts). Firestore ABORTED = gRPC code 10. Non-ABORTED errors
+    pass through unchanged. */
+function mapAborted(e: unknown, what: string): unknown {
+  if ((e as { code?: number }).code === 10) {
+    return new StoreError('retryable', `${what} aborted under contention; safe to retry with the same requestId`);
+  }
+  return e;
+}
+
 export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): BeechStore {
   const userRef = (userId: string): DocumentReference => db.collection('users').doc(userId);
 
@@ -56,16 +67,26 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     accounts: stubArea('accounts') as unknown as BeechStore['accounts'],
     beaches: {
       ...stubArea('beaches'),
-      // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads,
-      // no query, no composite index. Missing sentinel or dangling
-      // sentinel (beach deleted) reads as null, matching PG's JOIN.
+      // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads
+      // in ONE read-only transaction (or the ambient tx), so a rename/
+      // re-code between the reads cannot pair a stale sentinel with a
+      // beach that no longer carries the code — same snapshot, matching
+      // PG's single-statement JOIN. No query, no composite index.
+      // Missing sentinel or dangling sentinel (beach deleted) reads as
+      // null, matching PG.
       byCode: async (_ctx, { code: raw }) => {
         const code = normalizeCode(raw ?? '');
         if (code.length !== 6) return null;
-        const sentinel = await get(db.collection('beachCodes').doc(code));
-        const beachId = sentinel.data()?.beachId as string | undefined;
-        if (!beachId) return null;
-        const doc = await get(db.collection('beaches').doc(beachId));
+        const readBoth = async (txGet: typeof get) => {
+          const sentinel = await txGet(db.collection('beachCodes').doc(code));
+          const beachId = sentinel.data()?.beachId as string | undefined;
+          if (!beachId) return null;
+          return txGet(db.collection('beaches').doc(beachId));
+        };
+        const doc = ambientTx
+          ? await readBoth(get)
+          : await db.runTransaction((tx) => readBoth((ref) => tx.get(ref)), { readOnly: true });
+        if (!doc) return null;
         if (!doc.exists) return null;
         const d = doc.data() as Record<string, unknown>;
         const row: NodeRow = {
@@ -107,7 +128,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         if (!Number.isInteger(cents)) {
           throw new StoreError('conflict', `money.credit cents must be integer cents, got ${cents}`);
         }
-        const payloadDigest = sha256(JSON.stringify({ op: 'money.credit', userId, cents, kind, ref }));
+        const payloadDigest = sha256(
+          JSON.stringify({ op: 'money.credit', actorId: ctx.actorId ?? null, userId, cents, kind, ref }),
+        );
         const receiptRef = ctx.requestId
           ? userRef(userId).collection('receipts').doc(sha256(ctx.requestId))
           : null;
@@ -143,6 +166,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           if (receiptRef) {
             tx.set(receiptRef, {
               op: 'money.credit',
+              actorId: ctx.actorId ?? null,
               payloadDigest,
               delta,
               cents,
@@ -157,12 +181,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         try {
           return await db.runTransaction(apply);
         } catch (e) {
-          // Contention exhaustion is retryable, never a domain conflict
-          // (types.ts). Firestore ABORTED = gRPC code 10.
-          if ((e as { code?: number }).code === 10) {
-            throw new StoreError('retryable', 'money.credit aborted under contention; safe to retry with the same requestId');
-          }
-          throw e;
+          throw mapAborted(e, 'money.credit');
         }
       },
     } as BeechStore['money'],
@@ -174,8 +193,14 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     // One runTransaction; the callback may re-run under contention, so it
     // obeys the purity contract in store.ts. Nested transact joins the
     // ambient transaction (pg.ts semantics).
-    transact: <T>(fn: (uow: UnitOfWork) => Promise<T>): Promise<T> =>
-      ambientTx ? fn(store) : db.runTransaction((tx) => fn(createFirestoreStore(db, tx))),
+    transact: async <T>(fn: (uow: UnitOfWork) => Promise<T>): Promise<T> => {
+      if (ambientTx) return fn(store);
+      try {
+        return await db.runTransaction((tx) => fn(createFirestoreStore(db, tx)));
+      } catch (e) {
+        throw mapAborted(e, 'transact');
+      }
+    },
     close: () => db.terminate(),
   };
   return store;
@@ -185,12 +210,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     DATA_BACKEND=firestore (factory.ts lazy-imports this module), so the
     Postgres boot path never loads the Firestore/gRPC stack. */
 export async function openFirestoreFromEnv(env: NodeJS.ProcessEnv): Promise<Firestore> {
-  const projectId = env.FIRESTORE_PROJECT_ID ?? env.GOOGLE_CLOUD_PROJECT;
+  // Explicit only: no GOOGLE_CLOUD_PROJECT fallback — ambient project
+  // env must never silently select the database (prod-safety).
+  const projectId = env.FIRESTORE_PROJECT_ID;
   const databaseId = env.FIRESTORE_DATABASE_ID;
   if (!projectId || !databaseId) {
-    throw new Error(
-      'DATA_BACKEND=firestore requires FIRESTORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) and FIRESTORE_DATABASE_ID',
-    );
+    throw new Error('DATA_BACKEND=firestore requires explicit FIRESTORE_PROJECT_ID and FIRESTORE_DATABASE_ID');
   }
   const { Firestore } = await import('@google-cloud/firestore');
   return new Firestore({ projectId, databaseId });

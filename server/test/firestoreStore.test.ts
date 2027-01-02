@@ -69,6 +69,7 @@ class FakeFirestore {
   rerunOnce = false;
   /** When true, the next runTransaction throws Firestore ABORTED (code 10). */
   abortNext = false;
+  txCount = 0;
   collection(name: string): FakeCollectionRef {
     return new FakeCollectionRef(this, name);
   }
@@ -80,7 +81,8 @@ class FakeFirestore {
       data: () => (data ? { ...data } : undefined),
     };
   }
-  async runTransaction<T>(fn: (tx: FakeTx) => Promise<T>): Promise<T> {
+  async runTransaction<T>(fn: (tx: FakeTx) => Promise<T>, _opts?: { readOnly?: boolean }): Promise<T> {
+    this.txCount++;
     if (this.abortNext) {
       this.abortNext = false;
       throw Object.assign(new Error('ABORTED: cross-transaction contention'), { code: 10 });
@@ -194,6 +196,35 @@ describe('Firestore BeechStore exemplars', () => {
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(StoreError);
     expect((err as StoreError).kind).toBe('retryable');
+    // transact() maps ABORTED the same way, not just money.credit.
+    fake.abortNext = true;
+    const txErr = await store
+      .transact(async (uow) => uow.money.credit(ctx, { userId: 'u1', cents: 100, kind: 'pack', ref: 'a' }))
+      .catch((e: unknown) => e);
+    expect(txErr).toBeInstanceOf(StoreError);
+    expect((txErr as StoreError).kind).toBe('retryable');
+  });
+
+  it('receipt binding includes actor: same requestId, different actor is a conflict', async () => {
+    const { store } = seeded();
+    const c = { ...ctx, requestId: 'req-actor', actorId: 'admin-1' };
+    expect(await store.money.credit(c, { userId: 'u1', cents: 500, kind: 'pack', ref: 'r1' })).toBe(200);
+    // Same actor + payload replays fine.
+    expect(await store.money.credit(c, { userId: 'u1', cents: 500, kind: 'pack', ref: 'r1' })).toBe(200);
+    // Different actor (or none) with the same requestId + payload conflicts.
+    await expect(
+      store.money.credit({ ...c, actorId: 'admin-2' }, { userId: 'u1', cents: 500, kind: 'pack', ref: 'r1' }),
+    ).rejects.toBeInstanceOf(StoreError);
+    await expect(
+      store.money.credit({ ...ctx, requestId: 'req-actor' }, { userId: 'u1', cents: 500, kind: 'pack', ref: 'r1' }),
+    ).rejects.toBeInstanceOf(StoreError);
+  });
+
+  it('byCode reads sentinel + beach in one transaction (rename-race snapshot)', async () => {
+    const { fake, store } = seeded();
+    const before = fake.txCount;
+    expect((await store.beaches.byCode(ctx, { code: 'K7F2QX' }))?.id).toBe('b1');
+    expect(fake.txCount).toBe(before + 1);
   });
 
   it('every tracked command throws NotImplementedError on Firestore too', async () => {

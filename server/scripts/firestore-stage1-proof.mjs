@@ -45,8 +45,10 @@ if (!projectId || !databaseId) {
   console.error('FIRESTORE_PROJECT_ID and FIRESTORE_DATABASE_ID are required');
   process.exit(2);
 }
-if (projectId === 'beech-prod') {
-  console.error('refusing to run the Stage 1 proof against beech-prod');
+// Allowlist, not denylist: synthetic proof data only ever lands in
+// beech-staging, whatever other projects exist later.
+if (projectId !== 'beech-staging') {
+  console.error(`refusing to run the Stage 1 proof against ${projectId}; only beech-staging is allowed`);
   process.exit(2);
 }
 const only = (process.argv.find((a) => a.startsWith('--only='))?.slice(7) ?? 'parity,latency,worst,contention,index').split(',');

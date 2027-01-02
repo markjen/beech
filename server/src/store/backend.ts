@@ -19,10 +19,10 @@ export function parseDataBackend(env: NodeJS.ProcessEnv): DataBackend {
 export function assertBackendImplemented(env: NodeJS.ProcessEnv): DataBackend {
   const backend = parseDataBackend(env);
   if (backend === 'firestore') {
-    const projectId = env.FIRESTORE_PROJECT_ID ?? env.GOOGLE_CLOUD_PROJECT;
-    if (!projectId || !env.FIRESTORE_DATABASE_ID) {
+    // Explicit only: no GOOGLE_CLOUD_PROJECT fallback (prod-safety).
+    if (!env.FIRESTORE_PROJECT_ID || !env.FIRESTORE_DATABASE_ID) {
       throw new Error(
-        'DATA_BACKEND=firestore requires FIRESTORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) and FIRESTORE_DATABASE_ID (Firestore migration #330)',
+        'DATA_BACKEND=firestore requires explicit FIRESTORE_PROJECT_ID and FIRESTORE_DATABASE_ID (Firestore migration #330)',
       );
     }
   }
