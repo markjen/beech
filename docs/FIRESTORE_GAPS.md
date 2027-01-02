@@ -1,0 +1,64 @@
+# Firestore gaps inventory (plan §3/§4, #330)
+
+`FIRESTORE_NOT_IMPLEMENTED_COMMANDS` (`server/src/store/stubs.ts`) is the
+machine-checked list; this doc groups it by blocker. Postgres forms are
+all implemented (263 declared / 263 implemented / 0 tracked on PG);
+these 45 commands throw `NotImplementedError` on Firestore only.
+
+## Closed in the gaps wave
+
+- `readModels.leaderboard` + new `readModels.expireRisingStars`:
+  star/unstar maintain `beaches/{id}.{leaderStars,recentStars,velocity,
+  velocityAt}` in-tx (owner self-star excluded, PG parity);
+  `starFirst.velocityCounted` is the expiry-job key; velocity decays
+  at display. Migrator derived pass + verifier cover the counters.
+- `readModels.voteCounts` / `voteCount` / `toggleVote`:
+  `items/{id}.voteCount` maintained in the toggle tx (serialized
+  toggles each flip — D12 cutover decision still Mark's).
+- `beaches.linkNeighbors` / `unlinkNeighbor`, `admin.unlinkBeach`:
+  neighbor denorms + `stretchEndEligible` in one tx; obsolete-request
+  cleanup deletes ≤498 in the link tx and drains the captured
+  remainder in ≤499 batches (ambient over-cap throws retryable).
+- `beaches.allowance`: live extra-beach inventory lots, capped.
+
+## Remaining 45, by blocker
+
+### Saga mechanism (6) — §5 multi-transaction steps on Firestore
+
+`accounts.planMerge`, `accounts.executeMerge`, `accounts.deleteAccount`,
+`admin.deleteBeach`, `admin.sendSystemMessage`, `beaches.deleteMine`.
+PG forms landed atomic/tombstoned; Firestore needs the batched
+subcollection/sentinel sweep with resumable cursor and `in-progress`
+outcomes PG never returns.
+
+### Inventory-lot grant shape (17) — gift/trade/buy writers land together
+
+`economy.giftItem`, `economy.tradeIn`, `money.claimCreditPurchase`,
+`money.creditPurchaseReceipt`, `money.settleStorePurchase`,
+`money.settleWebOrder`, `money.cancelWebOrder`,
+`money.settleSteamOrder`, `money.revokePurchase`,
+`economy.claimPull`, `economy.claimPaidPull`, `economy.claimDigFind`,
+`economy.guideStep`, `economy.settleReferral`,
+`economy.claimReferral`, `comms.visitBeach` (gift + note-limit/
+suspension shapes + rating counters), `admin.refundPurchase`
+(composes revoke). Lot reads and treat-lot consume/grant exist;
+the general grant/royalty/receipt composition is the blocker.
+
+### GCS blob shape (10) — bytes belong in GCS, not docs
+
+`catalog.createSubmission`, `catalog.applyReview`,
+`merch.createOrder`, `merch.ownBeaches`, `merch.printDesign`,
+`admin.submissionFile`, `beaches.checkpoint`,
+`beaches.putCheckpoint` (+ byte-accounting counter),
+`beaches.writeOnto`, `beaches.copyBeach`.
+
+### Search parity / maintained counters / admin read shapes (12)
+
+`admin.searchUsers`, `admin.searchBeaches`, `admin.redemptions`
+(substring ILIKE — searchTokens decision, §4.6);
+`admin.stats`, `admin.referrals`, `admin.bucks` (maintained
+counters, not collection scans); `admin.userDetail`,
+`admin.beachDetail`, `money.ledger` (join/enrichment shapes);
+`admin.clearBeach` (auto-checkpoint slot, with putCheckpoint);
+`admin.listReports`, `admin.resolveReport` (legacy-id index +
+sender-count shape).

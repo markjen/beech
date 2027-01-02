@@ -450,7 +450,7 @@ describe('Firestore BeechStore exemplars', () => {
     await store.beaches.unstar(ctx, { userId: 'u1', beachId: 'b1' });
     expect(fake.docs.has('users/u1/favorites/b1')).toBe(false);
     // at preserved: re-star is not a new star (plan §4.6).
-    expect(fake.docs.get('users/u1/starFirst/b1')).toEqual({ at: ctx.now - 1000, active: false });
+    expect(fake.docs.get('users/u1/starFirst/b1')).toEqual({ at: ctx.now - 1000, active: false, velocityCounted: false });
     expect(fake.docs.get('beaches/b1')?.stars).toBe(2);
     // Repeat unstar is a no-op; counter does not drift down.
     await store.beaches.unstar(ctx, { userId: 'u1', beachId: 'b1' });
@@ -1601,10 +1601,8 @@ describe('Firestore BeechStore wave 6 gameplay: pets', () => {
     expect([...fake.docs.keys()].filter((p) => p.startsWith('users/ghost'))).toHaveLength(0);
   });
 
-  it('leaderboard is a tracked Firestore gap (velocity writers do not exist yet)', async () => {
-    const { store } = petSeeded();
-    await expect(store.readModels.leaderboard(ctx, { board: 'all', limit: 50, viewerId: 'u1' }))
-      .rejects.toThrow(/leaderboard/);
+  it('leaderboard gap closed in gaps wave (contract below)', async () => {
+    expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).not.toContain('readModels.leaderboard');
   });
 });
 
@@ -2431,16 +2429,151 @@ describe('Firestore wave 9b final remainder', () => {
     expect(await store.beaches.copySource(fctx, { code: 'ZZZZZZ', userId: V })).toBeNull();
   });
 
-  it('unlink/writeOnto/copyBeach are tracked Firestore gaps', async () => {
+  it('writeOnto/copyBeach are tracked Firestore gaps; unlink closed', async () => {
     const { store } = seededFinal();
-    for (const cmd of ['beaches.unlinkNeighbor', 'beaches.writeOnto', 'beaches.copyBeach']) {
+    for (const cmd of ['beaches.writeOnto', 'beaches.copyBeach']) {
       expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).toContain(cmd);
     }
-    await expect(store.beaches.unlinkNeighbor(fctx, { beachId: B1, side: 'left' }))
-      .rejects.toBeInstanceOf(NotImplementedError);
+    expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).not.toContain('beaches.unlinkNeighbor');
     await expect(store.beaches.copyBeach(fctx, {
       userId: U, fromCode: 'EEEE55', version: 3, targetId: null, mode: 'strict',
       newBeachId: B2, newBeachCode: 'GGGG77', checkpointId: 'cp-x', allowanceNow: fctx.now,
     })).rejects.toBeInstanceOf(NotImplementedError);
+  });
+});
+
+describe('Firestore gaps wave: leaderboard/votes/link/allowance', () => {
+  const gctx = { now: Date.UTC(2023, 10, 14, 17) };
+  const DAY = 86_400_000;
+  function seededGaps() {
+    const fake = new FakeFirestore();
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 0, unreadInboxCount: 0 });
+    fake.docs.set('users/fan', { name: 'Fan', inboxSeq: 0, unreadInboxCount: 0 });
+    fake.docs.set('users/fan2', { name: 'Fan2', inboxSeq: 0, unreadInboxCount: 0 });
+    const beach = (id: string, owner: string, created: number) => fake.docs.set(`beaches/${id}`, {
+      name: owner, beach_name: id, owner_id: owner, code: id.toUpperCase().slice(0, 6),
+      created_at: created, updated_at: created, on_shore: true, saved: true,
+      publicEligible: true, stars: 0, leaderStars: 0, recentStars: 0,
+      velocity: 0, velocityAt: gctx.now, neighbors: { left: null, right: null },
+      stretchEndEligible: true,
+    });
+    beach('b1', 'owner', gctx.now - 30 * DAY);
+    beach('b2', 'fan', gctx.now - 20 * DAY);
+    return { fake, store: createFirestoreStore(fake as unknown as Firestore) };
+  }
+
+  it('star/unstar maintain leader/recent/velocity; owner star excluded; expiry drains', async () => {
+    const { fake, store } = seededGaps();
+    const star = (userId: string, beachId: string, ownerId: string, now: number) =>
+      store.beaches.star({ now }, { userId, beachId, ownerId, day: '2023-11-14' });
+    await star('fan2', 'b1', 'owner', gctx.now - 2 * DAY); // first-star 2d ago
+    await star('owner', 'b1', 'owner', gctx.now); // self-star: stars only
+    await star('fan', 'b1', 'owner', gctx.now);
+    expect(fake.docs.get('beaches/b1')).toMatchObject({
+      stars: 3, leaderStars: 2, recentStars: 2,
+    });
+    expect(fake.docs.get('users/fan/starFirst/b1')?.velocityCounted).toBe(true);
+    expect(fake.docs.get('users/owner/starFirst/b1')?.velocityCounted).toBe(false);
+    let board = await store.readModels.leaderboard(gctx, { board: 'rising', limit: 50, viewerId: 'fan' });
+    expect(board).toHaveLength(1);
+    expect(board[0]).toMatchObject({ stars: 2, recent: 2, starred: true });
+    expect(board[0].velocity).toBeCloseTo(1.5, 2); // 1 + 0.5 (2d half-life)
+    // Decay at display: 2 days later velocity halves, recent unchanged.
+    board = await store.readModels.leaderboard(
+      { now: gctx.now + 2 * DAY }, { board: 'rising', limit: 50, viewerId: 'fan2' });
+    expect(board[0].velocity).toBeCloseTo(0.75, 2);
+    // Unstar removes exactly its contribution.
+    await store.beaches.unstar({ now: gctx.now + 2 * DAY }, { userId: 'fan2', beachId: 'b1' });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({ stars: 2, leaderStars: 1, recentStars: 1 });
+    expect(fake.docs.get('users/fan2/starFirst/b1')).toMatchObject({ active: false, velocityCounted: false });
+    // Expiry: fan's star crosses the 7-day window.
+    expect(await store.readModels.expireRisingStars(
+      { now: gctx.now + 8 * DAY }, { limit: 100 })).toBe(1);
+    expect(fake.docs.get('beaches/b1')).toMatchObject({ recentStars: 0, leaderStars: 1 });
+    expect(fake.docs.get('users/fan/starFirst/b1')?.velocityCounted).toBe(false);
+    expect(await store.readModels.expireRisingStars(
+      { now: gctx.now + 8 * DAY }, { limit: 100 })).toBe(0);
+    board = await store.readModels.leaderboard(
+      { now: gctx.now + 8 * DAY }, { board: 'rising', limit: 50, viewerId: 'fan' });
+    expect(board).toHaveLength(0);
+    board = await store.readModels.leaderboard(
+      { now: gctx.now + 8 * DAY }, { board: 'all', limit: 50, viewerId: 'fan' });
+    expect(board[0]).toMatchObject({ stars: 1, recent: 0, velocity: 0 });
+  });
+
+  it('toggleVote maintains voteCount; voteCount/voteCounts read it', async () => {
+    const { fake, store } = seededGaps();
+    expect(await store.readModels.toggleVote(gctx, { itemId: 'chair', userId: 'fan' })).toBe(true);
+    expect(await store.readModels.toggleVote(gctx, { itemId: 'chair', userId: 'fan2' })).toBe(true);
+    expect(await store.readModels.voteCount(gctx, { itemId: 'chair' })).toBe(2);
+    expect(await store.readModels.myVote(gctx, { itemId: 'chair', userId: 'fan' })).toBe(true);
+    expect(await store.readModels.toggleVote(gctx, { itemId: 'chair', userId: 'fan' })).toBe(false);
+    expect(await store.readModels.voteCounts(gctx)).toEqual({ chair: 1 });
+    expect(fake.docs.get('items/chair')?.voteCount).toBe(1);
+    expect(await store.readModels.voteCount(gctx, { itemId: 'missing' })).toBe(0);
+  });
+
+  it('allowance counts live extra-beach lots, capped', async () => {
+    const { fake, store } = seededGaps();
+    expect(await store.beaches.allowance(gctx, { userId: 'fan' })).toBe(1);
+    fake.docs.set('users/fan/inventory/l1', {
+      itemId: 'beach', quantity: 2, expiresAt: null,
+    });
+    fake.docs.set('users/fan/inventory/l2', {
+      itemId: 'beach', quantity: 5, expiresAt: gctx.now - 1, // expired
+    });
+    fake.docs.set('users/fan/inventory/l3', { itemId: 'chair', quantity: 9, expiresAt: null });
+    expect(await store.beaches.allowance(gctx, { userId: 'fan' })).toBe(3);
+  });
+
+  it('linkNeighbors denorms + cleanup; already/taken; unlink both ends; admin unlink', async () => {
+    const { fake, store } = seededGaps();
+    fake.docs.set('neighborRequests/b1_right', {
+      fromBeach: 'b1', toBeach: 'b2', side: 'right', createdAt: gctx.now,
+    });
+    fake.docs.set('neighborRequests/other_left', {
+      fromBeach: 'other', toBeach: 'b1', side: 'left', createdAt: gctx.now,
+    });
+    fake.docs.set('neighborRequests/keep_left', {
+      fromBeach: 'keep', toBeach: 'b2', side: 'left', createdAt: gctx.now,
+    });
+    expect(await store.beaches.linkNeighbors(gctx, { a: 'b1', side: 'right', b: 'b2' })).toBe('linked');
+    expect((fake.docs.get('beaches/b1')?.neighbors as Data).right).toBe('b2');
+    expect((fake.docs.get('beaches/b2')?.neighbors as Data).left).toBe('b1');
+    expect(fake.docs.get('beaches/b1')?.stretchEndEligible).toBe(false);
+    expect(fake.docs.has('neighborRequests/b1_right')).toBe(false);
+    expect(fake.docs.has('neighborRequests/other_left')).toBe(false); // to b1 left = taken side
+    expect(fake.docs.has('neighborRequests/keep_left')).toBe(true); // PG predicate verbatim
+    expect(await store.beaches.linkNeighbors(gctx, { a: 'b1', side: 'right', b: 'b2' })).toBe('already');
+    fake.docs.set('beaches/b3', {
+      owner_id: 'fan', on_shore: true, saved: true, neighbors: { left: null, right: null },
+    });
+    expect(await store.beaches.linkNeighbors(gctx, { a: 'b3', side: 'right', b: 'b2' })).toBe('taken');
+    // unlinkNeighbor clears both ends + takes back my request
+    fake.docs.set('neighborRequests/b1_right', {
+      fromBeach: 'b1', toBeach: 'b3', side: 'right', createdAt: gctx.now,
+    });
+    await store.beaches.unlinkNeighbor(gctx, { beachId: 'b1', side: 'right' });
+    expect((fake.docs.get('beaches/b1')?.neighbors as Data).right).toBeNull();
+    expect((fake.docs.get('beaches/b2')?.neighbors as Data).left).toBeNull();
+    expect(fake.docs.get('beaches/b1')?.stretchEndEligible).toBe(true);
+    expect(fake.docs.has('neighborRequests/b1_right')).toBe(false);
+    // admin unlinkBeach: bool parity, no request delete
+    expect(await store.beaches.linkNeighbors(gctx, { a: 'b1', side: 'right', b: 'b2' })).toBe('linked');
+    expect(await store.admin.unlinkBeach(gctx, { beachId: 'b1', side: 'right' })).toBe(true);
+    expect(await store.admin.unlinkBeach(gctx, { beachId: 'b1', side: 'right' })).toBe(false);
+    expect((fake.docs.get('beaches/b2')?.neighbors as Data).left).toBeNull();
+  });
+
+  it('linkNeighbors cleanup over 498 drains after commit (fake cap enforced)', async () => {
+    const { fake, store } = seededGaps();
+    for (let i = 0; i < 510; i++) {
+      fake.docs.set(`neighborRequests/x${i}_left`, {
+        fromBeach: `x${i}`, toBeach: 'b1', side: 'left', createdAt: gctx.now,
+      });
+    }
+    expect(await store.beaches.linkNeighbors(gctx, { a: 'b1', side: 'right', b: 'b2' })).toBe('linked');
+    const left = [...fake.docs.keys()].filter((k) => k.startsWith('neighborRequests/'));
+    expect(left).toHaveLength(0);
   });
 });

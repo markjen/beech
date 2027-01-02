@@ -34,24 +34,14 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'accounts.deleteAccount',
   'admin.deleteBeach',
   'admin.sendSystemMessage',
-  // Needs the maintained per-item counter shape (§4.6), not a scan of
-  // vote docs; lands with the read-model counters.
-  'readModels.voteCounts',
-  // neighborSlots sentinels and the beach-doc neighbor denorm landed
-  // with shoreWalk (wave 4), but the obsolete-request cleanup is an
-  // unbounded fan-out (any number of requests naming the taken sides)
-  // and link/unlink must maintain neighbor denorms + stretchEndEligible
-  // on up to 4 beach docs in the same tx; that shape lands together.
-  'beaches.linkNeighbors',
+  // Gaps wave closed: link/unlink neighbor denorms, allowance lots,
+  // vote counter trio, leaderboard velocity writers + expiry.
   // Delete-beach is a cascade saga on Firestore (plan §5.4): neighbor
   // denorms on both sides, requests, favorites/starFirst collection-
   // group sweep, ratings, pet stow, beachCodes sentinel, beachCount.
   // Postgres form (FK cascades) landed in wave 4; Firestore waits for
   // the saga, returning 'in-progress' outcomes PG never returns.
   'beaches.deleteMine',
-  // Allowance counts unexpired extra-beach inventory lots; waits on
-  // the inventory-lot document shape with gift/trade/buy.
-  'beaches.allowance',
   // Visit commits gift + note + rating + inbox together; the gift
   // waits on inventory lots, and note-limit counts / note suspension
   // have no committed Firestore shape yet. Its Firestore form is also
@@ -59,12 +49,6 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // readModels.beachRating reads (wave 4): maintain them in-tx from
   // the rating upsert delta, or beachRating silently goes stale.
   'comms.visitBeach',
-  // items/{id}.voteCount counter (§4.4) has no writer until toggleVote's
-  // Firestore form lands; reading an unmaintained counter would lie.
-  'readModels.voteCount',
-  // Firestore transactions serialize concurrent toggles where Postgres
-  // collapses them today; that is decision D12, not yet taken.
-  'readModels.toggleVote',
   // Wave 3 economy/money: PG forms landed, Firestore shapes wait on the
   // inventory-lot document shape (users/{id}/inventory lots with royalty
   // provenance); gift also writes the recipient inbox entry, whose
@@ -115,15 +99,8 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // enrichment; waits on the purchases shape (money settle gaps above).
   'admin.searchUsers',
   'admin.userDetail',
-  // Wave 6 gameplay: pets landed on both backends (pgPets.ts +
-  // firestorePets.ts) and leaderboard on Postgres. The Firestore
-  // leaderboard reads maintained beaches/{id}.{stars,recentStars,
-  // velocity,velocityAt} counters (plan §4.6 event-driven velocity +
-  // decay at display): star/unstar must maintain recent/velocity in
-  // their txs and a bounded expiry job must remove stars crossing the
-  // 7-day window. Until those writers exist, reading the counters
-  // would lie (stars alone is maintained today), so it waits.
-  'readModels.leaderboard',
+  // Wave 6 gameplay: pets landed on both backends; leaderboard
+  // velocity writers + expiry landed in the gaps wave.
   // Wave 8 admin remainder + ledger: sessions, gift-card/promo admin,
   // beach read/update/new-code, ledger adjustment/forgiveness,
   // system-message/audit lists landed on Firestore shapes
@@ -133,8 +110,7 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // scan bills whole collections); redemptions/searchBeaches are
   // substring/aggregate admin reads (search parity, plan §4.6);
   // beachDetail joins requests/checkpoints/favorites with no
-  // committed admin-read shape; unlink waits on the neighbor denorm
-  // + neighborSlots shape with linkNeighbors; clearBeach waits on
+  // committed admin-read shape; clearBeach waits on
   // the auto-checkpoint slot shape; refundPurchase waits with
   // money.revokePurchase; reports wait on the legacy-id index +
   // sender-count shape; money.ledger waits on the creditLedger
@@ -146,7 +122,6 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'admin.bucks',
   'admin.searchBeaches',
   'admin.beachDetail',
-  'admin.unlinkBeach',
   'admin.clearBeach',
   'admin.refundPurchase',
   'admin.listReports',
@@ -172,13 +147,10 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'economy.claimReferral',
   // Wave 9b final remainder: lock/dev/away/neighbor-requests/code
   // rotation/pier/copy-source/owned-totals landed on Firestore
-  // shapes (firestoreFinal.ts). What waits: unlink maintains the
-  // neighbor denorms + neighborSlots sentinels + stretchEndEligible
-  // on both beaches and lands together with linkNeighbors (above);
-  // writeOnto/copyBeach move sand bytes + the auto-checkpoint slot
-  // and wait on the blob shape with putCheckpoint (above), plus the
-  // copies/inbox composition.
-  'beaches.unlinkNeighbor',
+  // shapes (firestoreFinal.ts); unlink denorms landed in the gaps
+  // wave. What waits: writeOnto/copyBeach move sand bytes + the
+  // auto-checkpoint slot and wait on the blob shape with
+  // putCheckpoint (above), plus the copies/inbox composition.
   'beaches.writeOnto',
   'beaches.copyBeach',
 ];

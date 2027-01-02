@@ -7,9 +7,8 @@
 // setBeachCode), pier land/lift (beaches/{id}/pier/current +
 // pier_attached denorm, registry note), copy source (beachCodes ->
 // beach doc + sand/current), owned totals (lot aggregate).
-// unlinkNeighbor / writeOnto / copyBeach wait in stubs.ts: unlink
-// maintains neighbor denorms + neighborSlots + stretchEndEligible
-// together with linkNeighbors; writeOnto/copy move sand bytes +
+// writeOnto / copyBeach wait in stubs.ts (link/unlink denorms
+// landed in the gaps wave, firestore.ts); writeOnto/copy move sand bytes +
 // the auto-checkpoint slot, which wait on the blob shape with
 // putCheckpoint.
 //

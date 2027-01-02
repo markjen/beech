@@ -547,8 +547,10 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
     }
   }
 
+  const verifyNow = Date.now();
   const beaches = await db.query<{
-    id: string; stars: number; public_eligible: boolean; stretch_end: boolean;
+    id: string; stars: number; leader_stars: number; recent_stars: number; velocity: number;
+    public_eligible: boolean; stretch_end: boolean;
     rating_count: number; rating_avg: number | null;
     owner_name: string; created_at: number;
     pier_attached: boolean; pier_site: boolean; sections: string | null;
@@ -562,6 +564,12 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
                       WHERE n.beach_id = b.id AND n.side = 'right' AND nb.owner_id = b.owner_id)) AS pier_site,
             (SELECT string_agg(bs.item_id, ',' ORDER BY bs.row) FROM beach_sections bs WHERE bs.beach_id = b.id) AS sections,
             (SELECT count(*)::int FROM favorites f WHERE f.beach_id = b.id) AS stars,
+            (SELECT count(*)::int FROM favorites f WHERE f.beach_id = b.id AND f.user_id <> b.owner_id) AS leader_stars,
+            (SELECT count(*)::int FROM favorites f JOIN star_first sf ON sf.user_id = f.user_id AND sf.beach_id = f.beach_id
+              WHERE f.beach_id = b.id AND f.user_id <> b.owner_id AND sf.at > $1::bigint - 604800000) AS recent_stars,
+            (SELECT coalesce(sum(power(0.5, greatest(0, $1::bigint - sf.at)::float8 / 172800000)), 0)::float8
+               FROM favorites f JOIN star_first sf ON sf.user_id = f.user_id AND sf.beach_id = f.beach_id
+              WHERE f.beach_id = b.id AND f.user_id <> b.owner_id AND sf.at > $1::bigint - 604800000) AS velocity,
             (b.on_shore AND b.sand IS NOT NULL) AS public_eligible,
             (b.on_shore
              AND NOT EXISTS (SELECT 1 FROM neighbors n WHERE n.beach_id = b.id AND n.side = 'right')
@@ -569,7 +577,7 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
             (SELECT count(*)::int FROM ratings r WHERE r.beach_id = b.id) AS rating_count,
             (SELECT avg(r.shells)::float8 FROM ratings r WHERE r.beach_id = b.id) AS rating_avg
        FROM beach b ORDER BY b.id`,
-    [],
+    [verifyNow],
     'migrate.verify',
   );
   for (const b of beaches) {
@@ -579,6 +587,17 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
       continue;
     }
     expect(`beaches/${b.id}`, 'stars', Number(b.stars), num(doc.stars));
+    expect(`beaches/${b.id}`, 'leaderStars', Number(b.leader_stars), num(doc.leaderStars));
+    expect(`beaches/${b.id}`, 'recentStars', Number(b.recent_stars), num(doc.recentStars));
+    // Velocity decays from velocityAt: decay target to verifyNow and
+    // compare with source aggregate at verifyNow (tolerance for the
+    // derived-pass/verify clock gap).
+    const targetVelocity = num(doc.velocity) *
+      Math.pow(0.5, Math.max(0, verifyNow - num(doc.velocityAt)) / 172800000);
+    if (Math.abs(targetVelocity - Number(b.velocity)) > 1e-6) {
+      checked++;
+      sink.push({ kind: 'counter', subject: `beaches/${b.id}`, detail: `velocity expected ${b.velocity} got ${targetVelocity}` });
+    }
     expect(`beaches/${b.id}`, 'publicEligible', Boolean(b.public_eligible), Boolean(doc.publicEligible));
     expect(`beaches/${b.id}`, 'stretchEndEligible', Boolean(b.stretch_end), Boolean(doc.stretchEndEligible));
     expect(`beaches/${b.id}`, 'rating_count', Number(b.rating_count), num(doc.rating_count));
@@ -599,16 +618,28 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
 
   // Derived denorms beyond counters: starFirst.active, neighbor-request
   // owner denorms, trade-in purchaseId.
-  const starFirst = await db.query<{ user_id: string; beach_id: string; active: boolean }>(
+  const starFirst = await db.query<{ user_id: string; beach_id: string; active: boolean; counted: boolean }>(
     `SELECT s.user_id, s.beach_id,
-            EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id) AS active
+            EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id) AS active,
+            (EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id)
+             AND EXISTS (SELECT 1 FROM beach b WHERE b.id = s.beach_id AND b.owner_id <> s.user_id)
+             AND s.at > $1::bigint - 604800000) AS counted
        FROM star_first s ORDER BY s.user_id, s.beach_id`,
-    [],
+    [verifyNow],
     'migrate.verify',
   );
   for (const r of starFirst) {
     const doc = target.get(`users/${r.user_id}/starFirst/${r.beach_id}`);
     expect(`users/${r.user_id}/starFirst/${r.beach_id}`, 'active', Boolean(r.active), Boolean(doc?.active));
+    expect(`users/${r.user_id}/starFirst/${r.beach_id}`, 'velocityCounted', Boolean(r.counted), Boolean(doc?.velocityCounted));
+  }
+  const voteCounts = await db.query<{ item_id: string; n: number }>(
+    'SELECT item_id, count(*)::int AS n FROM item_votes GROUP BY item_id ORDER BY item_id',
+    [],
+    'migrate.verify',
+  );
+  for (const v of voteCounts) {
+    expect(`items/${v.item_id}`, 'voteCount', Number(v.n), num(target.get(`items/${v.item_id}`)?.voteCount));
   }
   const neighborReqs = await db.query<{
     from_beach: string; side: string; from_owner: string; to_owner: string;

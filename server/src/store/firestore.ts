@@ -15,8 +15,8 @@
 // — implemented
 // merch queue (claim/complete/fail + tick sweep) and admin audit/note
 // suspension — implemented; wave 6 gameplay adds the pets aggregate
-// (firestorePets.ts); readModels.leaderboard waits on the event-driven
-// velocity writers + expiry job (stubs.ts)
+// (firestorePets.ts); gaps wave closes leaderboard velocity writers +
+// expiry, vote counter, link/unlink denorms, allowance (stubs.ts)
 // against real Firestore document shapes from plan §4, everything else a
 // tracked NotImplemented. No call sites use this yet; it exists to prove
 // feasibility (parity, worst-case fan-out, contention, latency) on the
@@ -36,7 +36,11 @@
 //   link/unlink/delete, a save (sand null -> saved) and an on-shore
 //   toggle also flip it and those writers must maintain it in-tx),
 //   publicEligible (on_shore + saved, maintained by save/on-shore
-//   writers), stars counter. The migrator
+//   writers), stars counter (all favorites), leaderStars/recentStars/
+//   velocity/velocityAt (non-owner favorites only, PG leaderboard
+//   parity: star/unstar maintain in-tx, expireRisingStars removes
+//   window-crossed contributions; velocity is the decayed sum as of
+//   velocityAt, decayed again at display). The migrator
 //   must populate all of them (registry.ts beach/neighbors notes), else
 //   walk/listMine silently miss beaches. Every beach doc must also
 //   carry stars + updated_at (null allowed): publicAnchor's orderBy
@@ -50,9 +54,12 @@
 // - users/{userId}/creditLedger/{createdAtMs padded}_{hash}: append log,
 //   ID-ordered scans chronological (plan §4.1).
 // - users/{userId}/favorites/{beachId}: { createdAt }; starFirst/{beachId}:
-//   { at, active } (active=false after unstar; at never moves, plan §4.6).
+//   { at, active, velocityCounted } (active=false after unstar; at never
+//   moves, plan §4.6; velocityCounted = this star's contribution is in
+//   the beach recentStars/velocity counters — expiry job key).
 //   beaches/{beachId}.stars is the tx-maintained counter (§4.4).
-// - items/{itemId}/votes/{userId}: deterministic vote doc (Appendix A).
+// - items/{itemId}/votes/{userId}: deterministic vote doc (Appendix A);
+//   items/{itemId}.voteCount tx-maintained by toggleVote (§4.4).
 // - items/{itemId}/comments/{pad15(createdAt)}_{commentId}: { commentId,
 //   userId, body, createdAt } (registry docPath; wave 4 catalog). List is
 //   createdAt desc, commentId desc, cap 100; author names batch-read from
@@ -249,7 +256,7 @@
 // - Wave 9b final remainder (firestoreFinal.ts header has the full
 //   shapes): neighborRequests docs, pier/current + pier_attached,
 //   away events aggregate, code sentinel rotation, dev grant lots.
-//   unlinkNeighbor/writeOnto/copyBeach wait in stubs.ts.
+//   writeOnto/copyBeach wait in stubs.ts.
 // - Wave 9a gameplay part 1 (firestoreGameplay.ts header has the
 //   full shapes): checkpoint metadata + checkpointSlots sentinel
 //   { owner, ownerId, createdAt }, castleDesigns/{hash(name)},
@@ -276,6 +283,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { FieldPath, type DocumentReference, type Firestore, type Transaction } from '@google-cloud/firestore';
 import { BUCK, centsToBucks } from '../bucks.js';
+import { beachAllowance } from '../limits.js';
 import { beachJson, normalizeCode, ratingShown, type NodeRow, type Side } from '../shore.js';
 import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
@@ -287,7 +295,7 @@ import { firestorePush } from './firestorePush.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
 import { SECTION_ROWS } from '../sections.js';
-import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, InventoryRow, MerchLineRow, MerchOrderRow, MerchStatus, MyBeach, SandSave, ShoreListRow, UnitOfWork } from './store.js';
+import { LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW, type AdminSubmissionDetail, type BeechStore, type Catalog, type CommandContext, type CreatorOffer, type InboxEntry, type InboxSummary, type InventoryRow, type LeaderboardEntry, type MerchLineRow, type MerchOrderRow, type MerchStatus, type MyBeach, type SandSave, type ShoreListRow, type UnitOfWork } from './store.js';
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
@@ -585,6 +593,63 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       pier: Boolean(d.pier_attached) && Boolean(d.pier_site),
       stars, recent, velocity,
     };
+  };
+  // --- leaderboard velocity counters (gaps wave) ---
+  const decayedVelocity = (d: Doc, now: number): number =>
+    Number(d.velocity ?? 0) *
+    Math.pow(0.5, Math.max(0, now - Number(d.velocityAt ?? now)) / LEADERBOARD_RISING_HALF_LIFE);
+  const velocityContribution = (at: number, now: number): number =>
+    Math.pow(0.5, Math.max(0, now - at) / LEADERBOARD_RISING_HALF_LIFE);
+  /** Beach-doc patch for a favorite appearing (+1) or vanishing (-1):
+      stars counts every favorite; leaderStars/recentStars/velocity
+      exclude the owner's own star (PG leaderboard parity). Recent/
+      velocity move only when the first-star time is inside the rising
+      window; velocityCounted on starFirst records that for expiry. */
+  const starCounterPatch = (
+    d: Doc, userId: string, at: number, now: number, delta: 1 | -1,
+  ): { patch: Doc; counted: boolean } => {
+    const patch: Doc = { stars: Number(d.stars ?? 0) + delta };
+    const counted = userId !== String(d.owner_id ?? '') && at > now - LEADERBOARD_RISING_WINDOW;
+    if (userId !== String(d.owner_id ?? '')) {
+      patch.leaderStars = Number(d.leaderStars ?? 0) + delta;
+      if (counted) {
+        patch.recentStars = Number(d.recentStars ?? 0) + delta;
+        patch.velocity = decayedVelocity(d, now) + delta * velocityContribution(at, now);
+        patch.velocityAt = now;
+      }
+    }
+    return { patch, counted };
+  };
+  const stretchEligibleOf = (d: Doc, neighbors: Doc): boolean =>
+    Boolean(d.on_shore) && !neighbors.right && (Boolean(d.saved) || Boolean(neighbors.left));
+  /** Clear both neighbor denorm ends + stretch eligibility in a tx
+      whose reads are done. Returns whether a link stood on `side`. */
+  const unlinkDenorm = (
+    tx: Transaction,
+    beachId: string,
+    side: Side,
+    beach: { exists: boolean; data: () => unknown },
+    neighbor: { exists: boolean; data: () => unknown } | null,
+    neighborId: string | null,
+  ): boolean => {
+    if (!beach.exists || !neighborId) return false;
+    const d = beach.data() as Doc;
+    const neighbors = { ...(((d.neighbors as Doc | undefined) ?? {}) as Doc), [side]: null };
+    tx.update(beachRef(beachId), {
+      neighbors, stretchEndEligible: stretchEligibleOf(d, neighbors),
+    });
+    if (neighbor?.exists) {
+      const nd = neighbor.data() as Doc;
+      const nNeighbors = ((nd.neighbors as Doc | undefined) ?? {}) as Doc;
+      const opposite = side === 'left' ? 'right' : 'left';
+      if (nNeighbors[opposite] === beachId) {
+        const cleared = { ...nNeighbors, [opposite]: null };
+        tx.update(beachRef(neighborId), {
+          neighbors: cleared, stretchEndEligible: stretchEligibleOf(nd, cleared),
+        });
+      }
+    }
+    return true;
   };
   const byIdAsc = (x: { id: string }, y: { id: string }) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
   // PG `ORDER BY b.updated_at DESC` (shoreList/search) puts nulls
@@ -1216,12 +1281,17 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             blockedSet(ownerId, tx),
             tx.get(foldRef),
           ]);
+          const at = first.exists ? Number((first.data() as Doc).at ?? ctx.now) : ctx.now;
+          const counter = !fav.exists && beach.exists
+            ? starCounterPatch(beach.data() as Doc, userId, at, ctx.now, 1)
+            : null;
           if (!fav.exists) tx.set(favRef, { createdAt: ctx.now });
-          if (!first.exists) tx.set(firstRef, { at: ctx.now, active: true });
-          else if ((first.data() as Doc).active === false) tx.update(firstRef, { active: true });
-          if (!fav.exists && beach.exists) {
-            tx.update(beachRef, { stars: Number((beach.data() as Doc).stars ?? 0) + 1 });
+          if (!first.exists) {
+            tx.set(firstRef, { at: ctx.now, active: true, velocityCounted: counter?.counted ?? false });
+          } else if ((first.data() as Doc).active === false || !fav.exists) {
+            tx.update(firstRef, { active: true, velocityCounted: counter?.counted ?? false });
           }
+          if (counter) tx.update(beachRef, counter.patch);
           if (!first.exists && owner.exists && !blocked.has(userId)) {
             planInboxWrite({
               userId: ownerId,
@@ -1240,7 +1310,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // decrement the beach stars counter — one tx, reads first. Counter
       // moves only when a favorite actually existed, so a repeat unstar
       // is a no-op exactly as on Postgres. Write set: <=3 docs.
-      unstar: async (_ctx, { userId, beachId }) => {
+      unstar: async (ctx, { userId, beachId }) => {
         if (!userId || userId.includes('/') || !beachId || beachId.includes('/')) return;
         const favRef = userRef(userId).collection('favorites').doc(beachId);
         const firstRef = userRef(userId).collection('starFirst').doc(beachId);
@@ -1248,14 +1318,27 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         const apply = async (tx: Transaction): Promise<void> => {
           const [fav, first, beach] = await tx.getAll(favRef, firstRef, beachRef);
           if (fav.exists) tx.delete(favRef);
-          if (first.exists && (first.data() as { active?: boolean }).active !== false) {
-            tx.update(firstRef, { active: false });
+          if (first.exists && ((first.data() as Doc).active !== false || fav.exists)) {
+            tx.update(firstRef, { active: false, velocityCounted: false });
           }
           if (fav.exists && beach.exists) {
-            // No clamp at 0: the counter is exact, and a negative value
+            // No clamp at 0: counters are exact, and a negative value
             // is drift reconciliation must see, not silently mask.
-            const stars = Number((beach.data() as { stars?: number }).stars ?? 0);
-            tx.update(beachRef, { stars: stars - 1 });
+            // A legacy/migrated starFirst without velocityCounted is
+            // treated as counted iff its at is inside the window (the
+            // migrator stamps the flag; this covers pre-flag docs).
+            const at = first.exists ? Number((first.data() as Doc).at ?? ctx.now) : ctx.now;
+            const counted = first.exists
+              ? ((first.data() as Doc).velocityCounted as boolean | undefined)
+                ?? (at > ctx.now - LEADERBOARD_RISING_WINDOW)
+              : false;
+            const { patch } = starCounterPatch(beach.data() as Doc, userId, at, ctx.now, -1);
+            if (!counted) {
+              delete patch.recentStars;
+              delete patch.velocity;
+              delete patch.velocityAt;
+            }
+            tx.update(beachRef, patch);
           }
         };
         if (ambientTx) return apply(ambientTx);
@@ -1324,6 +1407,10 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             rating_count: 0,
             rating_avg: null,
             stars: 0,
+            leaderStars: 0,
+            recentStars: 0,
+            velocity: 0,
+            velocityAt: ctx.now,
             home: false,
             items: {},
             sections_rev: 0,
@@ -1369,6 +1456,107 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         if (!validId(userId)) return 0;
         const doc = await get(userRef(userId));
         return Number((doc.data() as Doc | undefined)?.beachCount ?? 0);
+      },
+      // Allowance from live extra-beach lots (PG SUM over inventory
+      // item 'beach', unexpired), capped by limits.beachAllowance.
+      allowance: async (ctx, { userId }) => {
+        if (!validId(userId)) return beachAllowance(0);
+        const lots = await lotsOf(userId);
+        const extra = liveLots(lots, ctx.now)
+          .filter((l) => l.data.itemId === 'beach')
+          .reduce((n, l) => n + Number(l.data.quantity ?? 0), 0);
+        return beachAllowance(extra);
+      },
+      // Atomic mutual link: both beach docs in the tx read set are
+      // the serialization point (PG row locks); denorms +
+      // stretchEndEligible move together, obsolete requests (PG
+      // cleanup predicate) delete in the same tx up to the 500-write
+      // cap, remainder drains after commit in <=499 batches by the
+      // captured ids only (later asks are the ask handler's check).
+      // Ambient composition over the cap throws retryable rather
+      // than silently leaving requests PG would have deleted.
+      linkNeighbors: async (_ctx, { a, side, b }) => {
+        if (!validId(a) || !validId(b) || a === b) return 'taken' as const;
+        const opposite = side === 'left' ? 'right' : 'left';
+        const requestsCol = db.collection('neighborRequests');
+        const obsolete = (r: Doc): boolean =>
+          (r.fromBeach === a && (r.side === side || r.toBeach === b)) ||
+          (r.fromBeach === b && (r.side === opposite || r.toBeach === a)) ||
+          (r.toBeach === a && r.side === opposite) ||
+          (r.toBeach === b && r.side === side);
+        let remainder: string[] = [];
+        const outcome = await runTx('beaches.linkNeighbors', async (tx) => {
+          const [docA, docB, fromA, fromB, toA, toB] = await Promise.all([
+            tx.get(beachRef(a)),
+            tx.get(beachRef(b)),
+            tx.get(requestsCol.where('fromBeach', '==', a)),
+            tx.get(requestsCol.where('fromBeach', '==', b)),
+            tx.get(requestsCol.where('toBeach', '==', a)),
+            tx.get(requestsCol.where('toBeach', '==', b)),
+          ]);
+          if (!docA.exists || !docB.exists) return 'taken' as const;
+          const dA = docA.data() as Doc;
+          const dB = docB.data() as Doc;
+          const nA = ((dA.neighbors as Doc | undefined) ?? {}) as Doc;
+          const nB = ((dB.neighbors as Doc | undefined) ?? {}) as Doc;
+          if (nA[side] === b || nB[opposite] === a) return 'already' as const;
+          if (nA[side] || nB[opposite]) return 'taken' as const;
+          const seen = new Set<string>();
+          const doomed: { id: string; ref: DocumentReference }[] = [];
+          for (const snap of [fromA, fromB, toA, toB]) {
+            for (const d of snap.docs) {
+              if (seen.has(d.id) || !obsolete(d.data() as Doc)) continue;
+              seen.add(d.id);
+              doomed.push({ id: d.id, ref: d.ref });
+            }
+          }
+          if (ambientTx && doomed.length > 498) {
+            throw new StoreError('retryable', 'beaches.linkNeighbors request cleanup exceeds ambient tx write cap; retry uncomposed');
+          }
+          const neighborsA = { ...nA, [side]: b };
+          const neighborsB = { ...nB, [opposite]: a };
+          tx.update(beachRef(a), {
+            neighbors: neighborsA, stretchEndEligible: stretchEligibleOf(dA, neighborsA),
+          });
+          tx.update(beachRef(b), {
+            neighbors: neighborsB, stretchEndEligible: stretchEligibleOf(dB, neighborsB),
+          });
+          for (const d of doomed.slice(0, 498)) tx.delete(d.ref);
+          remainder = doomed.slice(498).map((d) => d.id);
+          return 'linked' as const;
+        });
+        // Drain captured remainder (non-ambient only; ambient threw
+        // above). Each batch re-reads by id so a request re-asked
+        // after the link (same deterministic id, new toBeach) is not
+        // deleted unless it still matches the obsolete predicate.
+        while (remainder.length) {
+          const batch = remainder.splice(0, 499);
+          await runTx('beaches.linkNeighbors.cleanup', async (tx) => {
+            const docs = await tx.getAll(...batch.map((id) => requestsCol.doc(id)));
+            for (const d of docs) {
+              if (d.exists && obsolete(d.data() as Doc)) tx.delete(d.ref);
+            }
+          });
+        }
+        return outcome;
+      },
+      // Both denorm ends + stretch eligibility + my request, one tx
+      // (PG: two DELETEs; a missing beach/neighbor is a no-op there
+      // too — the request delete still runs).
+      unlinkNeighbor: async (_ctx, { beachId, side }) => {
+        if (!validId(beachId)) return;
+        await runTx('beaches.unlinkNeighbor', async (tx) => {
+          const beach = await tx.get(beachRef(beachId));
+          const neighborId = beach.exists
+            ? (((beach.data() as Doc).neighbors as Doc | undefined)?.[side] as string | null | undefined) ?? null
+            : null;
+          const [neighbor, request] = await Promise.all([
+            neighborId && validId(neighborId) ? tx.get(beachRef(neighborId)) : Promise.resolve(null),
+            tx.get(db.collection('neighborRequests').doc(`${beachId}_${side}`)),
+          ]);
+          unlinkDenorm(tx, beachId, side, beach, neighbor, neighborId);
+          if (request.exists) tx.delete(request.ref);
+        });
       },
       resolveMine: async (_ctx, { userId, beachId }) => {
         if (!validId(userId)) return null;
@@ -2613,6 +2801,119 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         const doc = await get(db.collection('items').doc(itemId).collection('votes').doc(userId));
         return doc.exists;
       },
+      // Leaderboard from maintained counters (star/unstar writers +
+      // expireRisingStars): public beaches with leaderStars > 0
+      // (non-owner favorites, PG GROUP BY parity), velocity decayed
+      // at display from velocityAt, rounded 2dp as PG serves it.
+      // Viewer starred from their favorites set. Privacy-authoritative
+      // visibility: PG-served until cutover; shape proof here.
+      leaderboard: async (ctx: CommandContext, a: Parameters<BeechStore['readModels']['leaderboard']>[1]): Promise<LeaderboardEntry[]> => {
+        const [beaches, favSnap] = await Promise.all([
+          publicBeaches(),
+          validId(a.viewerId)
+            ? queryGet(userRef(a.viewerId).collection('favorites'))
+            : Promise.resolve({ docs: [] as { id: string }[] }),
+        ]);
+        const starred = new Set(favSnap.docs.map((d) => d.id));
+        const rows = beaches
+          .map((b) => ({
+            node: beachRow(b.id, b.data),
+            stars: Number(b.data.leaderStars ?? 0),
+            recent: Number(b.data.recentStars ?? 0),
+            velocity: decayedVelocity(b.data, ctx.now),
+            starred: starred.has(b.id),
+          }))
+          .filter((r) => r.stars > 0 && (a.board !== 'rising' || r.recent > 0));
+        rows.sort((x, y) => {
+          const primary = a.board === 'rising'
+            ? y.velocity - x.velocity || y.stars - x.stars
+            : y.stars - x.stars || y.velocity - x.velocity;
+          return primary
+            || Number(x.node.created_at) - Number(y.node.created_at)
+            || byIdAsc(x.node, y.node);
+        });
+        return rows.slice(0, a.limit).map((r) => ({
+          ...r, velocity: Math.round(r.velocity * 100) / 100,
+        }));
+      },
+      // Expiry job: active first-stars past the rising window whose
+      // contribution is still counted. One tx: starFirst docs +
+      // their beach docs read first, then flag clears + counter
+      // decrements (velocity contribution at expiry age). Bounded
+      // by limit (clamped so writes stay under the 500 cap: each
+      // expired star writes its flag, each beach one patch).
+      expireRisingStars: async (ctx: CommandContext, a: { limit: number }): Promise<number> => {
+        const limit = Math.max(0, Math.min(400, Math.floor(a.limit)));
+        if (!limit) return 0;
+        const cutoff = ctx.now - LEADERBOARD_RISING_WINDOW;
+        return runTx('readModels.expireRisingStars', async (tx) => {
+          const snap = await tx.get(
+            db.collectionGroup('starFirst')
+              .where('velocityCounted', '==', true)
+              .where('at', '<=', cutoff)
+              .limit(limit),
+          );
+          const due = snap.docs.filter((d) => (d.data() as Doc).active === true);
+          if (!due.length) return 0;
+          const beachIds = [...new Set(due.map((d) => d.id))].filter(validId);
+          const beachDocs = beachIds.length
+            ? await tx.getAll(...beachIds.map((id) => beachRef(id)))
+            : [];
+          const byBeach = new Map(beachDocs.map((d) => [d.id, d]));
+          const perBeach = new Map<string, { n: number; velocity: number }>();
+          for (const d of due) {
+            const at = Number((d.data() as Doc).at ?? 0);
+            const agg = perBeach.get(d.id) ?? { n: 0, velocity: 0 };
+            agg.n += 1;
+            agg.velocity += velocityContribution(at, ctx.now);
+            perBeach.set(d.id, agg);
+            tx.update(d.ref, { velocityCounted: false });
+          }
+          for (const [beachId, agg] of perBeach) {
+            const doc = byBeach.get(beachId);
+            if (!doc?.exists) continue;
+            const d = doc.data() as Doc;
+            tx.update(beachRef(beachId), {
+              recentStars: Number(d.recentStars ?? 0) - agg.n,
+              velocity: decayedVelocity(d, ctx.now) - agg.velocity,
+              velocityAt: ctx.now,
+            });
+          }
+          return due.length;
+        });
+      },
+      // Vote counter reads: items/{id}.voteCount (toggleVote writer).
+      voteCounts: async () => {
+        const snap = await queryGet(db.collection('items').where('voteCount', '!=', 0));
+        return Object.fromEntries(
+          snap.docs.map((d) => [d.id, Number((d.data() as Doc).voteCount ?? 0)]),
+        );
+      },
+      voteCount: async (_ctx: CommandContext, { itemId }: { itemId: string }) => {
+        if (!validId(itemId)) return 0;
+        const doc = await get(db.collection('items').doc(itemId));
+        return Number((doc.data() as Doc | undefined)?.voteCount ?? 0);
+      },
+      // Toggle vote doc + counter in one tx. Serialized toggles each
+      // flip (D12 note in store.ts); counter never clamps, drift
+      // stays visible to reconciliation.
+      toggleVote: async (ctx: CommandContext, { itemId, userId }: { itemId: string; userId: string }) => {
+        if (!validId(itemId) || !validId(userId)) return false;
+        const voteRef = db.collection('items').doc(itemId).collection('votes').doc(userId);
+        const itemRef = db.collection('items').doc(itemId);
+        return runTx('readModels.toggleVote', async (tx) => {
+          const [vote, item] = await tx.getAll(voteRef, itemRef);
+          const count = Number((item.data() as Doc | undefined)?.voteCount ?? 0);
+          if (vote.exists) {
+            tx.delete(voteRef);
+            tx.set(itemRef, { ...((item.data() as Doc | undefined) ?? {}), voteCount: count - 1 });
+            return false;
+          }
+          tx.set(voteRef, { createdAt: ctx.now });
+          tx.set(itemRef, { ...((item.data() as Doc | undefined) ?? {}), voteCount: count + 1 });
+          return true;
+        });
+      },
       shoreWalk: async (_ctx: CommandContext, { from, dirs, count, seen, publicOnly }: Parameters<BeechStore['readModels']['shoreWalk']>[1]) =>
         shoreWalk(
           { linked: linkedFs, endOf: (a, side) => endOfWalk(linkedFs, a, side), nextStretch: nextStretchFs },
@@ -3061,6 +3362,22 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             }
             tx.set(db.collection('neighborCodes').doc(code), { userId: ownerId });
           }
+        });
+      },
+      // Part two neighbors: clear both denorm ends + stretch
+      // eligibility in one tx; false = no neighbor on that side
+      // (PG DELETE ... RETURNING parity; no request delete here —
+      // admin form never took back requests).
+      unlinkBeach: async (_ctx: CommandContext, { beachId, side }: { beachId: string; side: Side }) => {
+        if (!validId(beachId)) return false;
+        return runTx('admin.unlinkBeach', async (tx) => {
+          const beach = await tx.get(beachRef(beachId));
+          const neighborId = beach.exists
+            ? (((beach.data() as Doc).neighbors as Doc | undefined)?.[side] as string | null | undefined) ?? null
+            : null;
+          const neighbor = neighborId && validId(neighborId)
+            ? await tx.get(beachRef(neighborId)) : null;
+          return unlinkDenorm(tx, beachId, side, beach, neighbor, neighborId);
         });
       },
       beachSand: async (_ctx: CommandContext, { beachId }: { beachId: string }) => {

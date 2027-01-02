@@ -462,6 +462,7 @@ async function derivedPass(
   // fill — no whole-table result or merge list is held. The one retained
   // aggregate is bagTotals (users x items counters), noted in the header.
   const DERIVED_PAGE = 500;
+  const derivedNow = Date.now();
   let merges: PlannedDoc[] = [];
   let derivedCount = 0;
   const flushMerges = async () => {
@@ -544,6 +545,9 @@ async function derivedPass(
       saved: boolean;
       created_at: number;
       stars: number;
+      leader_stars: number;
+      recent_stars: number;
+      velocity: number;
       left_id: string | null;
       right_id: string | null;
       pier_attached: boolean;
@@ -554,6 +558,12 @@ async function derivedPass(
     }[] = await db.query(
       `SELECT b.id, u.name AS owner_name, b.on_shore, (b.sand IS NOT NULL) AS saved, b.created_at,
               (SELECT count(*)::int FROM favorites f WHERE f.beach_id = b.id) AS stars,
+              (SELECT count(*)::int FROM favorites f WHERE f.beach_id = b.id AND f.user_id <> b.owner_id) AS leader_stars,
+              (SELECT count(*)::int FROM favorites f JOIN star_first sf ON sf.user_id = f.user_id AND sf.beach_id = f.beach_id
+                WHERE f.beach_id = b.id AND f.user_id <> b.owner_id AND sf.at > $2::bigint - 604800000) AS recent_stars,
+              (SELECT coalesce(sum(power(0.5, greatest(0, $2::bigint - sf.at)::float8 / 172800000)), 0)::float8
+                 FROM favorites f JOIN star_first sf ON sf.user_id = f.user_id AND sf.beach_id = f.beach_id
+                WHERE f.beach_id = b.id AND f.user_id <> b.owner_id AND sf.at > $2::bigint - 604800000) AS velocity,
               (SELECT n.neighbor_beach_id FROM neighbors n WHERE n.beach_id = b.id AND n.side = 'left') AS left_id,
               (SELECT n.neighbor_beach_id FROM neighbors n WHERE n.beach_id = b.id AND n.side = 'right') AS right_id,
               EXISTS (SELECT 1 FROM beach_piers p WHERE p.beach_id = b.id) AS pier_attached,
@@ -566,7 +576,7 @@ async function derivedPass(
               (SELECT avg(r.shells)::float8 FROM ratings r WHERE r.beach_id = b.id) AS rating_avg
          FROM beach b JOIN users u ON u.id = b.owner_id
         WHERE ($1::uuid IS NULL OR b.id > $1::uuid) ORDER BY b.id LIMIT ${DERIVED_PAGE}`,
-      [lastId],
+      [lastId, derivedNow],
       'migrate.derived',
     );
     for (const b of beaches) {
@@ -574,6 +584,10 @@ async function derivedPass(
       await add(`beaches/${b.id}`, {
         name: b.owner_name,
         stars: Number(b.stars),
+        leaderStars: Number(b.leader_stars),
+        recentStars: Number(b.recent_stars),
+        velocity: Number(b.velocity),
+        velocityAt: derivedNow,
         neighbors,
         stretchKey: `${String(Number(b.created_at)).padStart(15, '0')}_${b.id}`,
         stretchEndEligible:
@@ -596,17 +610,20 @@ async function derivedPass(
     let lastUser: string | null = null;
     let lastBeach: string | null = null;
     for (;;) {
-      const stars: { user_id: string; beach_id: string; active: boolean }[] = await db.query(
+      const stars: { user_id: string; beach_id: string; active: boolean; counted: boolean }[] = await db.query(
         `SELECT s.user_id, s.beach_id,
-                EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id) AS active
+                EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id) AS active,
+                (EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id)
+                 AND EXISTS (SELECT 1 FROM beach b WHERE b.id = s.beach_id AND b.owner_id <> s.user_id)
+                 AND s.at > $3::bigint - 604800000) AS counted
            FROM star_first s
           WHERE ($1::uuid IS NULL OR (s.user_id, s.beach_id) > ($1::uuid, $2::uuid))
           ORDER BY s.user_id, s.beach_id LIMIT ${DERIVED_PAGE}`,
-        [lastUser, lastBeach],
+        [lastUser, lastBeach, derivedNow],
         'migrate.derived',
       );
       for (const s of stars) {
-        await add(`users/${s.user_id}/starFirst/${s.beach_id}`, { active: Boolean(s.active) });
+        await add(`users/${s.user_id}/starFirst/${s.beach_id}`, { active: Boolean(s.active), velocityCounted: Boolean(s.counted) });
       }
       if (stars.length < DERIVED_PAGE) break;
       lastUser = stars[stars.length - 1].user_id;
@@ -664,6 +681,21 @@ async function derivedPass(
       }
       if (trades.length < DERIVED_PAGE) break;
       lastId = Number(trades[trades.length - 1].id);
+    }
+  }
+  if (selected.has('item_votes')) {
+    let lastItem: string | null = null;
+    for (;;) {
+      const votes: { item_id: string; n: number }[] = await db.query(
+        `SELECT item_id, count(*)::int AS n FROM item_votes
+          WHERE ($1::text IS NULL OR item_id > $1)
+          GROUP BY item_id ORDER BY item_id LIMIT ${DERIVED_PAGE}`,
+        [lastItem],
+        'migrate.derived',
+      );
+      for (const v of votes) await add(`items/${v.item_id}`, { voteCount: Number(v.n) });
+      if (votes.length < DERIVED_PAGE) break;
+      lastItem = votes[votes.length - 1].item_id;
     }
   }
 
