@@ -23,13 +23,18 @@ resource "google_firestore_database" "fs_stage1" {
   location_id = var.region
   type        = "FIRESTORE_NATIVE"
 
-  # Pinned to the live database (verified 2027-01-02 via
-  # `gcloud firestore databases describe`): databaseEdition STANDARD,
+  # PITR pinned to the live database (verified 2027-01-02 via
+  # `gcloud firestore databases describe`):
   # pointInTimeRecoveryEnablement POINT_IN_TIME_RECOVERY_DISABLED.
   # Declared explicitly so the import plan is clean instead of
-  # proposing edition/PITR changes. Edition is immutable.
-  edition                            = "STANDARD"
-  point_in_time_recovery_enablement  = "POINT_IN_TIME_RECOVERY_DISABLED"
+  # proposing a PITR change.
+  # Edition is NOT declared: the live database is STANDARD (immutable,
+  # set at creation), but google provider ~> 5.0 (5.45.2) has no
+  # edition/database_edition argument on google_firestore_database, so
+  # declaring it would fail terraform validate/plan/import. Declaring
+  # edition requires a provider bump to a release with
+  # `database_edition` — a separate decision.
+  point_in_time_recovery_enablement = "POINT_IN_TIME_RECOVERY_DISABLED"
 
   # Server-library default for Standard; the Stage 1 contention proof
   # flips it to OPTIMISTIC and back via gcloud to measure both modes.
