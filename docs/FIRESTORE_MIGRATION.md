@@ -75,12 +75,12 @@ anyone moves hundreds of queries.
 
 ### 1.1 Codebase
 
-- **61 live application tables** (59 at research time; `push_claims` migration 58 §5.3, `command_receipts` migration 59 §3.1) (+ `schema_migrations` + dead `beaches_v1`,
+- **62 live application tables** (59 at research time; `push_claims` migration 58 §5.3, `command_receipts` migration 59 §3.1, `refund_obligations` migration 60 §5.2) (+ `schema_migrations` + dead `beaches_v1`,
   renamed never dropped, still physically in prod — verify/archive/drop).
   `account_promo_codes` was dropped in migration 43; do not migrate it.
   54 append-only migrations, `server/src/migrations.ts` (1,260 lines).
   Migrated-catalog counts (excluding `schema_migrations`/`beaches_v1`):
-  91 FKs, 67 CHECKs (89/65 at research time; +royalty units CHECK migration 57, +push_claims FK/state CHECK migration 58, +command_receipts FK migration 59), **18 unique constraints + 7 unique indexes** (6 at
+  91 FKs, 68 CHECKs (89/65 at research time; +royalty units CHECK migration 57, +push_claims FK/state CHECK migration 58, +command_receipts FK migration 59, +refund_obligations component CHECK migration 60), **18 unique constraints + 7 unique indexes** (6 at
   research time; `inventory_lot` added by migration 56, §3.4),
   ~55 secondary indexes
   (~14 partial), 10 JSONB columns (always whole-read/write, never queried
@@ -1284,6 +1284,7 @@ data-model port.
 | credit_ledger | `users/{id}/creditLedger/{paddedTs}_{id}` + denorm labels | ID-ordered history |
 | credit_shop_orders | `users/{id}/creditShopOrders/{requestId}` | idempotency |
 | command_receipts | `users/{id}/receipts/{sha256(requestId)}` | actor+op+payload-digest binding + stored result (migration 59) |
+| refund_obligations | `refundObligations/{store}_{hash(txn)}_{beneficiary}_{component}_{hash(source)}` | component-keyed clawback marker, insert is the exactly-once claim (migration 60, §5.2) |
 | creator_royalties | `creatorRoyalties/{hash(purchaseRef)}` + `royaltyStorePurchases/{purchaseId}` sentinel | both unique keys (§4.2) |
 | creator_price_history | `itemSubmissions/{id}/priceHistory/{ts_id}` | |
 | item_submissions | `itemSubmissions/{uuid}` + GCS blobs + `submissionProductIds/{productId}` | asset >1 MiB → GCS |

@@ -351,10 +351,14 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
       const code = newGiftCardCode();
       try {
         const id = crypto.randomUUID();
-        await db.query(
-          'INSERT INTO gift_cards (id, code_hash, amount_cents, status, issued_at, expires_at, note) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-          [id, hashGiftCode(code, pepper), amount, 'active', now, exp, cleanNote],
+        const issued = await createPgStore(db).money.issueGiftCard(
+          { now },
+          { id, codeHash: hashGiftCode(code, pepper), amountCents: amount, expiresAt: exp, note: cleanNote },
         );
+        if (issued === 'hash-collision') {
+          if (attempt < 4) continue; // hash collision: try another code
+          throw new Error('gift card hash collision');
+        }
         await audit(actor, 'gift_card.issue', 'gift_card', id, { amountCents: amount, expiresAt: exp });
         return c.json({ id, code, amountCents: amount, amount: formatCents(amount), status: 'active', issuedAt: now, expiresAt: exp, note: cleanNote });
       } catch (e) {

@@ -12,8 +12,10 @@
 // wave 3 economy/money (economy.giftItem/tradeIn,
 // money.clawBack/claimCreditPurchase/creditPurchaseReceipt — pgEconomy.ts),
 // wave 4 accounts/auth (identity/session/profile/link-code/edit-session
-// — pgAccounts.ts) and wave 4 catalog (comments/submissions/offers/price
-// history — pgCatalog.ts), whose call sites are migrated. Everything else
+// — pgAccounts.ts), wave 4 catalog (comments/submissions/offers/price
+// history — pgCatalog.ts) and wave 5 payments/webhooks (store/web/Steam
+// settle, refund obligations, promo/gift-card — pgPayments.ts), whose
+// call sites are migrated. Everything else
 // throws NotImplementedError;
 // NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
 
@@ -28,7 +30,7 @@ import {
 import {
   pgAppleRevocationTokens, pgAttachIdentity, pgCheckEditSession, pgClaimEditSession,
   pgConsumeLinkCode, pgCreateAccount, pgEndSession, pgEnsureHomeBeach, pgFindByIdentity,
-  pgGetProfile, pgIssueLinkCode, pgListIdentities, pgListSessions, pgLookupLinkCode,
+  pgGetProfile, pgIdentitySub, pgIssueLinkCode, pgListIdentities, pgListSessions, pgLookupLinkCode,
   pgPruneExpiredSessions, pgRefreshProviderName, pgRefreshVerifiedEmail, pgStartSession,
   pgStoreAppleRefreshToken, pgUpdateProfile,
 } from './pgAccounts.js';
@@ -39,6 +41,7 @@ import {
 } from './pgBeaches.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import { pgCatalog } from './pgCatalog.js';
+import { pgPayments } from './pgPayments.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
 // Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
@@ -83,6 +86,7 @@ export function createPgStore(db: Db): BeechStore {
       updateProfile: (ctx, a) => pgUpdateProfile(db, ctx, a),
       attachIdentity: (ctx, a) => pgAttachIdentity(db, ctx, a),
       listIdentities: (ctx, a) => pgListIdentities(db, ctx, a),
+      identitySub: (ctx, a) => pgIdentitySub(db, ctx, a),
       storeAppleRefreshToken: (ctx, a) => pgStoreAppleRefreshToken(db, ctx, a),
       appleRevocationTokens: (ctx, a) => pgAppleRevocationTokens(db, ctx, a),
       issueLinkCode: (ctx, a) => pgIssueLinkCode(db, ctx, a),
@@ -239,6 +243,7 @@ export function createPgStore(db: Db): BeechStore {
       clawBack: (ctx, a) => pgMoneyClawBack(db, ctx, a),
       creditPurchaseReceipt: (ctx, a) => pgCreditPurchaseReceipt(db, ctx, a),
       claimCreditPurchase: (ctx, a) => pgClaimCreditPurchase(db, ctx, a),
+      ...pgPayments(db, (tx) => createPgStore(tx)),
     } as BeechStore['money'],
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],

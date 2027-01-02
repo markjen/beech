@@ -17,11 +17,12 @@ import type { Db } from '../db.js';
 
 export const EXPECTED_CATALOG = {
   /** live application tables: all public tables except the two flagged below */
-  liveTables: 61, // + push_claims (58), + command_receipts (59, §3.1)
+  liveTables: 62, // + push_claims (58), + command_receipts (59, §3.1), + refund_obligations (60, §5.2)
   foreignKeys: 91, // + push_claims.user_id, + command_receipts.user_id
   /** 66th is creator_royalties_units_check (migration 57, royalty
-   *  aggregation §3.4); 67th is push_claims.state (migration 58) */
-  checkConstraints: 67,
+   *  aggregation §3.4); 67th is push_claims.state (migration 58);
+   *  68th is refund_obligations.component (migration 60, §5.2) */
+  checkConstraints: 68,
   uniqueConstraints: 18,
   /** unique indexes not backing a constraint (incl. partial unique indexes;
    *  the 7th is inventory_lot, migration 56 — lot uniqueness, §3.4) */

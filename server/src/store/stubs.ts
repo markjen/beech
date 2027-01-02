@@ -18,9 +18,7 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'economy.inventory', 'economy.claimPull', 'economy.claimPaidPull',
   'economy.recordDigFind',
   'economy.guideStep', 'economy.claimReferral',
-  'money.ledger', 'money.settleStorePurchase',
-  'money.settleWebOrder', 'money.revokePurchase', 'money.redeemGiftCard',
-  'money.issueGiftCard',
+  'money.ledger',
   'merch.createOrder', 'merch.markPaid', 'merch.claimForSend', 'merch.markSent',
   'merch.sweepCandidates', 'merch.order', 'merch.printDesign',
   'pets.beachPet', 'pets.feed', 'pets.adopt', 'pets.stow', 'pets.place',
@@ -88,6 +86,19 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // count inside the tx is not a serialization point on Firestore).
   'catalog.createSubmission',
   'catalog.applyReview',
+  // Wave 5 payments: order/promo/gift-card shapes landed on Firestore
+  // (webOrders + provider sentinel, steamOrders + trans sentinel,
+  // promoCodes/promoUseClaims, giftCards + hash sentinel), but settle
+  // and revoke grant/claw back inventory lots, creator royalties and
+  // promo-bonus components whose document shapes land with
+  // gift/trade/buy; the purchases/storeRefunds sentinels and the
+  // component-keyed refundObligations shape are committed in
+  // registry.ts for that wave. Cancel composes revoke, so it waits too.
+  'money.settleStorePurchase',
+  'money.settleWebOrder',
+  'money.cancelWebOrder',
+  'money.settleSteamOrder',
+  'money.revokePurchase',
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;

@@ -979,6 +979,53 @@ describe('Firestore BeechStore exemplars', () => {
     expect(await store.catalog.offerById(ctx, { submissionId: 'subPending' })).toBeNull();
   });
 
+
+  it('payments: web/steam orders, promo claim, gift card (wave 5 shapes)', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/u1', { creditCents: 0, debtCents: 0 });
+    await store.money.createWebOrder(ctx, {
+      id: 'order1', userId: 'u1', productId: 'bucks_10', amountCents: 99,
+      sandbox: false, creatorSubmissionId: null, promoCode: null, provider: 'stripe',
+    });
+    await store.money.attachWebOrderProvider(ctx, { orderId: 'order1', providerOrderId: 'cs_1' });
+    expect((await store.money.findWebOrder(ctx, { provider: 'stripe', providerOrderId: 'cs_1' }))?.id).toBe('order1');
+    expect((await store.money.webOrder(ctx, { orderId: 'order1', userId: 'u2' }))).toBeNull();
+    await store.money.dropWebOrder(ctx, { orderId: 'order1' });
+    expect(await store.money.findWebOrder(ctx, { provider: 'stripe', providerOrderId: 'cs_1' })).toBeNull();
+
+    const { orderId } = await store.money.createSteamOrder(ctx, {
+      userId: 'u1', steamId: '7656', productId: 'bucks_10', amountCents: 99,
+      sandbox: false, creatorSubmissionId: null,
+    });
+    await store.money.attachSteamOrderTrans(ctx, { orderId, transId: 'tx1' });
+    expect(await store.money.markSteamOrderRefunded(ctx, { transId: 'tx1' })).toBe(1);
+    expect((await store.money.steamOrder(ctx, { orderId, userId: 'u1' }))?.status).toBe('refunded');
+    expect(await store.money.markSteamOrderRefunded(ctx, { transId: 'tx1' })).toBe(0);
+
+    fake.docs.set('promoCodes/WAVE5', {
+      kind: 'bucks', value: 7, appliesTo: null, maxUses: null, uses: 0,
+      active: true, expiresAt: null,
+    });
+    expect(await store.money.promoPreview(ctx, { userId: 'u1', code: 'WAVE5', productId: 'bucks_10', packBucks: 10 }))
+      .toEqual({ bonusCents: 70 });
+    expect(await store.money.claimPromo(ctx, { userId: 'u1', code: 'WAVE5', pack: null })).toEqual({ bonusCents: 70 });
+    const again = await store.money.claimPromo(ctx, { userId: 'u1', code: 'WAVE5', pack: null });
+    expect('error' in again && again.error).toBe('you’ve already used that code');
+    expect(fake.docs.get('promoCodes/WAVE5')?.uses).toBe(1);
+    expect(fake.docs.has('promoUseClaims/WAVE5_u1')).toBe(true);
+
+    expect(await store.money.issueGiftCard(ctx, {
+      id: 'card1', codeHash: 'hash1', amountCents: 155, expiresAt: null, note: '',
+    })).toBe('issued');
+    expect(await store.money.issueGiftCard(ctx, {
+      id: 'card2', codeHash: 'hash1', amountCents: 100, expiresAt: null, note: '',
+    })).toBe('hash-collision');
+    expect(await store.money.giftCardState(ctx, { codeHash: 'hash1' })).toEqual({ status: 'active', expiresAt: null });
+    expect(await store.money.redeemGiftCard(ctx, { userId: 'u1', codeHash: 'hash1' }))
+      .toEqual({ creditedCents: 160, creditCents: 230 });
+    expect(await store.money.redeemGiftCard(ctx, { userId: 'u1', codeHash: 'hash1' })).toBe('spent');
+  });
+
   it('every tracked command throws NotImplementedError on Firestore too', async () => {
     const { store } = seeded();
     const s = store as unknown as Record<string, Record<string, () => Promise<unknown>>>;

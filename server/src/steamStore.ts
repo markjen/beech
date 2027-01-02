@@ -131,7 +131,7 @@ interface ReportOrder {
 const REVOKED_STATUSES = new Set(['Refunded', 'PartialRefund', 'ChargedBack', 'Chargeback']);
 
 import type { Db } from './db.js';
-import { revokeStorePurchase } from './store.js';
+import { createPgStore } from './store/pg.js';
 
 /**
  * Fetch refunded or charged-back transaction IDs from ISteamMicroTxn/GetReport/v5
@@ -168,7 +168,7 @@ export async function getSteamRefunds(
 
 /**
  * Poll Steam for refunds/chargebacks since `sinceIso` and revoke any matching
- * purchases through the same `revokeStorePurchase` path as Apple/Google/Xsolla
+ * purchases through the same `money.revokePurchase` path as Apple/Google/Xsolla
  * refunds, then mark the Steam order refunded.
  */
 export async function syncSteamRefunds(
@@ -182,17 +182,13 @@ export async function syncSteamRefunds(
   const now = opts.now ?? Date.now();
   let revoked = 0;
   for (const tx of transIds) {
-    const res = await db.withTransaction(async (txDb) => {
-      const rows = await txDb.query<{ id: string }>(
-        `UPDATE steam_orders SET status = 'refunded'
-          WHERE trans_id = $1 AND status IN ('created', 'paid', 'canceled')
-         RETURNING order_id::text AS id`,
-        [tx],
-      );
-      await revokeStorePurchase(txDb, 'steam', tx, now);
-      return rows;
+    const flipped = await db.withTransaction(async (txDb) => {
+      const txStore = createPgStore(txDb);
+      const n = await txStore.money.markSteamOrderRefunded({ now }, { transId: tx });
+      await txStore.money.revokePurchase({ now }, { store: 'steam', transactionId: tx });
+      return n;
     });
-    if (res.length) revoked++;
+    if (flipped) revoked++;
   }
   return revoked;
 }

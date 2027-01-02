@@ -42,7 +42,10 @@
 // readModels.shoreWalk/publicAnchor/beachRating, comms.visitBeach and
 // accounts.isNewAccount (Firestore gaps tracked in stubs.ts where the
 // cascade saga / inventory-lot shapes are not yet committed); wave 4
-// (catalog) adds comments/submissions/offers/price-history below. The rest throw
+// (catalog) adds comments/submissions/offers/price-history; wave 5
+// (payments/webhooks) adds store/web/Steam settle, refund obligations,
+// promo/gift-card below (Firestore settle/revoke tracked in stubs.ts).
+// The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -154,6 +157,9 @@ export interface Accounts {
   attachIdentity(ctx: CommandContext, a: { userId: UserId; provider: string; sub: string }): Promise<'attached' | 'already-mine' | 'owned-by-other'>;
   /** Providers attached to the account, alphabetical. 0 writes. */
   listIdentities(ctx: CommandContext, a: { userId: UserId }): Promise<string[]>;
+  /** One attached identity's provider subject (Steam checkout needs the
+      SteamID), or null. 0 writes; reads the user's identities. */
+  identitySub(ctx: CommandContext, a: { userId: UserId; provider: string }): Promise<string | null>;
   /** Store the Apple refresh token for revocation on delete. The token
       is a secret: it never enters logs, manifests, or the command
       journal (§2.7). Missing identity is a no-op. Write-set: ≤1. */
@@ -351,6 +357,16 @@ export type CreditPurchaseResult =
   | { status: 'insufficient'; neededCents: number; availableCents: number }
   | { status: 'request-conflict' };
 
+export interface WebOrder {
+  id: string; userId: UserId; productId: string; amountCents: number;
+  creatorSubmissionId: string | null; provider: string;
+  providerOrderId: string | null; sandbox: boolean; status: string;
+  createdAt: number; paidAt: number | null; promoCode: string | null;
+}
+export interface SteamOrder {
+  orderId: string; userId: UserId; productId: string; amountCents: number;
+  creatorSubmissionId: string | null; sandbox: boolean; status: string;
+}
 export interface Money {
   /** Balance read exemplar (pg.ts): credit + creator-credit debt, in cents.
       Write-set bound: 0 writes; reads ≤1 user. Missing user reads as
@@ -376,10 +392,86 @@ export interface Money {
       nothing incl. receipt). Write-set bound: <=2 writes (user row +
       <=1 ledger entry) + <=1 receipt. */
   clawBack(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<void>;
-  settleStorePurchase(ctx: CommandContext, a: { userId: UserId; store: string; transactionId: string; productId: string; promoCode?: string }): Promise<'granted' | 'already' | 'refunded'>;
-  settleWebOrder(ctx: CommandContext, a: { orderId: string; provider: 'xsolla' | 'stripe' }): Promise<'granted' | 'already' | 'refunded'>;
-  revokePurchase(ctx: CommandContext, a: { store: string; transactionId: string }): Promise<'revoked' | 'in-progress' | 'unknown'>;
-  redeemGiftCard(ctx: CommandContext, a: { userId: UserId; codeHash: string }): Promise<{ creditedCents: number } | 'invalid' | 'spent' | 'expired'>;
+  /** Record a verified store purchase once and grant it in the same tx
+      (pack bucks / legacy things + creator royalty when awardCreator).
+      The provider-event claim is the deterministic purchases sentinel
+      (store, transactionId) — Firestore purchases/{store}_{hash(txn)} —
+      taken under the same serialization as revokePurchase, so a refund
+      tombstone that landed first wins ('refunded', no grant) and a
+      duplicate delivery answers 'already' with the recorded owner.
+      External verification stays with the caller, outside the tx.
+      Write-set bound: 1 purchase + grant (<=2 credit/ledger or <=grants
+      inventory lots) + <=4 royalty. */
+  settleStorePurchase(ctx: CommandContext, a: { userId: UserId; store: string; transactionId: string; productId: string; environment: string; purchasedAt: number; awardCreator: boolean }): Promise<{ status: 'granted' | 'already' | 'refunded'; purchaseId: string | null; ownerId: UserId | null }>;
+  /** Grant a paid web order once (Xsolla/Stripe webhook): order lock,
+      purchases sentinel claim, order paid, pack grant, promo bonus and
+      creator royalty in one tx. A canceled/refunded order is not
+      revived by a late payment ('already', nothing granted); a
+      duplicate webhook likewise. Caller verified signature, buyer,
+      items and amount against webOrder() first, outside the tx.
+      Write-set bound: as settleStorePurchase + 1 order + <=4 promo. */
+  settleWebOrder(ctx: CommandContext, a: { orderId: string; provider: 'xsolla' | 'stripe'; providerOrderId: string; testPayment: boolean }): Promise<{ status: 'granted' | 'already'; promo: string | null }>;
+  /** Cancel an unpaid web order or refund a paid one (webhook
+      order_canceled/refund, session expired): order status flip and
+      revokePurchase in one tx, order lock first as in settlement.
+      Write-set bound: 1 order + revokePurchase's bound. */
+  cancelWebOrder(ctx: CommandContext, a: { orderId: string }): Promise<void>;
+  /** Refund/clawback (plan §5.2): write the storeRefunds tombstone
+      (wins over a later settle), mark the purchase refunded once, and
+      claw back component-keyed obligations — pack, trade-in per
+      beneficiary, promo bonus — each recorded in refund_obligations
+      (migration 60) keyed (store, transaction, beneficiary, component,
+      source) in the same tx, so a duplicate delivery or a second
+      component owed to the same buyer can neither double-claw nor
+      suppress the other. 'unknown' = no purchase recorded yet (the
+      tombstone is still kept); 'already' = purchase already refunded.
+      Fast path is one tx; the unbounded tail routes to the §5.2 saga
+      overflow when its job shape lands. Write-set bound: 1 tombstone +
+      1 purchase + inventory expiry (purchase lots) + <=4 royalty
+      reversal + 2/obligation (marker + clawback ledger/user). */
+  revokePurchase(ctx: CommandContext, a: { store: string; transactionId: string }): Promise<'revoked' | 'already' | 'unknown'>;
+  /** Checkout order create (provider call follows, outside the tx;
+      attachWebOrderProvider/dropWebOrder settle the outcome).
+      Write-set bound: 1 webOrders doc/row. */
+  createWebOrder(ctx: CommandContext, a: { id: string; userId: UserId; productId: string; amountCents: number; sandbox: boolean; creatorSubmissionId: string | null; promoCode: string | null; provider: 'xsolla' | 'stripe' }): Promise<void>;
+  attachWebOrderProvider(ctx: CommandContext, a: { orderId: string; providerOrderId: string }): Promise<void>;
+  dropWebOrder(ctx: CommandContext, a: { orderId: string }): Promise<void>;
+  /** One web order by id (optionally owner-scoped), or null. 0 writes. */
+  webOrder(ctx: CommandContext, a: { orderId: string; userId?: UserId }): Promise<WebOrder | null>;
+  /** Webhook order lookup: by provider order id (sentinel
+      webOrderProviderIds/{provider}_{hash}) else by our id. 0 writes. */
+  findWebOrder(ctx: CommandContext, a: { provider: 'xsolla' | 'stripe'; providerOrderId?: string | null; orderId?: string | null }): Promise<WebOrder | null>;
+  /** Steam order create; returns the minted order id. Provider InitTxn
+      follows outside the tx. Write-set bound: 1 steamOrders doc/row. */
+  createSteamOrder(ctx: CommandContext, a: { userId: UserId; steamId: string; productId: string; amountCents: number; sandbox: boolean; creatorSubmissionId: string | null }): Promise<{ orderId: string }>;
+  attachSteamOrderTrans(ctx: CommandContext, a: { orderId: string; transId: string }): Promise<void>;
+  dropSteamOrder(ctx: CommandContext, a: { orderId: string }): Promise<void>;
+  steamOrder(ctx: CommandContext, a: { orderId: string; userId: UserId }): Promise<SteamOrder | null>;
+  /** Grant a finalized Steam order once (FinalizeTxn already done by
+      the caller, outside the tx): purchases sentinel claim + order
+      paid + pack grant + creator royalty, one tx. A cancel that
+      landed meanwhile does not stop the grant; refunded/closed
+      orders answer 'closed'. Write-set bound: as settleWebOrder. */
+  settleSteamOrder(ctx: CommandContext, a: { orderId: string; userId: UserId; transId: string }): Promise<{ status: 'granted' | 'already' | 'closed' }>;
+  cancelSteamOrder(ctx: CommandContext, a: { orderId: string; userId: UserId }): Promise<void>;
+  /** Refund-sync mark: steam order -> refunded by transaction id;
+      returns how many orders flipped. Write-set bound: <=1 order. */
+  markSteamOrderRefunded(ctx: CommandContext, a: { transId: string }): Promise<number>;
+  /** Claim a promo code's bonus bucks (standalone or on a paid pack):
+      code lock, eligibility, one-use claim sentinel
+      promoUseClaims/{code}_{user}, lifetime uses counter and credit in
+      one tx (promo before player, §3.1 lock order). Write-set bound:
+      <=5 (use, claim, counter, user, ledger). */
+  claimPromo(ctx: CommandContext, a: { userId: UserId; code: string; pack: { productId: string; purchaseId: string; packBucks: number } | null }): Promise<{ bonusCents: number } | { status: 404 | 409; error: string }>;
+  /** Checkout promo check: what the code would give, nothing used. */
+  promoPreview(ctx: CommandContext, a: { userId: UserId; code: string; productId: string; packBucks: number }): Promise<{ bonusCents: number } | { status: 400 | 404; error: string }>;
+  /** Gift-card state by code hash (redeem pre-check; the claim itself
+      is redeemGiftCard's CAS). 0 writes. */
+  giftCardState(ctx: CommandContext, a: { codeHash: string }): Promise<{ status: string; expiresAt: number | null } | null>;
+  /** Claim a gift card once (active + unexpired CAS) and credit its
+      bucks (rounded up to whole bucks, debt-first) in one tx.
+      Write-set bound: <=4 (card, user, ledger). */
+  redeemGiftCard(ctx: CommandContext, a: { userId: UserId; codeHash: string }): Promise<{ creditedCents: number; creditCents: number } | 'invalid' | 'spent' | 'disabled' | 'expired' | 'just-used'>;
   /** Replay check for a credit-shop requestId, before pricing: a stored
       receipt (or legacy credit_shop_orders row) answers 'already' even
       if the product has since left sale; a digest mismatch is
@@ -399,6 +491,8 @@ export interface Money {
     userId: UserId; ref: string; paidCents: number; freeOnly: boolean; payload: unknown;
     grant: CreditPurchaseGrant[]; royalties: CreditPurchaseRoyalty[];
   }): Promise<CreditPurchaseResult>;
+  /** Issue a gift card (admin); only the code hash is stored.
+      Write-set bound: 1 giftCards doc/row + hash sentinel. */
   issueGiftCard(ctx: CommandContext, a: { id: string; codeHash: string; amountCents: number; expiresAt: number | null; note: string }): Promise<'issued' | 'hash-collision'>;
 }
 

@@ -178,6 +178,15 @@ export async function pgListIdentities(db: Db, _ctx: CommandContext, a: { userId
   return rows.map((r) => r.provider);
 }
 
+export async function pgIdentitySub(db: Db, _ctx: CommandContext, a: { userId: string; provider: string }): Promise<string | null> {
+  const rows = await db.query<{ provider_sub: string }>(
+    'SELECT provider_sub FROM user_identities WHERE user_id = $1 AND provider = $2 LIMIT 1',
+    [a.userId, a.provider],
+    'accounts.identitySub',
+  );
+  return rows[0]?.provider_sub ?? null;
+}
+
 // Verbatim from saveAppleRefreshToken. The token is a secret (§2.7):
 // it is a bind parameter only, never logged.
 export async function pgStoreAppleRefreshToken(
