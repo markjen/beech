@@ -13,7 +13,7 @@ a player's devices subscribing, unsubscribing, signing out and being
 forgotten by the push service; blocks, muted kinds and reads; and two push
 senders at once. Its rules: a row reaches each device at most once, one
 push an hour, nothing in quiet hours, never a star, and — since claim
-tokens (migration 57, plan §5.3) — no dispatch is initiated on a
+tokens (migration 58, plan §5.3) — no dispatch is initiated on a
 pre-dispatch recheck that observes an unsubscribe, sign-out, block or
 mute; a dispatch already in flight when one lands may still complete
 (the D1 residual; Push.tla modeled the stronger pre-claim-token form,

@@ -175,7 +175,7 @@ describe('Push: one action at a time', () => {
 
 /*
  * TLC's counterexamples in the unlocked form (specs/tla/Push.cfg), replayed
- * under claim tokens (migration 57): a dispatch is held open at the push
+ * under claim tokens (migration 58): a dispatch is held open at the push
  * service while another request runs. The send holds no locks, so those
  * requests return immediately and the in-flight dispatch may still
  * complete (the D1 residual). The guarantee that remains: no dispatch is

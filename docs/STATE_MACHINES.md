@@ -27,7 +27,7 @@ rest of `npm test` in `server/`. No E2E, no rendering.
 | Checkpoints | `Checkpoints.tla` | `checkpoints.test.ts` | more named checkpoints than the limit, the 16 MB store overfilled by two at once |
 | Sandcastle designs | `Sandcastles.tla` | `sandcastles.test.ts` | two devices saving at the limit, a design saved half-written |
 | Firestore transaction primitives | `FirestoreTx.tla`, `FirestoreSpend.tla` | — (migration plan §6; no server code yet) | a lost commit ack applying a request twice, a stale read overwriting a committed write, a retried callback repeating its side effect, two spends taking the last credit |
-| Effect/outbox dispatch | `EffectOutbox.tla` | `push.test.ts` (push claim tokens, migration 57, are the first implementation; migration plan §2.5/§5.3/§6) | an effect sent from inside a transaction callback twice (or for a command that aborted), a crash after mark-done-before-send losing it silently, an ambiguous provider ack resubmitted without a dedupe key, a dispatch after block/mute/unsubscribe returned, a stale 410 deleting a rebound subscription, a zombie worker completing a reclaimed effect |
+| Effect/outbox dispatch | `EffectOutbox.tla` | `push.test.ts` (push claim tokens, migration 58, are the first implementation; migration plan §2.5/§5.3/§6) | an effect sent from inside a transaction callback twice (or for a command that aborted), a crash after mark-done-before-send losing it silently, an ambiguous provider ack resubmitted without a dedupe key, a dispatch after block/mute/unsubscribe returned, a stale 410 deleting a rebound subscription, a zombie worker completing a reclaimed effect |
 | Shadow write-replay stream | `ShadowReplay.tla` | — (migration plan §6/§7.1; no server code yet) | a command reserved before commit skipped forever by a watermark snapshot, a two-user gift applied once per aggregate queue, out-of-commit-order shadow history, a crash/restart replay resurrecting a deleted row |
 
 ## How it fits together
@@ -295,7 +295,7 @@ at most once), `OnePerHour`, `OnlyPushKinds` (never a star),
 `NotInQuietHours`, `SubsHaveSessions`. `NotAfterGone`, `NeverBlocked`, and
 `NeverMuted` were the stronger pre-claim-token form (send under lock, so
 nothing landed after an unsubscribe/sign-out/block/mute returned). Since
-claim tokens (migration 57, plan §5.3) the built guarantee is the D1 form
+claim tokens (migration 58, plan §5.3) the built guarantee is the D1 form
 governed by `EffectOutbox.tla`: **no dispatch is initiated on a recheck
 that observes an unsubscribe, sign-out, block, or mute; a dispatch already
 in flight when one lands may still complete.** Ambiguous provider outcomes

@@ -399,7 +399,7 @@ export function makeSender(cfg: PushConfig, fetchImpl: typeof fetch = fetch, clo
  * Lock a player's push state (Push.tla's lock): their push_state row, made if
  * it isn't there. Block/mute take it, so they serialize against a claim and
  * against the pre-dispatch recheck — but no longer against the send itself,
- * which happens outside any transaction (claim tokens, migration 57). The
+ * which happens outside any transaction (claim tokens, migration 58). The
  * restated guarantee (D1): no dispatch is initiated on a recheck that
  * observes a block/mute/unsubscribe; a dispatch already in flight when one
  * lands may still complete.
@@ -507,7 +507,7 @@ interface Claim {
 }
 
 /**
- * Claim-token dispatch (plan §5.3, migration 57):
+ * Claim-token dispatch (plan §5.3, migration 58):
  *  1. claim tx — under the push lock, mark due inbox rows and, if anything
  *     is showable, commit a claim (claimId + claimed_at on push_state and a
  *     push_claims row). A stale prior claim is marked lost here, never

@@ -5063,7 +5063,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const me = c.get('user').id;
     // one row per endpoint: a device that signs in as someone else moves to
     // them; every rebind bumps generation so a stale claim's 410 cleanup
-    // can never delete the rebound subscription (migration 57)
+    // can never delete the rebound subscription (migration 58)
     await db.query(
       `INSERT INTO push_subscriptions (user_id, session_hash, platform, endpoint, p256dh, auth, tz, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
