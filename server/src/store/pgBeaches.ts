@@ -261,8 +261,14 @@ export async function pgVisitBeach(
       // suspension takes (specs/tla/NoteSuspension.tla: checked before the
       // transaction, a suspension could land between the check and the note).
       const sender = (
-        await tx.query<{ until: string | null }>('SELECT notes_suspended_until AS until FROM users WHERE id = $1 FOR NO KEY UPDATE', [me], 'comms.visitBeach')
+        await tx.query<{ until: string | null; merge_state: string | null }>('SELECT notes_suspended_until AS until, merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE', [me], 'comms.visitBeach')
       )[0];
+      // Merge fence (§5.1): no note/rating/gift lands on (or from) an
+      // account frozen for merge; masked as gift-not-owned like blocked.
+      const owner = (
+        await tx.query<{ merge_state: string | null }>('SELECT merge_state FROM users WHERE id = $1', [a.ownerId], 'comms.visitBeach')
+      )[0];
+      if (sender?.merge_state != null || owner?.merge_state != null) throw outcome({ status: 'gift-not-owned' });
       if (a.note !== null && sender?.until !== null && sender?.until !== undefined && Number(sender.until) > now) {
         throw outcome({ status: 'notes-suspended', until: Number(sender.until) });
       }

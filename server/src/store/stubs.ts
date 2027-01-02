@@ -10,7 +10,6 @@ export type Area = (typeof AREAS)[number];
 
 /** Commands declared in store.ts but not yet implemented on any backend. */
 export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
-  'accounts.planMerge', 'accounts.executeMerge',
   'accounts.deleteAccount',
 ];
 
@@ -18,6 +17,13 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
     with the reason each waits. Firestore stubs throw for these too; the
     list shrinks as their document shapes land (plan §4). */
 export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
+  // Account merge is the §5.1 saga on Firestore (freeze both, consume
+  // code at freeze, idempotent cursor steps, identity alias, money
+  // move atomic); Postgres form landed atomic in pgMerge.ts with the
+  // freeze/job/session-generation hardening. Firestore steps land
+  // with the saga mechanism, returning 'in-progress' PG never returns.
+  'accounts.planMerge',
+  'accounts.executeMerge',
   // Needs the maintained per-item counter shape (§4.6), not a scan of
   // vote docs; lands with the read-model counters.
   'readModels.voteCounts',

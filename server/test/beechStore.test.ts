@@ -157,8 +157,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 242 declared - 239
-    // implemented = 3 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 242 declared - 241
+    // implemented = 1 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -266,9 +266,10 @@ describe('BeechStore exemplars (Postgres)', () => {
       'economy.guideStep', 'economy.settleReferral',
       'economy.claimReferral', 'economy.referrals',
       'catalog.issueSubmissionSession', 'catalog.submissionSessionUser',
+      'accounts.planMerge', 'accounts.executeMerge',
     ];
     expect(declared.length).toBe(242);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(3);    expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(1);    expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
     for (const cmd of NOT_IMPLEMENTED_COMMANDS) {

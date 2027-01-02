@@ -89,7 +89,6 @@ import {
 import { toBytes, type Db } from './db.js';
 import { createPgStore } from './store/pg.js';
 import { LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW, type WebOrder } from './store/store.js';
-import { executeAccountMerge, planAccountMerge } from './accountMerge.js';
 import { BEACH, NODE, SIDES, beachJson, isPublic, normalizeCode, shoreGraph, type NodeRow, type Side } from './shore.js';
 import {
   BadBlob,
@@ -731,7 +730,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // account so both share the same user_id, beaches, inventory, and purchases.
   // Since account merging, the redeeming account need not be empty: its
   // beaches, items, credit, and purchases fold into the code owner's account
-  // (server/src/accountMerge.ts), after a preview the user confirms.
+  // (store/pgMerge.ts), after a preview the user confirms.
   const LINK_CODE_TTL_MS = 10 * 60 * 1000;
   app.post('/account/link-code', requireUser, async (c) => {
     const now = (cfg.now ?? Date.now)();
@@ -759,8 +758,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const { targetId } = await lookupLinkCode(code ?? '', now);
     const currentId = c.get('user').id;
     if (targetId === currentId) fail(400, 'this device is already signed into that account');
-    const plan = await db.withTransaction((tx) => planAccountMerge(tx, targetId, currentId, now, BEACH_CAP));
-    return c.json({ preview: plan.preview });
+    const preview = await store.accounts.planMerge({ now }, { survivorId: targetId, absorbedId: currentId, beachCap: BEACH_CAP });
+    return c.json({ preview });
   });
 
   app.post('/account/link', requireUser, async (c) => {
@@ -770,27 +769,21 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const currentId = c.get('user').id;
     if (targetId === currentId) fail(400, 'this device is already signed into that account');
 
-    // Plan inside the transaction, holding both user rows, so nothing can
-    // change under the merge; the code is consumed in the same transaction.
-    // A non-empty merge needs confirmed: true — the client shows the
-    // preview first. The code is only spent once the merge is going ahead.
-    const outcome = await db.withTransaction(async (tx) => {
-      for (const id of [targetId, currentId].sort()) {
-        await tx.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [id]);
-      }
-      const plan = await planAccountMerge(tx, targetId, currentId, now, BEACH_CAP);
-      if (plan.preview.blocks.length) return { blocked: plan.preview };
-      if (!plan.preview.empty && confirmed !== true) return { needsConfirm: plan.preview };
-      const claimed = await createPgStore(tx).accounts.consumeLinkCode({ now }, { codeHash });
-      if (claimed !== targetId) return { gone: true };
-      await executeAccountMerge(tx, plan, now);
-      return { merged: plan.preview };
-    });
-    if (outcome.blocked) return c.json({ error: outcome.blocked.blocks.join('; '), preview: outcome.blocked }, 409);
-    if (outcome.needsConfirm) {
-      return c.json({ error: 'this account has saved data: confirm the merge first', preview: outcome.needsConfirm }, 409);
+    // accounts.executeMerge (§5.1): freeze both accounts under their row
+    // locks, re-plan, consume the code at freeze, run every step in the
+    // same transaction. A non-empty merge needs confirmed: true — the
+    // client shows the preview first. The code is only spent once the
+    // merge is going ahead.
+    const outcome = await store.accounts.executeMerge(
+      { now },
+      { survivorId: targetId, absorbedId: currentId, beachCap: BEACH_CAP, linkCodeHash: codeHash, confirmed: confirmed === true },
+    );
+    if (outcome.status === 'blocked') return c.json({ error: outcome.preview.blocks.join('; '), preview: outcome.preview }, 409);
+    if (outcome.status === 'needs-confirm') {
+      return c.json({ error: 'this account has saved data: confirm the merge first', preview: outcome.preview }, 409);
     }
-    if (outcome.gone) fail(404, 'that link code is invalid or has expired');
+    if (outcome.status === 'in-progress') fail(409, 'an account merge is already in progress');
+    if (outcome.status === 'code-gone') fail(404, 'that link code is invalid or has expired');
 
     const targetUser = await store.accounts.getProfile({ now }, { userId: targetId });
     if (!targetUser) fail(404, 'target account no longer exists');
@@ -799,7 +792,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     await store.accounts.startSession({ now }, {
       userId: targetUser!.id, tokenHash: await hashToken(token), ttlMs: SESSION_DAYS * 86400000,
     });
-    return c.json({ token, user: targetUser, merged: outcome.merged });
+    return c.json({ token, user: targetUser, merged: outcome.status === 'merged' ? outcome.preview : undefined });
   });
 
   app.delete('/account', requireUser, async (c) => {

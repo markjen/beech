@@ -1416,6 +1416,35 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (store, transaction_id, beneficiary_id, component, source_ref)
   );
   `,
+
+  // 61: account merge saga hardening (docs/FIRESTORE_MIGRATION.md §5.1,
+  // #330). account_merges is the merge job/progress record: id is the
+  // link-code hash (deterministic, so a retry finds its job), state
+  // planned/frozen/done/blocked/failed-retryable, step is the saga
+  // cursor. No FKs on survivor/absorbed: the record must survive the
+  // absorbed row's deletion (like refund_obligations). On Postgres the
+  // merge still runs in one transaction, so the row commits as 'done'
+  // and a crash rolls freeze + code consumption back for a same-code
+  // retry; the intermediate states are the Firestore saga's.
+  // users.merge_state is the freeze fence incoming gift/rating/webhook
+  // writes check; users/sessions.session_generation invalidates the
+  // absorbed account's sessions at freeze without deleting them in
+  // the freeze step (Firestore shape already carries it).
+  `
+  CREATE TABLE account_merges (
+    id TEXT PRIMARY KEY,
+    survivor_id UUID NOT NULL,
+    absorbed_id UUID NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('planned', 'frozen', 'done', 'blocked', 'failed-retryable')),
+    step TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    completed_at BIGINT
+  );
+  ALTER TABLE users ADD COLUMN merge_state TEXT CHECK (merge_state IN ('frozen'));
+  ALTER TABLE users ADD COLUMN session_generation BIGINT NOT NULL DEFAULT 0;
+  ALTER TABLE sessions ADD COLUMN session_generation BIGINT NOT NULL DEFAULT 0;
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

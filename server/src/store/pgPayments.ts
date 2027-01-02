@@ -268,6 +268,13 @@ export function pgPayments(db: Db, storeFactory: StoreFactory): Partial<BeechSto
       const now = ctx.now;
       return db.withTransaction(async (tx) => {
         await pgLockStoreTransaction(tx, a.store, a.transactionId);
+        // Merge fence (§5.1): a webhook settling onto a frozen account
+        // fails retryably (provider redelivers) rather than granting
+        // onto an account being folded away.
+        const buyer = await tx.query<{ merge_state: string | null }>(
+          'SELECT merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE', [a.userId], 'money.settleStorePurchase',
+        );
+        if (buyer[0]?.merge_state != null) throw new Error('account merge in progress');
         const known = await tx.query<{ user_id: string }>(
           'SELECT user_id FROM purchases WHERE store = $1 AND transaction_id = $2',
           [a.store, a.transactionId],

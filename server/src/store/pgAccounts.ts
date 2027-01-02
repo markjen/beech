@@ -3,7 +3,7 @@
 // moved verbatim, same Db/tx the handler used. Privacy-authoritative
 // reads (findByIdentity, sessionUser) stay PG-served until cutover
 // (§2.7); the Firestore shapes live in firestore.ts. Merge/delete sagas
-// are not here — planMerge/executeMerge/deleteAccount stay tracked.
+// are in pgMerge.ts (§5.1); deleteAccount stays tracked.
 
 import type { Db } from '../db.js';
 import type { AccountProfile, CommandContext, CreateAccountResult, SessionInfo } from './store.js';
@@ -92,12 +92,14 @@ export async function pgStartSession(
   ctx: CommandContext,
   a: { userId: string; tokenHash: string; ttlMs: number },
 ): Promise<void> {
-  await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
-    a.tokenHash,
-    a.userId,
-    ctx.now,
-    ctx.now + a.ttlMs,
-  ], 'accounts.startSession');
+  // Stamp the user's current session_generation (migration 61, §5.1):
+  // a merge freeze bumps it, invalidating every earlier session.
+  await db.query(
+    `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, session_generation)
+     SELECT $1, id, $3, $4, session_generation FROM users WHERE id = $2`,
+    [a.tokenHash, a.userId, ctx.now, ctx.now + a.ttlMs],
+    'accounts.startSession',
+  );
 }
 
 // Verbatim expired-session cleanup from createSession.

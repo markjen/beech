@@ -514,7 +514,15 @@ export async function pgGiftItem(
 ): Promise<GiftItemResult> {
   const digest = payloadDigest('economy.giftItem', ctx.actorId ?? a.from, { from: a.from, to: a.to, toBeach: a.toBeach, item: a.item });
   return db.withTransaction(async (tx) => {
-    await tx.query('SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE', [a.from], 'economy.giftItem');
+    // Merge fence (§5.1): lock both accounts in id order (the merge
+    // freeze takes the same locks) and refuse while either is frozen,
+    // so a gift can't land on an account being folded away.
+    const parties = await tx.query<{ id: string; merge_state: string | null }>(
+      'SELECT id, merge_state FROM users WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE',
+      [a.from, a.to],
+      'economy.giftItem',
+    );
+    if (parties.some((r) => r.merge_state !== null)) return { status: 'blocked' } as const;
     if (ctx.requestId) {
       const receipt = await claimReceipt(tx, a.from, ctx.requestId, 'economy.giftItem', digest, ctx.now);
       if (receipt.state === 'conflict') return { status: 'request-conflict' } as const;
