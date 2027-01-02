@@ -52,8 +52,7 @@ import { PACKS, PRODUCTS, bucksIn, copyBasket, packById, productById, realMoneyP
 import { ledgerOf } from './ledger.js';
 import { displayName, itemRarity } from './prizeNames.js';
 import { createWeather } from './weather.js';
-import { LOT_UPSERT } from './inventoryLots.js';
-import { autoSlotFits, BEACH_CAP, checkpointLimit, checkpointRoom } from './limits.js';
+import { BEACH_CAP, checkpointLimit } from './limits.js';
 import { SECTION_IDS, SECTION_ROWS, isSection } from './sections.js';
 import { BUCK, bucksToCents, centsToBucks, listBucks, roundToBuck, shareOut, tradeable, unitsOf } from './bucks.js';
 import { issueSubmissionSession, UUID_PATTERN } from './itemSubmissions.js';
@@ -69,7 +68,7 @@ import { appleRefund, googleVoided, verifyAppleTransaction, verifyGoogleOidc, ve
 import { NOTIFY_PREFS, PUSH_DEVICES, makeSender, pushTick, validEndpoint, validTz, type NotifyPref, type PushConfig, type PushSender } from './push.js';
 import { POOLS, GRAB_CHANCE, COOLDOWN_MAX_MS, COOLDOWN_MIN_MS, cooldownAfter, cryptoRandom, draw, grab, pullDay, starterPrize, STARTER, type Rarity } from './pulls.js';
 import { currentSet, drawVending, nextUtcMidnight } from './vending.js';
-import { CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS, claimPaidPull, paidTryPrice } from './paidPulls.js';
+import { CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS, paidTryPrice } from './paidPulls.js';
 import { countryCode, paidRandomBlocked } from './paidRandomCountries.js';
 import { DIG_METER_PER_FIND_M, DIG_RATE_HELD_M_S, drawDigFind, dugMeters, qualifiesForFind } from './digFinds.js';
 import { cleanHome, cleanPetName, FREE_TREAT_CHANCE, speciesOf } from './animals.js';
@@ -107,10 +106,8 @@ import {
 } from './checkpoints.js';
 import {
   CASTLE_DESIGNS_MAX,
-  castleDesignJson,
   castleDesignName,
   sanitizeCastleDesign,
-  type CastleDesignRow,
 } from './castleDesigns.js';
 import {
   FREE_TEXT_AFTER_MS,
@@ -133,7 +130,6 @@ import {
   WELCOME_GIFT,
   guideStep,
   ladder,
-  ladderReward,
 } from './referrals.js';
 import { createRateLimiter, logEvent, parseClientEvent, routeLabel } from './observability.js';
 import { createLiveBeaches, LEASE_TTL_MS, liveConfig, type LiveConfig } from './liveBeach.js';
@@ -554,7 +550,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   ) => {
     const { tokenHash, user } = await createSession(who);
     if (onSignedIn) await onSignedIn(who);
-    return c.json({ token: await issueSubmissionSession(db, tokenHash, (cfg.now ?? Date.now)()), user });
+    return c.json({ token: await issueSubmissionSession(store, tokenHash, (cfg.now ?? Date.now)()), user });
   };
   app.post('/shore-auth/google', async (c) => {
     const { credential } = await body<{ credential?: string }>(c);
@@ -589,7 +585,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const submissionConnections = createRateLimiter(10);
   app.post('/item-submissions/connect', requireUser, async (c) => {
     if (!submissionConnections(c.get('user').id)) return c.json({ error: 'slow down' }, 429);
-    return c.json({ token: await issueSubmissionSession(db, c.get('tokenHash'), (cfg.now ?? Date.now)()) });
+    return c.json({ token: await issueSubmissionSession(store, c.get('tokenHash'), (cfg.now ?? Date.now)()) });
   });
 
   app.post('/auth/steam', async (c) => {
@@ -928,43 +924,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
    * unreadable old save) — the caller decides whether that matters.
    */
   const writeAutoCheckpoint = async (beachId: string, userId: string, now: number, name: string): Promise<boolean> => {
-    const cur = (
-      await db.query<{ sand: unknown }>('SELECT sand FROM beach WHERE id = $1 AND sand IS NOT NULL', [beachId])
-    )[0];
-    if (!cur) return false; // first save: nothing to keep
-    const bytes = toBytes(cur.sand);
-    let items: Record<string, number> = {};
-    let objects = 0;
-    try {
-      ({ items, objects } = inspectBlob(bytes));
-    } catch {
-      /* an unreadable old save: keep the bytes, uncounted */
-    }
-    // the measure and the write together, under the player lock (Checkpoints.tla)
-    return withPlayerWriteLock(userId, async (tx) => {
-      // the one auto slot's bytes already count toward the total; only
-      // snapshot if the replacement still fits
-      const use = (
-        await tx.query<{ total: string; auto_bytes: string }>(
-          `SELECT COALESCE(SUM(bytes), 0) AS total,
-                  COALESCE(SUM(bytes) FILTER (WHERE kind = 'auto' AND from_beach = $2), 0) AS auto_bytes
-             FROM checkpoints WHERE owner_id = $1`,
-          [userId, beachId],
-        )
-      )[0];
-      if (!autoSlotFits(Number(use.total), Number(use.auto_bytes), bytes.byteLength)) return false;
-      await tx.query(
-        `INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, from_name, location, nx, ny, sand, bytes, items, objects, created_at, origin_beach_id)
-         SELECT $1, owner_id, $2, 'auto', 'beach', id, name, location, nx, ny, sand, octet_length(sand), $3, $4, $5, id
-           FROM beach WHERE id = $6 AND sand IS NOT NULL
-         ON CONFLICT (from_beach) WHERE kind = 'auto' DO UPDATE SET
-           name = EXCLUDED.name, from_name = EXCLUDED.from_name, location = EXCLUDED.location, nx = EXCLUDED.nx, ny = EXCLUDED.ny,
-           sand = EXCLUDED.sand, bytes = EXCLUDED.bytes, items = EXCLUDED.items, objects = EXCLUDED.objects, created_at = EXCLUDED.created_at,
-           origin_beach_id = EXCLUDED.origin_beach_id`,
-        [crypto.randomUUID(), name, JSON.stringify(items), objects, now, beachId],
-      );
-      return true;
-    });
+    // SQL behind BeechStore (beaches.putCheckpoint auto-snapshot, #330
+    // wave 9a): no save yet / store full write nothing, as before.
+    const out = await store.beaches.putCheckpoint(
+      { now },
+      { source: 'auto-snapshot', id: crypto.randomUUID(), userId, beachId, name },
+    );
+    return out.status === 'stored';
   };
 
   /**
@@ -985,13 +951,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const AUTO_SAVE_MS = 24 * 3600 * 1000;
   const maybeAutoSave = async (beachId: string, userId: string, now: number): Promise<void> => {
     try {
-      const last = (
-        await db.query<{ created_at: string }>(
-          "SELECT created_at FROM checkpoints WHERE from_beach = $1 AND kind = 'auto' ORDER BY created_at DESC LIMIT 1",
-          [beachId],
-        )
-      )[0];
-      if (last && now - Number(last.created_at) < AUTO_SAVE_MS) return;
+      const last = await store.beaches.lastAutoCheckpointAt({ now }, { beachId });
+      if (last !== null && now - last < AUTO_SAVE_MS) return;
       if (!(await writeAutoCheckpoint(beachId, userId, now, `Auto-save ${new Date(now).toISOString().slice(0, 10)}`))) return;
     } catch {
       logEvent('auto_checkpoint_failed', { reason: 'daily' }, 'WARNING');
@@ -1022,11 +983,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     newBytes: Uint8Array,
   ): Promise<{ large: boolean; snapshotted: boolean }> => {
     try {
-      const cur = (
-        await db.query<{ sand: unknown }>('SELECT sand FROM beach WHERE id = $1 AND sand IS NOT NULL', [beachId])
-      )[0];
-      if (!cur) return { large: false, snapshotted: false }; // first save: nothing to keep
-      const diff = sandDiff(toBytes(cur.sand), newBytes);
+      const cur = await store.beaches.loadSand({ now }, { beachId });
+      if (!cur?.sand) return { large: false, snapshotted: false }; // first save: nothing to keep
+      const diff = sandDiff(cur.sand, newBytes);
       if (!diff.large) return { large: false, snapshotted: false };
       const snapshotted = await writeAutoCheckpoint(beachId, userId, now, `Before big edit ${new Date(now).toISOString().slice(0, 10)}`);
       if (!snapshotted) logEvent('auto_checkpoint_failed', { reason: 'large-edit' }, 'WARNING');
@@ -1583,14 +1542,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // ---------------------------------------------------------------- pulls
   // the pools, their published odds, and whether your free go is ready
   const rand = () => cfg.rand?.() ?? cryptoRandom();
-  // when each of your machines is free again (no row: right now)
-  const freeAt = async (user: string) => {
-    const rows = await db.query<{ pool: string; next_at: string; count: number }>(
-      'SELECT pool, next_at, count FROM pull_state WHERE user_id = $1',
-      [user],
-    );
-    return new Map(rows.map((r) => [r.pool, { at: Number(r.next_at), count: Number(r.count) }]));
-  };
+  // when each of your machines is free again (no row: right now;
+  // economy.pullState, #330 wave 9a)
+  const freeAt = async (user: string) =>
+    new Map(Object.entries(await store.economy.pullState(sctx(), { userId: user })));
 
   app.get('/pulls', requireUser, async (c) => {
     const now = clock();
@@ -1688,19 +1643,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     fallback: () => T,
   ): Promise<{ got: T; release: () => Promise<void> }> => {
     if (got.rarity !== 'unique') return { got, release: async () => {} };
-    const name = (await db.query<{ name: string }>('SELECT name FROM users WHERE id = $1', [me]))[0]?.name ?? '';
-    const won = await db.query(
-      `INSERT INTO unique_items (item_id, owner_id, found_by, found_at) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (item_id) DO UPDATE SET owner_id = EXCLUDED.owner_id, found_by = EXCLUDED.found_by, found_at = EXCLUDED.found_at
-        WHERE unique_items.owner_id IS NULL
-       RETURNING item_id`,
-      [got.item, me, name, now],
-    );
-    if (!won[0]) return { got: fallback(), release: async () => {} };
+    // economy.claimUnique/releaseUnique (#330 wave 9a); the fallback
+    // draw (random) stays here.
+    const won = await store.economy.claimUnique({ now }, { userId: me, item: got.item });
+    if (!won) return { got: fallback(), release: async () => {} };
     return {
       got,
       release: async () => {
-        await db.query('UPDATE unique_items SET owner_id = NULL WHERE item_id = $1 AND owner_id = $2 AND found_at = $3', [got.item, me, now]);
+        await store.economy.releaseUnique({ now }, { userId: me, item: got.item });
       },
     };
   };
@@ -1716,8 +1666,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const poolId = pool?.id ?? 'vending';
     const me = c.get('user').id;
     const now = clock();
-    await db.query('INSERT INTO pull_state (user_id, pool, count, next_at) VALUES ($1, $2, 0, 0) ON CONFLICT DO NOTHING', [me, poolId]);
-    const count = Number((await db.query<{ count: number }>('SELECT count FROM pull_state WHERE user_id = $1 AND pool = $2', [me, poolId]))[0].count);
+    // economy.pullHistory (#330 wave 9a): ensure the row, read the
+    // count and (claw only) the starter history, in today's order.
+    const history = await store.economy.pullHistory(
+      { now },
+      { userId: me, pool: poolId, starterItem: set ? null : STARTER.beach.item },
+    );
+    const count = history.count;
     // the first goes on the claw are fixed gifts (the machine says so); the
     // vending machine is always a draw from this week's set
     let got: { item: string; rarity: string };
@@ -1726,15 +1681,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       // a vending machine dispenses: its ball never slips
       got = drawVending(set, rand);
     } else {
-      const hist = (
-        await db.query<{ first: string | null; beach: boolean | null }>(
-          'SELECT MIN(created_at) AS first, BOOL_OR(item_id = $3) AS beach FROM pulls WHERE user_id = $1 AND pool = $2',
-          [me, poolId, STARTER.beach.item],
-        )
-      )[0];
       // A normal draw can slip out of the claw — never a starter gift — and a
       // miss still spends the go: the rest starts either way.
-      const starter = starterPrize(count + 1, hist?.first == null ? null : Number(hist.first), now, !!hist?.beach);
+      const starter = starterPrize(count + 1, history.firstAt, now, history.gotBeachStarter);
       const drawn = starter ?? draw(pool!, rand);
       missed = !starter && !grab(drawn.rarity, rand);
       got = drawn;
@@ -1747,39 +1696,21 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const unique = !missed ? await claimUnique(me, got, now, rareFrom(set ?? pool!)) : { got, release: async () => {} };
     got = unique.got;
     const wait = set ? nextUtcMidnight(now) - now : cooldownAfter(missed, rand);
-    // one statement: claim the go (only if it's free and nobody claimed it
-    // meanwhile); on a win, log it and give the prize. On a miss nothing is
-    // won, so there is nothing to log or give — only the claim runs. (The
-    // miss claim has its own numbering: every parameter must be used, or
-    // Postgres can't tell its type.)
+    // one statement (economy.claimPull, #330 wave 9a): claim the go
+    // (only if it's free and nobody claimed it meanwhile); on a win,
+    // log it and give the prize. On a miss nothing is won, so there
+    // is nothing to log or give — only the claim runs.
     // a claim that fails or throws lets its unique go again (NoStrandedUnique)
-    const rows = await (missed
-      ? db.query(
-          `UPDATE pull_state SET count = count + 1, next_at = $3 + $4
-            WHERE user_id = $1 AND pool = $2 AND next_at <= $3 AND count = $5
-            RETURNING user_id`,
-          [me, poolId, now, wait, count],
-        )
-      : db.query<{ item_id: string }>(
-          `WITH claim AS (
-             UPDATE pull_state SET count = count + 1, next_at = $6 + $7
-              WHERE user_id = $1 AND pool = $2 AND next_at <= $6 AND count = $8
-              RETURNING user_id
-           ), logged AS (
-             INSERT INTO pulls (user_id, pool, day, item_id, rarity, created_at)
-             SELECT user_id, $2, $3, $4, $5, $6 FROM claim RETURNING user_id
-           )
-           INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
-           SELECT user_id, $4, 1, 'pull', $6, NULL FROM logged ${LOT_UPSERT} RETURNING item_id`,
-          [me, poolId, pullDay(now), got.item, got.rarity, now, wait, count],
-        )
+    const claimed = await store.economy.claimPull(
+      { now },
+      { userId: me, pool: poolId, missed, item: got.item, rarity: got.rarity, waitMs: wait, count },
     ).catch(async (e) => {
       await unique.release();
       throw e;
     });
-    if (!rows[0]) await unique.release();
+    if (!claimed) await unique.release();
     const st = (await freeAt(me)).get(poolId);
-    if (!rows[0])
+    if (!claimed)
       return c.json({ error: set ? 'not yet: your next ball is tomorrow' : 'not yet: the claw is resting', nextFree: st?.at ?? now }, 409);
     if (missed) return c.json({ missed: true, item: null, rarity: null, dropped: { item: got.item, rarity: got.rarity }, nextFree: st?.at ?? now + wait });
     return c.json({ missed: false, item: got.item, rarity: got.rarity, nextFree: st?.at ?? now + wait });
@@ -1835,14 +1766,16 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // duplicate-grant it on a paid try either.
     const unique = !missed ? await claimUnique(me, got, now, rareFrom(set ?? pool!)) : { got, release: async () => {} };
     got = unique.got;
-    const paid = await claimPaidPull(db, {
-      userId: me,
-      pool: poolId,
-      priceCents: bucksToCents(price),
-      item: missed ? null : got.item,
-      rarity: missed ? null : got.rarity,
-      now,
-    }).catch(async (e) => {
+    const paid = await store.economy.claimPaidPull(
+      { now },
+      {
+        userId: me,
+        pool: poolId,
+        priceCents: bucksToCents(price),
+        item: missed ? null : got.item,
+        rarity: missed ? null : got.rarity,
+      },
+    ).catch(async (e) => {
       await unique.release();
       throw e;
     });
@@ -1870,25 +1803,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // scripted client firing as fast as it likes banks almost nothing.
   // what you've dug up so far (the "found" collection), newest first
   app.get('/dig-finds', requireUser, async (c) => {
-    const rows = await db.query<{ item_id: string; rarity: string; created_at: string }>(
-      `SELECT item_id, rarity, created_at FROM pulls WHERE user_id = $1 AND pool = 'dig' ORDER BY created_at DESC LIMIT 200`,
-      [c.get('user').id],
-    );
-    // per-item totals, with no cap: the "found" collection counts from
-    // these, so the totals stay right past 200 finds
-    const counts = await db.query<{ item_id: string; n: string }>(
-      `SELECT item_id, COUNT(*) AS n FROM pulls WHERE user_id = $1 AND pool = 'dig' GROUP BY item_id ORDER BY n DESC, item_id`,
-      [c.get('user').id],
-    );
+    // economy.digFinds (#330 wave 9a): newest 200 + per-item totals.
+    const { finds, counts } = await store.economy.digFinds(sctx(), { userId: c.get('user').id });
     // what this week's set can bury, so the collection can show what you
     // haven't dug up yet (past sets' items stay listed, from `finds`)
     const set = currentSet(clock());
     const diggable = set ? Object.values(set.items).flat() : [];
-    return c.json({
-      finds: rows.map((r) => ({ item: r.item_id, rarity: r.rarity, at: Number(r.created_at) })),
-      counts: counts.map((r) => ({ item: r.item_id, count: Number(r.n) })),
-      diggable,
-    });
+    return c.json({ finds, counts, diggable });
   });
 
   // GET /pane?beach=ID: the expanded status pane's chips (palm-first UI): the
@@ -1900,11 +1821,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const beach = c.req.query('beach') ?? '';
     const now = clock();
     const stars = UUID_PATTERN.test(beach)
-      ? Number((await db.query<{ n: string }>('SELECT COUNT(*) AS n FROM favorites WHERE beach_id = $1', [beach]))[0].n)
+      ? await store.beaches.stars({ now }, { beachId: beach })
       : null;
-    const st = (await db.query<{ day: string; finds: number; meter_m: number }>('SELECT day, finds, meter_m FROM dig_state WHERE user_id = $1', [me]))[0];
-    const findsToday = st && st.day === pullDay(now) ? Number(st.finds) : 0;
-    return c.json({ stars, findsToday, meterM: st ? Number(st.meter_m) : 0, meterPerFindM: DIG_METER_PER_FIND_M });
+    const st = await store.economy.digState({ now }, { userId: me });
+    const findsToday = st && st.day === pullDay(now) ? st.finds : 0;
+    return c.json({ stars, findsToday, meterM: st ? st.meterM : 0, meterPerFindM: DIG_METER_PER_FIND_M });
   });
 
   app.post('/dig-finds', requireUser, async (c) => {
@@ -1920,12 +1841,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const holder = (c.req.header('X-Lease-Holder') ?? '').slice(0, 128) || null;
     const beach = typeof beachId === 'string' && beachId ? beachId : null;
     if (holder && beach) {
-      const leased = await db.query<{ holder: string; expires_at: string }>(
-        'SELECT holder, expires_at FROM sim_lease WHERE beach_id = $1',
-        [beach],
-      );
-      const row = leased[0];
-      if (!row || row.holder !== holder || Number(row.expires_at) <= liveClock()) await requireEditToken(c);
+      const row = await store.beaches.leaseState(sctx(), { beachId: beach });
+      if (!row || row.holder !== holder || row.expiresAt <= liveClock()) await requireEditToken(c);
     } else {
       await requireEditToken(c);
     }
@@ -1942,22 +1859,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // last_bank_at. The sum is rounded to the millimetre, so banked metres
     // stay clean numbers: 25 × 0.6 m must read 15, not 14.999999999999995.
     const dug = dugMeters(pathM!, durationMs!);
-    const banked = (
-      await db.query<{ meter_m: number }>(
-        `INSERT INTO dig_state (user_id, day, finds, meter_m, last_bank_at) VALUES ($1, $2, 0, $3, $4)
-         ON CONFLICT (user_id) DO UPDATE SET
-           day = EXCLUDED.day,
-           finds = CASE WHEN dig_state.day = EXCLUDED.day THEN dig_state.finds ELSE 0 END,
-           meter_m = ROUND((dig_state.meter_m +
-             CASE WHEN dig_state.last_bank_at IS NULL THEN EXCLUDED.meter_m
-             ELSE LEAST(EXCLUDED.meter_m, GREATEST(0, (EXCLUDED.last_bank_at - dig_state.last_bank_at) / 1000.0 * $5))
-             END)::numeric, 3),
-           last_bank_at = EXCLUDED.last_bank_at
-         RETURNING meter_m`,
-        [me, today, dug, now, DIG_RATE_HELD_M_S],
-      )
-    )[0];
-    const meter = Number(banked?.meter_m ?? 0);
+    const meter = await store.economy.bankDig(
+      { now },
+      { userId: me, day: today, dugM: dug, rateMPerS: DIG_RATE_HELD_M_S },
+    );
     if (meter < DIG_METER_PER_FIND_M)
       return c.json({ found: false, meterM: meter, meterPerFindM: DIG_METER_PER_FIND_M });
     // the meter covers a find: draw it, claim a unique first (someone else
@@ -1968,49 +1873,29 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const unique = await claimUnique(me, { item: drawn.item, rarity: drawn.rarity as string }, now, rareFrom(set));
     const item = unique.got.item;
     const rarity = unique.got.rarity as typeof drawn.rarity;
-    const rows = await db.query<{ item_id: string }>(
-      `WITH s AS (
-         UPDATE dig_state SET meter_m = meter_m - $3, finds = finds + 1
-         WHERE user_id = $1 AND meter_m >= $3
-         RETURNING user_id
-       ), logged AS (
-         INSERT INTO pulls (user_id, pool, day, item_id, rarity, created_at)
-         SELECT user_id, 'dig', $2, $4, $5,
-           -- keep created_at strictly increasing per player: two claims
-           -- landing in the same millisecond would otherwise share a
-           -- timestamp, and the bag lists finds newest-first by it. The
-           -- dig_state row lock serialises racing claims, so the MAX sees
-           -- the other claim's committed row. (pulls has no uniqueness on
-           -- created_at since migration 47 — this is ordering, not a
-           -- collision guard.)
-           GREATEST($6, (SELECT COALESCE(MAX(created_at), 0) + 1 FROM pulls WHERE user_id = $1 AND pool = 'dig'))
-         FROM s RETURNING user_id
-       )
-       INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
-       SELECT user_id, $4, 1, 'pull', $6, NULL FROM logged ${LOT_UPSERT} RETURNING item_id`,
-      [me, today, DIG_METER_PER_FIND_M, item, rarity, now],
+    const claimed = await store.economy.claimDigFind(
+      { now },
+      { userId: me, day: today, thresholdM: DIG_METER_PER_FIND_M, item, rarity },
     ).catch(async (e) => {
       await unique.release();
       throw e;
     });
-    if (!rows[0]) {
+    if (!claimed) {
       // a racing stroke claimed this threshold first: the dug metres stay
       // banked towards the next find, and the unique goes back
       await unique.release();
-      const after = Number(
-        (await db.query<{ meter_m: number }>('SELECT meter_m FROM dig_state WHERE user_id = $1', [me]))[0]?.meter_m ?? 0,
-      );
+      const after = (await store.economy.digState({ now }, { userId: me }))?.meterM ?? 0;
       return c.json({ found: false, meterM: after, meterPerFindM: DIG_METER_PER_FIND_M });
     }
-    const st = (await db.query<{ finds: number; meter_m: number }>('SELECT finds, meter_m FROM dig_state WHERE user_id = $1', [me]))[0];
+    const st = await store.economy.digState({ now }, { userId: me });
     const bonusTreat = rand() < FREE_TREAT_CHANCE;
     if (bonusTreat) await store.pets.grantBonusTreat({ now }, { userId: me });
     return c.json({
       found: true,
       item,
       rarity,
-      findsToday: Number(st?.finds ?? 1),
-      meterM: Number(st?.meter_m ?? 0),
+      findsToday: st?.finds ?? 1,
+      meterM: st?.meterM ?? 0,
       meterPerFindM: DIG_METER_PER_FIND_M,
       ...(bonusTreat ? { bonusTreat: true } : {}),
     });
@@ -2364,51 +2249,15 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // Named copies of your beaches, restorable onto any of them if your bag
   // covers the things on them (docs/CHECKPOINTS.md). The server counts the
   // things itself (inspectBlob), never trusting the app's count.
-  interface CheckpointRow {
-    id: string;
-    name: string;
-    kind: 'named' | 'auto' | 'tide';
-    source: 'beach' | 'import' | 'copy';
-    from_beach: string | null;
-    origin_beach_id: string | null;
-    from_name: string;
-    beach_name: string | null;
-    location: string | null;
-    nx: number;
-    ny: number;
-    bytes: number;
-    items: Record<string, number> | string;
-    objects: number;
-    created_at: string;
-  }
-  const jsonMap = (v: Record<string, number> | string | null | undefined): Record<string, number> =>
-    !v ? {} : typeof v === 'string' ? (JSON.parse(v) as Record<string, number>) : v;
-  const checkpointJson = (r: CheckpointRow) => ({
-    id: r.id,
-    name: r.name,
-    kind: r.kind,
-    source: r.source,
-    // the beach it came from: its name now if it's still there, else then
-    fromBeach: r.from_beach ? { id: r.from_beach, name: r.beach_name ?? r.from_name } : null,
-    originBeachId: r.origin_beach_id ?? r.from_beach,
-    fromName: r.from_name,
-    location: r.location,
-    nx: Number(r.nx),
-    ny: Number(r.ny),
-    items: jsonMap(r.items),
-    objects: Number(r.objects),
-    bytes: Number(r.bytes),
-    createdAt: Number(r.created_at),
-  });
-  const CHECKPOINT_COLS = `c.id, c.name, c.kind, c.source, c.from_beach, c.origin_beach_id, c.from_name, b.name AS beach_name, c.location, c.nx, c.ny, c.bytes, c.items, c.objects, c.created_at`;
-  const myCheckpoint = async (c: Context<Env>, id: string | undefined): Promise<CheckpointRow & { sand: unknown }> => {
+  // SQL behind BeechStore (beaches.checkpoints/checkpoint/
+  // checkpointUse/putCheckpoint/renameCheckpoint/deleteCheckpoint,
+  // #330 wave 9a); name validation, rate limits, and HTTP mapping
+  // stay here.
+  const myCheckpoint = async (c: Context<Env>, id: string | undefined) => {
     if (!id || !/^[0-9a-f-]{36}$/.test(id)) fail(404, 'no such checkpoint');
-    const rows = await db.query<CheckpointRow & { sand: unknown }>(
-      `SELECT ${CHECKPOINT_COLS}, c.sand FROM checkpoints c LEFT JOIN beach b ON b.id = c.from_beach WHERE c.id = $1 AND c.owner_id = $2`,
-      [id, c.get('user').id],
-    );
-    if (!rows[0]) fail(404, 'no such checkpoint');
-    return rows[0];
+    const row = await store.beaches.checkpoint(sctx(), { userId: c.get('user').id, id: id! });
+    if (!row) fail(404, 'no such checkpoint');
+    return row!;
   };
   const checkpointName = (raw: unknown): string => {
     const name = String(raw ?? '').trim().slice(0, CHECKPOINT_NAME_MAX);
@@ -2417,25 +2266,6 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   };
   /** named checkpoints you may keep: 5 for each beach of your allowance */
   const checkpointLimitOf = async (user: string, q: Db = db) => checkpointLimit(await allowance(user, q));
-  const checkpointUse = async (user: string, q: Db = db) => {
-    const rows = await q.query<{ named: string; bytes: string | null }>(
-      `SELECT COUNT(*) FILTER (WHERE kind = 'named') AS named, SUM(bytes) FILTER (WHERE kind <> 'tide') AS bytes FROM checkpoints WHERE owner_id = $1`,
-      [user],
-    );
-    return { named: Number(rows[0]?.named ?? 0), bytes: Number(rows[0]?.bytes ?? 0) };
-  };
-  /**
-   * Is there room for another named checkpoint? Run it inside
-   * withPlayerWriteLock with the INSERT (specs/tla/Checkpoints.tla): two
-   * checkpoints made at once otherwise both pass and go over the limit.
-   */
-  const checkRoom = async (user: string, adding: number, q: Db) => {
-    const use = await checkpointUse(user, q);
-    const limit = await checkpointLimitOf(user, q);
-    const full = checkpointRoom(use.named, limit, use.bytes, adding);
-    if (full === 'count') fail(409, `you have ${limit} checkpoints, the most you can keep: delete one first`);
-    if (full === 'bytes') fail(413, 'your checkpoints are full: delete some first');
-  };
   const inspect = (bytes: Uint8Array) => {
     try {
       return inspectBlob(bytes);
@@ -2443,6 +2273,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       if (e instanceof BadBlob) return fail(400, `not a saved beach (${e.message})`);
       throw e;
     }
+  };
+  /** putCheckpoint outcomes -> today's HTTP fails. */
+  const checkpointStored = (out: { status: string; limit?: number }) => {
+    if (out.status === 'full-count')
+      fail(409, `you have ${out.limit} checkpoints, the most you can keep: delete one first`);
+    if (out.status === 'full-bytes') fail(413, 'your checkpoints are full: delete some first');
+    if (out.status === 'no-sand') fail(404, 'that beach has nothing saved yet');
   };
   const makeLimiter = createRateLimiter(60, 3600000);
   const restoreLimiter = createRateLimiter(30, 3600000);
@@ -2474,15 +2311,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   app.get('/checkpoints', requireUser, async (c) => {
     const me = c.get('user').id;
-    const [rows, limit, use] = await Promise.all([
-      db.query<CheckpointRow>(
-        `SELECT ${CHECKPOINT_COLS} FROM checkpoints c LEFT JOIN beach b ON b.id = c.from_beach WHERE c.owner_id = $1 ORDER BY c.created_at DESC, c.name`,
-        [me],
-      ),
+    const [checkpoints, limit, use] = await Promise.all([
+      store.beaches.checkpoints(sctx(), { userId: me }),
       checkpointLimitOf(me),
-      checkpointUse(me),
+      store.beaches.checkpointUse(sctx(), { userId: me }),
     ]);
-    return c.json({ limit, named: use.named, bytesUsed: use.bytes, bytesLimit: CHECKPOINT_BYTES_PER_USER, checkpoints: rows.map(checkpointJson) });
+    return c.json({ limit, named: use.named, bytesUsed: use.bytes, bytesLimit: CHECKPOINT_BYTES_PER_USER, checkpoints });
   });
 
   // a checkpoint of one of your beaches, copied here (no upload)
@@ -2494,47 +2328,26 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const { name, auto } = await body<{ name?: string; auto?: boolean }>(c);
     const label = checkpointName(name);
     if (!makeLimiter(me)) fail(429, 'too many checkpoints at once: try again later');
-    const rows = await db.query<{ sand: unknown; location: string; nx: number; ny: number; name: string }>(
-      'SELECT sand, location, nx, ny, name FROM beach WHERE id = $1 AND sand IS NOT NULL',
-      [beachId],
-    );
-    if (!rows[0]) fail(404, 'that beach has nothing saved yet');
-    const bytes = toBytes(rows[0].sand);
-    const info = inspect(bytes);
-    // the room check and the write together, under the player lock (Checkpoints.tla)
-    const r = await withPlayerWriteLock(me, async (tx) => {
-      if (auto) {
-        const total = await checkpointUse(me, tx);
-        // counts the slot it replaces too: stricter than the save path's copy
-        if (!autoSlotFits(total.bytes, 0, bytes.byteLength)) fail(413, 'your checkpoints are full: delete some first');
-      } else await checkRoom(me, bytes.byteLength, tx);
-      return tx.query<{ id: string }>(
-        `INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, from_name, location, nx, ny, sand, bytes, items, objects, created_at, origin_beach_id)
-         VALUES ($1, $2, $3, $14, 'beach', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $4)
-         ON CONFLICT (from_beach) WHERE kind = 'auto' DO UPDATE SET
-           name = EXCLUDED.name, from_name = EXCLUDED.from_name, location = EXCLUDED.location, nx = EXCLUDED.nx, ny = EXCLUDED.ny,
-           sand = EXCLUDED.sand, bytes = EXCLUDED.bytes, items = EXCLUDED.items, objects = EXCLUDED.objects, created_at = EXCLUDED.created_at,
-           origin_beach_id = EXCLUDED.origin_beach_id
-         RETURNING id`,
-        [
-          crypto.randomUUID(),
-          me,
-          label,
-          beachId,
-          rows[0].name,
-          rows[0].location,
-          rows[0].nx,
-          rows[0].ny,
-          bytes,
-          bytes.byteLength,
-          JSON.stringify(info.items),
-          info.objects,
-          clock(),
-          auto ? 'auto' : 'named',
-        ],
+    // the room check and the write together, under the player lock
+    // (beaches.putCheckpoint, Checkpoints.tla); an unreadable save
+    // maps to 400 as inspect() did.
+    let out;
+    try {
+      out = await store.beaches.putCheckpoint(
+        { now: clock() },
+        {
+          source: 'beach', id: crypto.randomUUID(), userId: me, beachId,
+          name: label, auto: !!auto, allowanceNow: Date.now(),
+        },
       );
-    });
-    return c.json({ checkpoint: checkpointJson((await myCheckpoint(c, r[0].id)) as CheckpointRow) }, 201);
+    } catch (e) {
+      if (e instanceof BadBlob) return fail(400, `not a saved beach (${e.message})`);
+      throw e;
+    }
+    checkpointStored(out);
+    const stored = out as { status: 'stored'; id: string };
+    const { sand: _sand, ...checkpoint } = await myCheckpoint(c, stored.id);
+    return c.json({ checkpoint }, 201);
   });
 
   // import: a beach made elsewhere (a beach file, encoded by the app)
@@ -2557,20 +2370,22 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (info.ny < info.nx) fail(400, 'not a saved beach (the grid must be square)');
     if (!makeLimiter(me)) fail(429, 'too many checkpoints at once: try again later');
     const id = crypto.randomUUID();
-    await withPlayerWriteLock(me, async (tx) => {
-      await checkRoom(me, bytes.byteLength, tx);
-      await tx.query(
-        `INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, from_name, location, nx, ny, sand, bytes, items, objects, created_at)
-         VALUES ($1, $2, $3, 'named', 'import', NULL, '', NULLIF($4, ''), $5, $6, $7, $8, $9, $10, $11)`,
-        [id, me, label, location, info.nx, info.ny, bytes, bytes.byteLength, JSON.stringify(info.items), info.objects, clock()],
-      );
-    });
-    return c.json({ checkpoint: checkpointJson((await myCheckpoint(c, id)) as CheckpointRow) }, 201);
+    const out = await store.beaches.putCheckpoint(
+      { now: clock() },
+      {
+        source: 'import', id, userId: me, name: label, location,
+        nx: info.nx, ny: info.ny, sand: bytes, items: info.items,
+        objects: info.objects, allowanceNow: Date.now(),
+      },
+    );
+    checkpointStored(out);
+    const { sand: _sand, ...checkpoint } = await myCheckpoint(c, id);
+    return c.json({ checkpoint }, 201);
   });
 
   app.get('/checkpoints/:id/sand', requireUser, async (c) => {
     const r = await myCheckpoint(c, c.req.param('id'));
-    return new Response(toBytes(r.sand) as BodyInit, {
+    return new Response(r.sand as BodyInit, {
       headers: {
         'Content-Type': 'application/octet-stream',
         'Cache-Control': 'no-store',
@@ -2582,15 +2397,17 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   });
 
   app.patch('/checkpoints/:id', requireUser, async (c) => {
+    const me = c.get('user').id;
     const r = await myCheckpoint(c, c.req.param('id'));
     const { name } = await body<{ name?: string }>(c);
-    await db.query('UPDATE checkpoints SET name = $1 WHERE id = $2', [checkpointName(name), r.id]);
-    return c.json({ checkpoint: checkpointJson((await myCheckpoint(c, r.id)) as CheckpointRow) });
+    await store.beaches.renameCheckpoint(sctx(), { userId: me, id: r.id, name: checkpointName(name) });
+    const { sand: _sand, ...checkpoint } = await myCheckpoint(c, r.id);
+    return c.json({ checkpoint });
   });
 
   app.delete('/checkpoints/:id', requireUser, async (c) => {
     const r = await myCheckpoint(c, c.req.param('id'));
-    await db.query('DELETE FROM checkpoints WHERE id = $1', [r.id]);
+    await store.beaches.deleteCheckpoint(sctx(), { userId: c.get('user').id, id: r.id });
     return c.body(null, 204);
   });
 
@@ -2599,7 +2416,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const me = c.get('user').id;
     const r = await myCheckpoint(c, c.req.param('id'));
     const target = await mine(c, c.req.query('beach'));
-    const fit = await fitOf(me, jsonMap(r.items), target);
+    const fit = await fitOf(me, r.items, target);
     return c.json({ ok: fit.short.length === 0, ...fit });
   });
 
@@ -2610,20 +2427,19 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // the upsert run in one transaction under the player lock, so two devices
   // saving different new names at the limit can't both get in. The design
   // is validated on the server, never trusted from the client.
-  const myCastleDesign = async (c: Context<Env>, id: string | undefined): Promise<CastleDesignRow> => {
+  // SQL behind BeechStore (beaches.castleDesigns/castleDesign/
+  // putCastleDesign/deleteCastleDesign, #330 wave 9a).
+  const myCastleDesign = async (c: Context<Env>, id: string | undefined) => {
     if (!id || !UUID_PATTERN.test(id)) fail(404, 'no such design');
-    const rows = await db.query<CastleDesignRow>('SELECT id, name, design, created_at, updated_at FROM castle_designs WHERE id = $1 AND owner_id = $2', [id, c.get('user').id]);
-    if (!rows[0]) fail(404, 'no such design');
-    return rows[0];
+    const row = await store.beaches.castleDesign(sctx(), { userId: c.get('user').id, id: id! });
+    if (!row) fail(404, 'no such design');
+    return row!;
   };
   const designLimiter = createRateLimiter(60, 3600000);
 
   app.get('/castle-designs', requireUser, async (c) => {
-    const rows = await db.query<CastleDesignRow>(
-      'SELECT id, name, design, created_at, updated_at FROM castle_designs WHERE owner_id = $1 ORDER BY updated_at DESC, name',
-      [c.get('user').id],
-    );
-    return c.json({ limit: CASTLE_DESIGNS_MAX, designs: rows.map(castleDesignJson) });
+    const designs = await store.beaches.castleDesigns(sctx(), { userId: c.get('user').id });
+    return c.json({ limit: CASTLE_DESIGNS_MAX, designs });
   });
 
   app.post('/castle-designs', requireUser, async (c) => {
@@ -2634,30 +2450,21 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const design = sanitizeCastleDesign(rawDesign);
     if (!design) fail(400, 'not a castle design');
     if (!designLimiter(me)) fail(429, 'too many designs saved at once: try again later');
-    const now = clock();
-    const saved = await withPlayerWriteLock(me, async (tx) => {
-      const existing = await tx.query<{ id: string }>('SELECT id FROM castle_designs WHERE owner_id = $1 AND name = $2', [me, name]);
-      if (!existing[0]) {
-        const count = Number((await tx.query<{ n: string }>('SELECT COUNT(*) AS n FROM castle_designs WHERE owner_id = $1', [me]))[0]?.n ?? 0);
-        if (count >= CASTLE_DESIGNS_MAX) fail(409, `you have ${CASTLE_DESIGNS_MAX} saved designs, the most you can keep: delete one first`);
-      }
-      const id = existing[0]?.id ?? crypto.randomUUID();
-      const rows = await tx.query<CastleDesignRow>(
-        `INSERT INTO castle_designs (id, owner_id, name, design, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)
-         ON CONFLICT (owner_id, name) DO UPDATE SET design = EXCLUDED.design, updated_at = EXCLUDED.updated_at
-         RETURNING id, name, design, created_at, updated_at`,
-        [id, me, name, design, now],
-      );
-      return { row: rows[0], created: !existing[0] };
-    });
-    return c.json({ design: castleDesignJson(saved.row), created: saved.created }, saved.created ? 201 : 200);
+    const saved = await store.beaches.putCastleDesign(
+      { now: clock() },
+      { id: crypto.randomUUID(), userId: me, name: name!, design: design!, max: CASTLE_DESIGNS_MAX },
+    );
+    if (saved.status === 'limit')
+      fail(409, `you have ${CASTLE_DESIGNS_MAX} saved designs, the most you can keep: delete one first`);
+    const stored = saved as { status: 'stored'; design: unknown; created: boolean };
+    return c.json({ design: stored.design, created: stored.created }, stored.created ? 201 : 200);
   });
 
-  app.get('/castle-designs/:id', requireUser, async (c) => c.json({ design: castleDesignJson(await myCastleDesign(c, c.req.param('id'))) }));
+  app.get('/castle-designs/:id', requireUser, async (c) => c.json({ design: await myCastleDesign(c, c.req.param('id')) }));
 
   app.delete('/castle-designs/:id', requireUser, async (c) => {
     const r = await myCastleDesign(c, c.req.param('id'));
-    await db.query('DELETE FROM castle_designs WHERE id = $1', [r.id]);
+    await store.beaches.deleteCastleDesign(sctx(), { userId: c.get('user').id, id: r.id });
     return c.body(null, 204);
   });
 
@@ -2910,15 +2717,18 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const info = inspect(bytes);
     const id = crypto.randomUUID();
     const label = (src.name || src.code).slice(0, CHECKPOINT_NAME_MAX);
-    await withPlayerWriteLock(me, async (tx) => {
-      await checkRoom(me, bytes.byteLength, tx);
-      await tx.query(
-        `INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, from_name, location, nx, ny, sand, bytes, items, objects, created_at)
-         VALUES ($1, $2, $3, 'named', 'copy', NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-        [id, me, label, `${src.owner_name?.trim() || 'Someone'} · ${src.code}`, src.location, info.nx, info.ny, bytes, bytes.byteLength, JSON.stringify(info.items), info.objects, clock()],
-      );
-    });
-    return c.json({ checkpoint: checkpointJson((await myCheckpoint(c, id)) as CheckpointRow) }, 201);
+    const out = await store.beaches.putCheckpoint(
+      { now: clock() },
+      {
+        source: 'copy', id, userId: me, name: label,
+        fromName: `${src.owner_name?.trim() || 'Someone'} · ${src.code}`,
+        location: src.location, nx: info.nx, ny: info.ny, sand: bytes,
+        items: info.items, objects: info.objects, allowanceNow: Date.now(),
+      },
+    );
+    checkpointStored(out);
+    const { sand: _sand, ...checkpoint } = await myCheckpoint(c, id);
+    return c.json({ checkpoint }, 201);
   });
 
   // ---------------------------------------------------------------- the shop
@@ -3854,102 +3664,35 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // Each step is done once: the row and its gift go in one statement, so a
   // retry or a second device can't double a gift. Steps the server can see
   // for itself (a claw go, a star, a friend who joined) are checked here.
-  /** the steps that count toward the bonus and settling in (not `invite`, not `notify`, not `discord`, not the bonus marker) */
-  const COUNTED = `step NOT IN ('invite', 'discord', 'notify', 'bonus')`;
-  const serverCheck: Record<string, (user: string) => Promise<boolean>> = {
-    claw: async (u) => (await db.query(`SELECT 1 FROM pulls WHERE user_id = $1 AND pool = 'daily' LIMIT 1`, [u])).length > 0,
-    vending: async (u) => (await db.query(`SELECT 1 FROM pulls WHERE user_id = $1 AND pool = 'vending' LIMIT 1`, [u])).length > 0,
-    checkpoint: async (u) => (await db.query(`SELECT 1 FROM checkpoints WHERE owner_id = $1 AND kind = 'named' AND source IN ('beach', 'import') LIMIT 1`, [u])).length > 0,
-    star: async (u) => (await db.query('SELECT 1 FROM star_first WHERE user_id = $1 LIMIT 1', [u])).length > 0,
-    invite: async (u) => (await db.query('SELECT 1 FROM referrals WHERE inviter_id = $1 LIMIT 1', [u])).length > 0,
-  };
-  /** one reward row */
-  const REWARD_ROW = `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at)`;
-
-  /**
-   * If `invitee` came through an invite before the beech-buck bonus (a legacy
-   * referral, bonus_bucks NULL) and has now done enough of the guide, mark
-   * them settled in and give their inviter the next rung of the old ladder.
-   * The rank is unique per inviter: two friends settling at the same moment
-   * can't take the same rung (the loser's statement fails and it retries).
-   */
-  const settle = async (invitee: string): Promise<void> => {
-    const r = (
-      await db.query<{ inviter_id: string; n: string }>(
-        `SELECT inviter_id, (SELECT COUNT(*) FROM guide_steps WHERE user_id = $1 AND ${COUNTED}) AS n
-           FROM referrals WHERE invitee_id = $1 AND qualified_at IS NULL AND bonus_bucks IS NULL`,
-        [invitee],
-      )
-    )[0];
-    if (!r || Number(r.n) < SETTLE_STEPS) return;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const top = await db.query<{ m: number | null }>('SELECT MAX(reward_rank) AS m FROM referrals WHERE inviter_id = $1', [r.inviter_id]);
-      const rank = Number(top[0]?.m ?? 0) + 1;
-      const item = ladderReward(rank);
-      try {
-        await db.query(
-          `WITH q AS (
-             UPDATE referrals SET qualified_at = $2, reward_rank = $3, reward_item = $4
-              WHERE invitee_id = $1 AND qualified_at IS NULL AND bonus_bucks IS NULL
-             RETURNING inviter_id
-           ), g AS (
-             ${REWARD_ROW} SELECT inviter_id, $4, 1, 'reward', $2 FROM q WHERE $4::text IS NOT NULL ${LOT_UPSERT} RETURNING 1
-           ), told AS (
-             INSERT INTO inbox (user_id, kind, actor_id, item_id, created_at) SELECT inviter_id, 'invite_settled', $1, $4, $2 FROM q RETURNING 1
-           )
-           SELECT (SELECT COUNT(*) FROM q) AS n`,
-          [invitee, clock(), rank, item],
-        );
-        return;
-      } catch (e) {
-        if ((e as { code?: string }).code !== '23505') throw e; // someone else took that rank: try the next
-      }
-    }
-  };
-
+  // SQL behind BeechStore (economy.guideDone/guideProbe/guideStep/
+  // settleReferral, #330 wave 9a): the step+gift and bonus+gift
+  // statements, the server checks, and the legacy settle.
   app.get('/guide', requireUser, async (c) => {
-    const rows = await db.query<{ step: string; done_at: string }>(
-      'SELECT step, done_at FROM guide_steps WHERE user_id = $1 ORDER BY done_at',
-      [c.get('user').id],
-    );
-    return c.json({ done: rows.map((r) => ({ step: r.step, at: Number(r.done_at) })) });
+    const done = await store.economy.guideDone(sctx(), { userId: c.get('user').id });
+    return c.json({ done });
   });
 
   app.post('/guide/:step', requireUser, async (c) => {
     const step = guideStep(c.req.param('step') ?? '');
     if (!step) fail(400, 'no such step in the guide');
     const me = c.get('user').id;
-    if (step!.serverChecked && !(await serverCheck[step!.id](me))) fail(409, 'not yet');
     const now = clock();
-    const rows = await db.query<{ n: string }>(
-      `WITH s AS (
-         INSERT INTO guide_steps (user_id, step, done_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING step
-       ), g AS (
-         ${REWARD_ROW} SELECT $1, $4, 1, 'reward', $3 FROM s WHERE $4::text IS NOT NULL ${LOT_UPSERT} RETURNING 1
-       )
-       SELECT (SELECT COUNT(*) FROM s) AS n`,
-      [me, step!.id, now, step!.gift],
-    );
-    const fresh = Number(rows[0].n) > 0;
-    let bonus: string | null = null;
-    if (fresh && step!.id !== 'invite') {
-      // every counted step done: the bonus, once (its own marker row)
-      const b = await db.query<{ n: string }>(
-        `WITH have AS (
-           SELECT COUNT(*) AS n FROM guide_steps WHERE user_id = $1 AND ${COUNTED}
-         ), b AS (
-           INSERT INTO guide_steps (user_id, step, done_at) SELECT $1, 'bonus', $2 FROM have WHERE n >= $3
-           ON CONFLICT DO NOTHING RETURNING 1
-         ), g AS (
-           ${REWARD_ROW} SELECT $1, $4, 1, 'reward', $2 FROM b ${LOT_UPSERT} RETURNING 1
-         )
-         SELECT (SELECT COUNT(*) FROM b) AS n`,
-        [me, now, BONUS_STEPS.length, GUIDE_BONUS],
+    if (step!.serverChecked) {
+      const ok = await store.economy.guideProbe(
+        { now },
+        { userId: me, probe: step!.id as 'claw' | 'vending' | 'checkpoint' | 'star' | 'invite' },
       );
-      if (Number(b[0].n) > 0) bonus = GUIDE_BONUS;
-      await settle(me);
+      if (!ok) fail(409, 'not yet');
     }
-    return c.json({ step: step!.id, new: fresh, gift: fresh ? step!.gift : null, bonus });
+    const out = await store.economy.guideStep(
+      { now },
+      { userId: me, step: step!.id, gift: step!.gift, bonusGift: GUIDE_BONUS, bonusSteps: BONUS_STEPS.length },
+    );
+    // a legacy referral settles after the bonus check, as before
+    if (out.isNew && step!.id !== 'invite') {
+      await store.economy.settleReferral({ now }, { inviteeId: me, settleSteps: SETTLE_STEPS });
+    }
+    return c.json({ step: step!.id, new: out.isNew, gift: out.gift, bonus: out.bonus });
   });
 
   // ---------------------------------------------------------------- invites
@@ -3978,59 +3721,25 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (!them) fail(404, 'no beach has that code');
     if (them!.owner_id === me) fail(400, "that's your own invite");
     const now = clock();
-    const created = Number((await db.query<{ created_at: string }>('SELECT created_at FROM users WHERE id = $1', [me]))[0]?.created_at ?? 0);
-    if (now - created > CLAIM_WINDOW_MS) fail(409, 'invites are for new players');
-    const bonus = INVITE_BONUS * BUCK;
-    let claimed: { rank: number | null } | null = null;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        claimed = await db.withTransaction(async (tx) => {
-          const [r] = await tx.query<{ reward_rank: number | null }>(
-            `INSERT INTO referrals (invitee_id, inviter_id, code, created_at, reward_rank, bonus_bucks)
-             SELECT $1, $2, $3, $4, CASE WHEN m < $5 THEN m + 1 END, $6
-               FROM (SELECT COALESCE(MAX(reward_rank), 0) AS m FROM referrals WHERE inviter_id = $2) top
-             ON CONFLICT (invitee_id) DO NOTHING RETURNING reward_rank`,
-            [me, them!.owner_id, them!.code, now, REWARD_CAP, INVITE_BONUS],
-          );
-          if (!r) return null;
-          // credit in user-id order so two players claiming each other's invite at once can't deadlock
-          const credits: [string, string][] = [[me, `invited_by:${them!.owner_id}`]];
-          if (r.reward_rank !== null) credits.push([them!.owner_id, `invited:${me}`]);
-          credits.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-          for (const [uid, ref] of credits) await createPgStore(tx).money.credit({ now }, { userId: uid, cents: bonus, kind: 'invite_bonus', ref });
-          // the inviter's guide (a friend joined) and inbox
-          await tx.query(`INSERT INTO guide_steps (user_id, step, done_at) VALUES ($1, 'invite', $2) ON CONFLICT DO NOTHING`, [them!.owner_id, now]);
-          await tx.query(`INSERT INTO inbox (user_id, kind, actor_id, created_at) VALUES ($1, 'invite_joined', $2, $3)`, [them!.owner_id, me, now]);
-          return { rank: r.reward_rank === null ? null : Number(r.reward_rank) };
-        });
-        break;
-      } catch (e) {
-        // another friend took that rank at the same moment: try the next
-        if ((e as { code?: string }).code !== '23505' || attempt >= 4) throw e;
-      }
-    }
-    if (!claimed) fail(409, 'you already joined through an invite');
-    return c.json({ inviter: { name: them!.name?.trim() || 'Someone', code: them!.code }, bucks: INVITE_BONUS, inviterRewarded: claimed!.rank !== null });
+    // economy.claimReferral (#330 wave 9a): window check, referral +
+    // rank, both bonuses, inviter guide/inbox, rank-race retry.
+    const claimed = await store.economy.claimReferral(
+      { now },
+      {
+        inviteeId: me, inviterId: them!.owner_id, code: them!.code,
+        bonusBucks: INVITE_BONUS, bonusCents: INVITE_BONUS * BUCK,
+        cap: REWARD_CAP, claimWindowMs: CLAIM_WINDOW_MS,
+      },
+    );
+    if (claimed.status === 'too-old') fail(409, 'invites are for new players');
+    if (claimed.status === 'already') fail(409, 'you already joined through an invite');
+    const rank = (claimed as { status: 'claimed'; rank: number | null }).rank;
+    return c.json({ inviter: { name: them!.name?.trim() || 'Someone', code: them!.code }, bucks: INVITE_BONUS, inviterRewarded: rank !== null });
   });
 
   /** Your invites: your link's code, who joined, and what each one earned you. */
   const referralsOf = async (me: string) => {
-    const code = (await db.query<{ code: string }>('SELECT code FROM beach WHERE id = $1', [await homeOf(me)]))[0]?.code ?? '';
-    const rows = await db.query<{ name: string; qualified_at: string | null; reward_item: string | null; reward_rank: number | null; bonus_bucks: number | null; created_at: string }>(
-      `SELECT u.name, r.qualified_at, r.reward_item, r.reward_rank, r.bonus_bucks, r.created_at
-         FROM referrals r JOIN users u ON u.id = r.invitee_id
-        WHERE r.inviter_id = $1 ORDER BY r.created_at`,
-      [me],
-    );
-    const friends = rows.map((r) => ({
-      name: r.name?.trim() || 'Someone',
-      joinedAt: Number(r.created_at),
-      settled: r.qualified_at !== null,
-      /** an old ladder reward (before the beech-buck bonus) */
-      reward: r.reward_item,
-      /** beech bucks this friend earned you (0 past the cap, or a legacy referral) */
-      bucks: r.bonus_bucks !== null && r.reward_rank !== null ? Number(r.bonus_bucks) : 0,
-    }));
+    const { code, friends } = await store.economy.referrals(sctx(), { userId: me, homeBeachId: await homeOf(me) });
     return {
       code,
       joined: friends.length,
@@ -4060,10 +3769,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const m = /^Bearer\s+(\S+)$/.exec(c.req.header('Authorization') ?? '');
     if (!m) fail(401, 'Connect your Beech account.');
     const now = (cfg.now ?? Date.now)();
-    const [row] = await db.query<User>(
-      `SELECT u.id, u.name FROM item_submission_sessions i JOIN sessions s ON s.token_hash = i.session_hash
-         JOIN users u ON u.id = s.user_id WHERE i.token_hash = $1 AND i.expires_at > $2 AND s.expires_at > $2`,
-      [await hashToken(m![1]), now],
+    const row = await store.catalog.submissionSessionUser(
+      { now },
+      { tokenHash: await hashToken(m![1]) },
     );
     if (!row) fail(401, 'Connect your Beech account again.');
     c.set('user', { id: row!.id, name: row!.name });

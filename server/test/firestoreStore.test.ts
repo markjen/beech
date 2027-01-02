@@ -2085,5 +2085,126 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
     expect([...fake.docs.keys()].filter((p) => p.includes('creditLedger'))).toEqual([]);
     const audit = await store.admin.listAudit(ctx);
     expect(audit.some((a) => a.action === 'user.ledger_adjustment' && a.target_id === 'u1')).toBe(true);
+describe('Firestore wave 9a gameplay', () => {
+  const gctx = { now: Date.UTC(2023, 10, 14, 17) };
+  const U = '11111111-1111-4111-8111-111111111111';
+  const B = '22222222-2222-4222-8222-222222222222';
+
+  function seededGameplay() {
+    const fake = new FakeFirestore();
+    fake.docs.set(`users/${U}`, { name: 'Uma' });
+    fake.docs.set(`beaches/${B}`, { beach_name: 'Mine Now', stars: 3 });
+    fake.docs.set(`users/${U}/checkpoints/cp1`, {
+      id: 'cp1', name: 'First', kind: 'named', source: 'beach',
+      fromBeachId: B, originBeachId: B, fromName: 'Mine Then',
+      location: 'cove', nx: 16, ny: 16, bytes: 100, items: {}, objects: 0,
+      createdAt: gctx.now - 1000,
+    });
+    fake.docs.set(`users/${U}/checkpoints/cp2`, {
+      id: 'cp2', name: 'Auto', kind: 'auto', source: 'beach',
+      fromBeachId: B, originBeachId: B, fromName: 'Mine Then',
+      location: 'cove', nx: 16, ny: 16, bytes: 50, items: {}, objects: 0,
+      createdAt: gctx.now,
+    });
+    fake.docs.set(`checkpointSlots/${B}_auto`, { owner: 'cp2', ownerId: U, createdAt: gctx.now });
+    return { fake, store: createFirestoreStore(fake as unknown as Firestore) };
+  }
+
+  it('checkpoints metadata/use/rename/delete slot sentinel/lastAuto/stars', async () => {
+    const { fake, store } = seededGameplay();
+    const list = await store.beaches.checkpoints(gctx, { userId: U });
+    expect(list.map((c) => c.name)).toEqual(['Auto', 'First']);
+    expect(list[1].fromBeach).toEqual({ id: B, name: 'Mine Now' });
+    expect(await store.beaches.checkpointUse(gctx, { userId: U })).toEqual({ named: 1, bytes: 150 });
+    expect(await store.beaches.lastAutoCheckpointAt(gctx, { beachId: B })).toBe(gctx.now);
+    expect(await store.beaches.stars(gctx, { beachId: B })).toBe(3);
+    await store.beaches.renameCheckpoint(gctx, { userId: U, id: 'cp1', name: 'Renamed' });
+    expect(fake.docs.get(`users/${U}/checkpoints/cp1`)?.name).toBe('Renamed');
+    await store.beaches.deleteCheckpoint(gctx, { userId: U, id: 'cp2' });
+    expect(fake.docs.has(`users/${U}/checkpoints/cp2`)).toBe(false);
+    expect(fake.docs.has(`checkpointSlots/${B}_auto`)).toBe(false);
+    expect(await store.beaches.lastAutoCheckpointAt(gctx, { beachId: B })).toBeNull();
   });
+
+  it('castle designs put/list/get/delete/limit', async () => {
+    const { store } = seededGameplay();
+    const a = await store.beaches.putCastleDesign(gctx, {
+      id: 'design-1', userId: U, name: 'Keep', design: '{"v":1}', max: 1,
+    });
+    expect(a).toMatchObject({ status: 'stored', created: true });
+    const b = await store.beaches.putCastleDesign(
+      { now: gctx.now + 5 },
+      { id: 'design-2', userId: U, name: 'Keep', design: '{"v":2}', max: 1 },
+    );
+    expect(b).toMatchObject({ status: 'stored', created: false });
+    if (b.status === 'stored') {
+      expect(b.design.id).toBe('design-1');
+      expect(b.design.design).toEqual({ v: 2 });
+    }
+    expect((await store.beaches.putCastleDesign(gctx, {
+      id: 'design-3', userId: U, name: 'Other', design: '{"v":1}', max: 1,
+    })).status).toBe('limit');
+    const list = await store.beaches.castleDesigns(gctx, { userId: U });
+    expect(list).toHaveLength(1);
+    expect((await store.beaches.castleDesign(gctx, { userId: U, id: 'design-1' }))?.name).toBe('Keep');
+    await store.beaches.deleteCastleDesign(gctx, { userId: U, id: 'design-1' });
+    expect(await store.beaches.castleDesigns(gctx, { userId: U })).toEqual([]);
+  });
+
+  it('pull state/history, unique claim/release, dig, guide reads, referrals', async () => {
+    const { fake, store } = seededGameplay();
+    const hist = await store.economy.pullHistory(gctx, { userId: U, pool: 'daily', starterItem: 'beach' });
+    expect(hist).toEqual({ count: 0, firstAt: null, gotBeachStarter: false });
+    expect(await store.economy.pullState(gctx, { userId: U })).toEqual({ daily: { at: 0, count: 0 } });
+    fake.docs.set('uniqueItems/w9-unique', { ownerId: null, foundBy: null, foundAt: null });
+    expect(await store.economy.claimUnique(gctx, { userId: U, item: 'w9-unique' })).toBe(true);
+    expect(await store.economy.claimUnique(gctx, { userId: U, item: 'w9-unique' })).toBe(false);
+    await store.economy.releaseUnique(gctx, { userId: U, item: 'w9-unique' });
+    expect(fake.docs.get('uniqueItems/w9-unique')?.ownerId).toBeNull();
+    // dig bank + finds
+    expect(await store.economy.digState(gctx, { userId: U })).toBeNull();
+    const meter = await store.economy.bankDig(gctx, {
+      userId: U, day: '2023-11-14', dugM: 3, rateMPerS: 0.5,
+    });
+    expect(meter).toBe(3);
+    fake.docs.set(`users/${U}/pulls/dig1`, {
+      pool: 'dig', day: '2023-11-14', itemId: 'shell', rarity: 'common', createdAt: gctx.now,
+    });
+    const finds = await store.economy.digFinds(gctx, { userId: U });
+    expect(finds.counts).toEqual([{ item: 'shell', count: 1 }]);
+    // guide reads/probes
+    fake.docs.set(`users/${U}/guideSteps/claw`, { doneAt: gctx.now });
+    expect(await store.economy.guideDone(gctx, { userId: U })).toEqual([{ step: 'claw', at: gctx.now }]);
+    expect(await store.economy.guideProbe(gctx, { userId: U, probe: 'checkpoint' })).toBe(true);
+    expect(await store.economy.guideProbe(gctx, { userId: U, probe: 'invite' })).toBe(false);
+    // referrals list
+    const friend = '33333333-3333-4333-8333-333333333333';
+    fake.docs.set(`users/${friend}`, { name: 'Friend' });
+    fake.docs.set(`referrals/${friend}`, {
+      inviterId: U, code: 'ABC123', createdAt: gctx.now,
+      qualifiedAt: null, rewardRank: 1, rewardItem: null, bonusBucks: 50,
+    });
+    fake.docs.set(`beaches/${B}`, { beach_name: 'Mine', code: 'ABC123', stars: 3 });
+    const refs = await store.economy.referrals(gctx, { userId: U, homeBeachId: B });
+    expect(refs.code).toBe('ABC123');
+    expect(refs.friends).toHaveLength(1);
+    expect(refs.friends[0].bucks).toBe(50);
+  });
+
+  it('submission sessions issue/user/expiry', async () => {
+    const { fake, store } = seededGameplay();
+    fake.docs.set('sessions/sess1', { userId: U, expiresAt: gctx.now + 3_600_000 });
+    expect(await store.catalog.issueSubmissionSession(gctx, {
+      tokenHash: 'tok1', sessionHash: 'sess1', ttlMs: 3_600_000,
+    })).toBe(true);
+    expect(await store.catalog.submissionSessionUser(gctx, { tokenHash: 'tok1' }))
+      .toEqual({ id: U, name: 'Uma' });
+    expect(await store.catalog.issueSubmissionSession(gctx, {
+      tokenHash: 'tok2', sessionHash: 'nope', ttlMs: 3_600_000,
+    })).toBe(false);
+    expect(await store.catalog.submissionSessionUser(
+      { now: gctx.now + 7_200_000 },
+      { tokenHash: 'tok1' },
+    )).toBeNull();
+    expect(fake.docs.has('itemSubmissionSessions/tok1')).toBe(true);  });
 });

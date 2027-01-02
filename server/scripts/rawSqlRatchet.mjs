@@ -54,13 +54,18 @@
 // prefs x5, liveBeach x9, shoreSite x12, shareMeta x1, guide x1): 226.
 // Wave 8 (admin remainder + ledger) extracted 47 (adminApp.ts 46 +
 // ledger.ts 1): 179.
+// Wave 9a (app gameplay part 1) extracted 61 (checkpoints incl.
+// auto-save/copy, castle designs, pulls + paid pulls, dig finds/pane,
+// guide + referrals, shore-account auth, itemSubmissions sessions):
+// 118. Remaining: accountMerge saga, app remainder
+// (copy/neighbors/pier/dev/story/search), migrations runner.
 // When extraction PRs lower the count, lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 179;
+export const BASELINE = 118;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 

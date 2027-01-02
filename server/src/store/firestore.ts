@@ -239,6 +239,13 @@
 //   where active == true (owner self-star subtracted in app; index
 //   CG starFirst(active, at)); uniqueItems.ownerId explicit null
 //   when unowned or the guide finder query misses the doc.
+// - Wave 9a gameplay part 1 (firestoreGameplay.ts header has the
+//   full shapes): checkpoint metadata + checkpointSlots sentinel
+//   { owner, ownerId, createdAt }, castleDesigns/{hash(name)},
+//   pullState/{pool}, pulls log, private/digState, guideSteps/{step},
+//   referrals/{inviteeId}, itemSubmissionSessions/{tokenHash}.
+//   Indexes: pulls(pool, createdAt desc), referrals(inviterId,
+//   createdAt), itemSubmissionSessions(expiresAt) for the sweep.
 // - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
 //   written in the same transaction as the balance/ledger mutation when
 //   the caller supplies ctx.requestId, bound to actor + operation +
@@ -263,6 +270,7 @@ import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { firestorePayments } from './firestorePayments.js';
 import { firestorePets } from './firestorePets.js';
+import { firestoreGameplay } from './firestoreGameplay.js';
 import { firestorePush } from './firestorePush.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
@@ -783,6 +791,8 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     });
   };
 
+  const gameplay = firestoreGameplay(db, { runTx, get, queryGet, userRef, beachRef, validId, sha256 });
+
   const store: BeechStore = {
     accounts: {
       ...stubArea('accounts', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
@@ -1135,6 +1145,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } as BeechStore['accounts'],
     beaches: {
       ...stubArea('beaches', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...gameplay.beaches,
       // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads
       // in ONE read-only transaction (or the ambient tx), so a rename/
       // re-code between the reads cannot pair a stale sentinel with a
@@ -1771,6 +1782,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } as BeechStore['beaches'],
     economy: {
       ...stubArea('economy', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...gameplay.economy,
       // Bag lots oldest first; unique-item provenance point-read and
       // joined in (PG's LEFT JOIN). Expired/zero lots drop out.
       inventory: async (ctx, { userId }) => {
@@ -2401,6 +2413,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
 
     catalog: {
       ...stubArea('catalog', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...gameplay.catalog,
       listComments: async (_ctx: CommandContext, { itemId }: { itemId: string }) => {
         if (!validId(itemId)) return [];
         // PG's JOIN drops deleted-author comments before LIMIT 100, so

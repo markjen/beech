@@ -12,11 +12,6 @@ export type Area = (typeof AREAS)[number];
 export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'accounts.planMerge', 'accounts.executeMerge',
   'accounts.deleteAccount',
-  'beaches.checkpoints', 'beaches.putCheckpoint', 'beaches.castleDesigns',
-  'beaches.putCastleDesign',
-  'economy.claimPull', 'economy.claimPaidPull',
-  'economy.recordDigFind',
-  'economy.guideStep', 'economy.claimReferral',
 ];
 
 /** Implemented on Postgres (call sites migrated) but not yet on Firestore,
@@ -141,7 +136,24 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'admin.listReports',
   'admin.resolveReport',
   'money.ledger',
-];
+  // Wave 9a app gameplay part 1: checkpoints/castle/pull+dig state/
+  // guide reads/unique claim/submission sessions landed on Firestore
+  // shapes (firestoreGameplay.ts). What waits: checkpoint sand bytes
+  // belong in GCS (registry blobColumns) beside the metadata doc,
+  // and putCheckpoint's room check needs the byte-accounting counter
+  // maintained with it; pull/dig/guide/settle grants write inventory
+  // lots, whose grant shape lands with gift/trade/buy (above);
+  // referral claim composes referralRanks sentinel + money credit +
+  // guide step + inbox sequence in one tx and lands with that
+  // composition proven.
+  'beaches.checkpoint',
+  'beaches.putCheckpoint',
+  'economy.claimPull',
+  'economy.claimPaidPull',
+  'economy.claimDigFind',
+  'economy.guideStep',
+  'economy.settleReferral',
+  'economy.claimReferral',];
 
 export type AnyFn = (...args: never[]) => Promise<never>;
 

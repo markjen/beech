@@ -3,7 +3,6 @@ import { createMiddleware } from 'hono/factory';
 import { HTTPException } from 'hono/http-exception';
 
 import { hashToken, newSessionToken } from './auth.js';
-import type { Db } from './db.js';
 import type { BeechStore } from './store/store.js';
 import { productById } from './products.js';
 import { badSubmission, readAsset, readPreview, UPLOAD_LIMIT } from './submissionAssets.js';
@@ -107,28 +106,26 @@ export async function createItemSubmission(store: BeechStore, userId: string, fo
   return id;
 }
 
-export async function issueSubmissionSession(db: Db, sessionHash: string, now: number) {
+export async function issueSubmissionSession(store: BeechStore, sessionHash: string, now: number) {
   const token = newSessionToken();
-  await db.query('DELETE FROM item_submission_sessions WHERE expires_at <= $1', [now]);
-  const issued = await db.query(
-    `INSERT INTO item_submission_sessions (token_hash, session_hash, expires_at)
-     SELECT $1, token_hash, LEAST(expires_at, $3) FROM sessions WHERE token_hash = $2 AND expires_at > $4
-     RETURNING 1`,
-    [await hashToken(token), sessionHash, now + 3600000, now],
+  // SQL behind BeechStore (catalog.issueSubmissionSession, #330 wave 9a);
+  // token minting/hashing stays here (purity contract).
+  const issued = await store.catalog.issueSubmissionSession(
+    { now },
+    { tokenHash: await hashToken(token), sessionHash, ttlMs: 3600000 },
   );
-  if (!issued.length) throw new HTTPException(401, { message: 'Connect your Beech account again.' });
+  if (!issued) throw new HTTPException(401, { message: 'Connect your Beech account again.' });
   return token;
 }
 
-export const requireSubmissionSession = (db: Db, now: () => number) => createMiddleware<{ Variables: { submitter: { id: string; name: string } } }>(
+export const requireSubmissionSession = (store: BeechStore, now: () => number) => createMiddleware<{ Variables: { submitter: { id: string; name: string } } }>(
   async (c, next) => {
     c.header('Cache-Control', 'no-store');
     const token = /^Bearer (\S+)$/.exec(c.req.header('Authorization') ?? '')?.[1] ?? '';
     if (!TOKEN_PATTERN.test(token)) return c.json({ error: 'Connect your Beech account.' }, 401);
-    const [submitter] = await db.query<{ id: string; name: string }>(
-      `SELECT u.id, u.name FROM item_submission_sessions i JOIN sessions s ON s.token_hash = i.session_hash
-       JOIN users u ON u.id = s.user_id WHERE i.token_hash = $1 AND i.expires_at > $2 AND s.expires_at > $2`,
-      [await hashToken(token), now()],
+    const submitter = await store.catalog.submissionSessionUser(
+      { now: now() },
+      { tokenHash: await hashToken(token) },
     );
     if (!submitter) return c.json({ error: 'Connect your Beech account again.' }, 401);
     c.set('submitter', submitter);

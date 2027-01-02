@@ -769,7 +769,7 @@ ${
     return forwardToApi(c, `shore-auth/${m[1]}`);
   });
 
-  const submissionSession = requireSubmissionSession(db, now);
+  const submissionSession = requireSubmissionSession(store, now);
   const uploads = createRateLimiter(5);
   // votes and comments reuse the beechshore account connection from the
   // submission flow (submissionPage.ts): the same popup posts the same

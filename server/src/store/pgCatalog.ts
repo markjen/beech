@@ -14,7 +14,7 @@ const DAY = 86_400_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OFFER_FIELDS = 'id, submitter_user_id, product_id, item_id, approved_price_cents, for_sale, status';
 
-export function pgCatalog(db: Db): Catalog {
+export function pgCatalog(db: Db): Omit<Catalog, 'issueSubmissionSession' | 'submissionSessionUser'> {
   return {
     // Verbatim from itemCatalog.listComments.
     listComments: async (_ctx, { itemId }) => {
