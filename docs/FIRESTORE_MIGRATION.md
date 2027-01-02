@@ -75,12 +75,12 @@ anyone moves hundreds of queries.
 
 ### 1.1 Codebase
 
-- **63 live application tables** (59 at research time; `push_claims` migration 58 §5.3, `command_receipts` migration 59 §3.1, `refund_obligations` migration 60 §5.2, `account_merges` migration 61 §5.1) (+ `schema_migrations` + dead `beaches_v1`,
+- **65 live application tables** (59 at research time; `push_claims` migration 58 §5.3, `command_receipts` migration 59 §3.1, `refund_obligations` migration 60 §5.2, `account_merges` migration 61 §5.1, `shadow_stream`/`shadow_commands` migration 62 §7.1) (+ `schema_migrations` + dead `beaches_v1`,
   renamed never dropped, still physically in prod — verify/archive/drop).
   `account_promo_codes` was dropped in migration 43; do not migrate it.
-  61 append-only migrations, `server/src/migrations.ts` (1,461 lines).
+  62 append-only migrations, `server/src/migrations.ts` (1,492 lines).
   Migrated-catalog counts (excluding `schema_migrations`/`beaches_v1`):
-  91 FKs, 70 CHECKs (89/65 at research time; +royalty units CHECK migration 57, +push_claims FK/state CHECK migration 58, +command_receipts FK migration 59, +refund_obligations component CHECK migration 60, +account_merges state/users merge_state CHECKs migration 61), **18 unique constraints + 7 unique indexes** (6 at
+  91 FKs, 72 CHECKs (89/65 at research time; +royalty units CHECK migration 57, +push_claims FK/state CHECK migration 58, +command_receipts FK migration 59, +refund_obligations component CHECK migration 60, +account_merges state/users merge_state CHECKs migration 61, +shadow counter/version CHECKs migration 62), **18 unique constraints + 7 unique indexes** (6 at
   research time; `inventory_lot` added by migration 56, §3.4),
   ~55 secondary indexes
   (~14 partial), 10 JSONB columns (always whole-read/write, never queried
@@ -824,6 +824,22 @@ Design:
   gift, worker death after target commit, source deletion during restart.
   Require one applied effect per command, no resurrected rows, and
   detection of a deliberately omitted update.
+
+**Mechanism landed dark** (`server/src/store/shadow.ts`, migration 62,
+`SHADOW_STREAM` defaults off, no serving path records yet):
+transactional counter locked first by participating commands
+(commit-order seq, abort consumes none), journal row in the primary
+transaction (canonical redacted inputs + result/effect/post-state
+digests), snapshot boundary = counter-lock drain + writer pause,
+applier with mutation + receipt (`shadowReceipts/{paddedSeq}`) +
+progress (`shadowMeta/stream`) in one target transaction, stop at
+missing/failed predecessor, version-matched compare with
+stale/skipped/incomparable counters. Acceptance tests in
+`server/test/shadowStream.test.ts` (41/42 incl. a real-Postgres
+two-connection variant in CI, two-user gift, worker death, source
+deletion, omitted update). Enablement still requires every writer
+participating, dispatch table coverage, and the §7.4 soak — none of
+that is claimed here.
 
 ### 7.2 Read-shadow
 

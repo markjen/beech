@@ -1445,6 +1445,37 @@ const MIGRATIONS: string[] = [
   ALTER TABLE users ADD COLUMN session_generation BIGINT NOT NULL DEFAULT 0;
   ALTER TABLE sessions ADD COLUMN session_generation BIGINT NOT NULL DEFAULT 0;
   `,
+  // 62: shadow command stream (docs/FIRESTORE_MIGRATION.md §7.1,
+  // ShadowReplay TLA, #330). DARK: SHADOW_STREAM defaults off and no
+  // serving path records yet. shadow_stream is the singleton
+  // transactional counter locked first by every participating command
+  // (commit-order sequence assignment; a sequence alone would let a
+  // stalled tx reserve 41 while 42 commits and a watermark skip it).
+  // boundary_seq/paused implement the snapshot boundary writer
+  // pause+drain. shadow_commands is the journal recorded inside the
+  // primary transaction (canonical redacted inputs + result/effect/
+  // post-state digests); no FKs — journal rows are history and must
+  // survive account deletion/merge like refund_obligations.
+  `
+  CREATE TABLE shadow_stream (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_seq BIGINT NOT NULL DEFAULT 0,
+    boundary_seq BIGINT,
+    paused BOOLEAN NOT NULL DEFAULT false
+  );
+  INSERT INTO shadow_stream (id) VALUES (1);
+  CREATE TABLE shadow_commands (
+    seq BIGINT PRIMARY KEY,
+    command TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    ctx JSONB NOT NULL,
+    args JSONB NOT NULL,
+    result_digest TEXT NOT NULL,
+    effect_digest TEXT NOT NULL,
+    post_state_digest TEXT,
+    created_at BIGINT NOT NULL
+  );
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

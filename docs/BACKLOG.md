@@ -168,6 +168,12 @@ The single list of what's left to do, for the owner and for agents.
   delete/system-message sagas, the Firestore merge saga steps
   (tracked gap in stubs.ts), plus an explicit `migrations.ts` ratchet
   exclusion (1).
+- [ ] **Shadow stream enablement** (mechanism landed dark, migration
+  62, `server/src/store/shadow.ts`): `SHADOW_STREAM` defaults off, no
+  serving path records. Before enablement: every writer participates
+  (counter lock first), dispatch-table coverage for journaled
+  commands, contention measurement of the serializing counter,
+  shadow worker with no provider credentials, §7.4 soak gates.
 - [ ] **Stage 2 gate remainder: unmodeled §6 saga invariants**
   (2027-01-02, PR #354 review): `AccountMergeSaga.tla` /
   `RefundSaga.tla` descope these explicitly in their headers and the
