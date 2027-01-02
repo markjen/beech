@@ -29,7 +29,7 @@ specs=()
 for a in "$@"; do
   if [ "$a" = "--bugs" ]; then bugs=true; else specs+=("$a"); fi
 done
-[ ${#specs[@]} -eq 0 ] && specs=(Snacks Pets Neighbors BeachEditing Piers BeachCopy SandBucks Push Invites InlandSections PromoBucks NoteSuspension SystemMessages MerchOrders Claw DigFinds ShopOrders Checkpoints Sandcastles FirestoreTx FirestoreSpend ShadowReplay)
+[ ${#specs[@]} -eq 0 ] && specs=(Snacks Pets Neighbors BeachEditing Piers BeachCopy SandBucks Push Invites InlandSections PromoBucks NoteSuspension SystemMessages MerchOrders Claw DigFinds ShopOrders Checkpoints Sandcastles FirestoreTx FirestoreSpend ShadowReplay EffectOutbox)
 
 meta="$(mktemp -d)"
 trap 'rm -rf "$meta"' EXIT
@@ -44,6 +44,14 @@ for spec in "${specs[@]}"; do
   out="$(run "$spec" "${spec}Fixed")"
   echo "$out"
   case "$out" in *"No error has been found"*) ;; *) status=1 ;; esac
+  # a spec may carry a second fixed-form cfg (e.g. EffectOutboxRetry:
+  # the other loss-vs-retry policy); it must pass too
+  if [ -f "${spec}Retry.cfg" ]; then
+    printf '%-22s ' "${spec}Retry"
+    out="$(run "$spec" "${spec}Retry")"
+    echo "$out"
+    case "$out" in *"No error has been found"*) ;; *) status=1 ;; esac
+  fi
   if $bugs; then
     enforce=false
     grep -q 'EXPECTED-VIOLATIONS' "$spec.cfg" && enforce=true
