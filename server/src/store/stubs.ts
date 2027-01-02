@@ -10,9 +10,7 @@ export type Area = (typeof AREAS)[number];
 
 /** Commands declared in store.ts but not yet implemented on any backend. */
 export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
-  'accounts.findByIdentity', 'accounts.createWithHomeBeach',
-  'accounts.startSession', 'accounts.endSession', 'accounts.attachIdentity',
-  'accounts.claimEditSession', 'accounts.planMerge', 'accounts.executeMerge',
+  'accounts.planMerge', 'accounts.executeMerge',
   'accounts.deleteAccount',
   'beaches.loadSand', 'beaches.saveSand', 'beaches.takeLease',
   'beaches.listMine',
@@ -40,9 +38,6 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
     with the reason each waits. Firestore stubs throw for these too; the
     list shrinks as their document shapes land (plan §4). */
 export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
-  // Session lookup is privacy-authoritative (§2.7) and stays PG-served
-  // until cutover; no sessions/{tokenHash} shape is committed yet.
-  'accounts.sessionUser',
   // Needs the maintained per-item counter shape (§4.6), not a scan of
   // vote docs; lands with the read-model counters.
   'readModels.voteCounts',

@@ -23,14 +23,18 @@
 // markRead, appendInbox, reportNote x2, block x2, unblock, listBlocks,
 // isBlocked): 512. Wave 3 (economy/money) extracted 25 (trade-in, gift,
 // credit-shop claim, credit/clawback, royalty award/reverse/lock,
-// /credit + gift-card balance): 487. When extraction PRs lower the count, lower BASELINE in
-// the same PR.
+// /credit + gift-card balance): 487. Wave 4 (accounts/auth) extracted 27
+// (sign-in find/create x2/rename/email/home/session/prune, Apple token
+// store, logout, profile update, edit claim x2 + heartbeat x2 +
+// requireEditToken, link issue x2/lookup/consume/profile/session, delete
+// Apple-token read, identities list, attach x2, attach email): 460. When
+// extraction PRs lower the count, lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 487;
+export const BASELINE = 460;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
