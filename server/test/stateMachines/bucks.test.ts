@@ -236,7 +236,7 @@ describe('beech bucks: one transition at a time', () => {
     expect(await units(w)).toEqual([10]);
     // short of bucks: refused, nothing changes
     const poor = await person();
-    expect((await s.post('/store/buy', poor.token, { basket: [{ product: 'item_lighthouse' }] })).status).toBe(402);
+    expect((await s.post('/store/buy', poor.token, { basket: [{ product: 'item_lighthouse' }], requestId: crypto.randomUUID() })).status).toBe(402);
   });
 });
 

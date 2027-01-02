@@ -275,7 +275,7 @@ describe('promo codes give bonus beech bucks, never a discount', () => {
     expect(await q.json()).toEqual({ product: 'beach_1', priceCents: 300, discountCents: 0, finalCents: 300, price: 30, final: 30 });
     expect((await req('/store/quote', json('POST', { productId: 'beach_1', promoCode: 'LAUNCH20' }), playerToken)).status).toBe(400);
     expect((await req('/store/credit-purchase', json('POST', { productId: 'beach_1', promoCode: 'LAUNCH20' }), playerToken)).status).toBe(400);
-    const buy = await req('/store/credit-purchase', json('POST', { productId: 'beach_1' }), playerToken);
+    const buy = await req('/store/credit-purchase', json('POST', { productId: 'beach_1', requestId: crypto.randomUUID() }), playerToken);
     expect(buy.status).toBe(200);
     const bought = (await buy.json()) as { paidCents: number; discountCents: number; creditCents: number };
     expect(bought).toMatchObject({ paidCents: 300, discountCents: 0, creditCents: 1000 - 300 });
@@ -285,7 +285,7 @@ describe('promo codes give bonus beech bucks, never a discount', () => {
 
   it('refuses a purchase the credit does not cover', async () => {
     const poor = await signInDev('player-broke');
-    const r = await req('/store/credit-purchase', json('POST', { productId: 'beach_1' }), poor);
+    const r = await req('/store/credit-purchase', json('POST', { productId: 'beach_1', requestId: crypto.randomUUID() }), poor);
     expect(r.status).toBe(402);
   });
 
@@ -360,8 +360,8 @@ describe('promo codes give bonus beech bucks, never a discount', () => {
     const card = (await issue.json()) as { code: string };
     expect((await req('/gift-cards/redeem', json('POST', { code: card.code }), racer)).status).toBe(200);
     const [r1, r2] = await Promise.all([
-      req('/store/credit-purchase', json('POST', { productId: 'beach_1' }), racer),
-      req('/store/credit-purchase', json('POST', { productId: 'beach_1' }), racer),
+      req('/store/credit-purchase', json('POST', { productId: 'beach_1', requestId: crypto.randomUUID() }), racer),
+      req('/store/credit-purchase', json('POST', { productId: 'beach_1', requestId: crypto.randomUUID() }), racer),
     ]);
     // Exactly one buy goes through; the loser is refused (402 if its
     // pre-check runs after the winner's debit, 409 if it reaches the
@@ -386,8 +386,8 @@ describe('promo codes give bonus beech bucks, never a discount', () => {
     const buyerA = await fund('player-race-two-a');
     const buyerB = await fund('player-race-two-b');
     const [r1, r2] = await Promise.all([
-      req('/store/credit-purchase', json('POST', { productId: 'beach_1' }), buyerA),
-      req('/store/credit-purchase', json('POST', { productId: 'beach_1' }), buyerB),
+      req('/store/credit-purchase', json('POST', { productId: 'beach_1', requestId: crypto.randomUUID() }), buyerA),
+      req('/store/credit-purchase', json('POST', { productId: 'beach_1', requestId: crypto.randomUUID() }), buyerB),
     ]);
     expect(r1.status).toBe(200);
     expect(r2.status).toBe(200);

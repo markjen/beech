@@ -1,5 +1,5 @@
 // Firestore BeechStore exemplars (plan §12 Stage 1, tracking issue #330):
-// beaches.byCode/byId (shore reads), money.balance, money.credit
+// beaches.byCode/byId (shore reads), money.balance, money.credit/clawBack
 // (debt-first credit + ledger), wave 2 beaches.unstar/listFavorites and
 // readModels.myVote, wave 3 comms (inbox/inboxSummary/markRead/
 // appendInbox/foldDay/block/unblock/listBlocks/isBlocked/reportNote)
@@ -373,9 +373,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return rows;
       },
     } as BeechStore['beaches'],
-    economy: stubArea('economy') as unknown as BeechStore['economy'],
+    economy: stubArea('economy', FIRESTORE_NOT_IMPLEMENTED_COMMANDS) as unknown as BeechStore['economy'],
     money: {
-      ...stubArea('money'),
+      ...stubArea('money', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       // Missing user -> {0, 0}: deliberate contract, see store.ts.
       balance: async (_ctx, { userId }) => {
         const doc = await get(userRef(userId));
@@ -446,6 +446,61 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           return await db.runTransaction(apply);
         } catch (e) {
           throw mapAborted(e, 'money.credit');
+        }
+      },
+      // Bucks back out: take what's there, remainder becomes debt, log
+      // the taken part — pgClawBack semantics. Write set: user doc + <=1
+      // ledger doc + <=1 receipt doc. Missing user: no writes (PG's
+      // statement matches no row), receipt included.
+      clawBack: async (ctx, { userId, cents, kind, ref }) => {
+        if (cents <= 0) return;
+        if (!Number.isInteger(cents)) {
+          throw new StoreError('conflict', `money.clawBack cents must be integer cents, got ${cents}`);
+        }
+        const payloadDigest = sha256(
+          JSON.stringify({ op: 'money.clawBack', actorId: ctx.actorId ?? null, userId, cents, kind, ref }),
+        );
+        const receiptRef = ctx.requestId
+          ? userRef(userId).collection('receipts').doc(sha256(ctx.requestId))
+          : null;
+        const ledgerRef = userRef(userId)
+          .collection('creditLedger')
+          .doc(logId(ctx.now, ctx.requestId ?? randomUUID()));
+        const apply = async (tx: Transaction): Promise<void> => {
+          const [userDoc, receiptDoc] = receiptRef
+            ? await tx.getAll(userRef(userId), receiptRef)
+            : [await tx.get(userRef(userId)), null];
+          if (receiptDoc?.exists) {
+            const r = receiptDoc.data() as { payloadDigest?: string };
+            if (r.payloadDigest !== payloadDigest) {
+              throw new StoreError('conflict', 'money.clawBack requestId replayed with a different payload');
+            }
+            return;
+          }
+          if (!userDoc.exists) return;
+          const d = userDoc.data() as UserMoney;
+          const creditCents = Number(d.creditCents ?? 0);
+          const debtCents = Number(d.debtCents ?? 0);
+          const taken = Math.min(creditCents, cents);
+          tx.update(userRef(userId), {
+            creditCents: creditCents - taken,
+            debtCents: debtCents + cents - taken,
+          });
+          if (taken > 0) {
+            tx.set(ledgerRef, { kind, amountCents: -taken, ref, createdAt: ctx.now });
+          }
+          if (receiptRef) {
+            tx.set(receiptRef, {
+              op: 'money.clawBack', actorId: ctx.actorId ?? null,
+              payloadDigest, cents, kind, ref, createdAt: ctx.now,
+            });
+          }
+        };
+        if (ambientTx) return apply(ambientTx);
+        try {
+          await db.runTransaction(apply);
+        } catch (e) {
+          throw mapAborted(e, 'money.clawBack');
         }
       },
     } as BeechStore['money'],

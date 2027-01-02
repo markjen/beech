@@ -262,7 +262,7 @@ it('reverses a refund of an old native purchase once, and a later sale pays the 
     offer: offer!, buyer: buyer.id, purchaseRef: `store:${purchaseId}`, storePurchaseId: purchaseId, paidCents: 500, now,
   });
   expect(await credit(creator.token)).toBe(150);
-  expect((await json('/store/credit-purchase', { productId: 'item_parasol' }, creator.token)).status).toBe(200);
+  expect((await json('/store/credit-purchase', { productId: 'item_parasol', requestId: crypto.randomUUID() }, creator.token)).status).toBe(200);
   expect(await credit(creator.token)).toBe(50);
   expect((await json('/store/apple/notifications', { signedPayload: 'live-receipt' })).status).toBe(200);
   expect((await json('/store/apple/notifications', { signedPayload: 'live-receipt' })).status).toBe(200);

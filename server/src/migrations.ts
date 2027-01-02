@@ -1369,6 +1369,26 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX push_claims_user ON push_claims (user_id, claimed_at DESC);
   `,
+
+  // 59: command receipts (docs/FIRESTORE_MIGRATION.md §3.1, #330 Stage 3
+  // wave 3). A client requestId for gift/trade-in/credit-shop buy is bound
+  // to actor + operation + full payload digest, with the result stored in
+  // the same transaction: replay returns the first receipt, a different
+  // payload under the same id is a conflict. The truncated basket label
+  // in credit_shop_orders.product_id is not the binding. Firestore shape:
+  // users/{id}/receipts/{sha256(requestId)} (already the money.credit
+  // receipt shape).
+  `
+  CREATE TABLE command_receipts (
+    user_id UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    request_id UUID NOT NULL,
+    op TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    result JSONB,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (user_id, request_id)
+  );
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

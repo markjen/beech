@@ -470,7 +470,7 @@ describe('the shop', () => {
     for (const [item, bucks] of Object.entries(prices)) {
       const productId = `item_${item}`;
       expect(offers.find((p) => p.id === productId)).toMatchObject({ bucks, grants: [{ item, quantity: 1 }] });
-      const response = await req('/store/credit-purchase', json('POST', { productId }), shopper.token);
+      const response = await req('/store/credit-purchase', json('POST', { productId, requestId: crypto.randomUUID() }), shopper.token);
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ product: productId });
     }

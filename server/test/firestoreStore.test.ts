@@ -219,6 +219,21 @@ describe('Firestore BeechStore exemplars', () => {
     expect(await store.money.credit(ctx, { userId: 'u1', cents: 0, kind: 'pack', ref: 'r2' })).toBe(0);
   });
 
+  it('money.clawBack takes what is there, remainder is debt, receipt replay is a no-op', async () => {
+    const { fake, store } = seeded();
+    await store.money.credit(ctx, { userId: 'u1', cents: 500, kind: 'pack', ref: 'r1' });
+    const c = { ...ctx, requestId: 'req-claw' };
+    await store.money.clawBack(c, { userId: 'u1', cents: 350, kind: 'pack_refund', ref: 'r1' });
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 0, debtCents: 150 });
+    await store.money.clawBack(c, { userId: 'u1', cents: 350, kind: 'pack_refund', ref: 'r1' });
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 0, debtCents: 150 });
+    await expect(store.money.clawBack(c, { userId: 'u1', cents: 10, kind: 'pack_refund', ref: 'r1' }))
+      .rejects.toBeInstanceOf(StoreError);
+    const ledger = [...fake.docs.entries()].filter(([path, d]) => path.includes('/creditLedger/') && d.kind === 'pack_refund').map(([, d]) => d);
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]).toMatchObject({ amountCents: -200 });
+  });
+
   it('missing user: balance 0/0, credit 0, no receipt suppresses a later credit', async () => {
     const { fake, store } = seeded();
     const c = { ...ctx, requestId: 'req-ghost' };

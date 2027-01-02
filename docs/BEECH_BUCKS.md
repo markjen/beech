@@ -65,7 +65,11 @@ Existing balances round up to the next whole buck in the migration.
   any that were traded in.
 - **Spending** (`POST /api/store/buy { offer | basket, requestId }`).
   The app keeps a basket's request ID until a receipt or a definite no, so a
-  retry after a lost answer gets the first receipt, not a second charge:
+  retry after a lost answer gets the first receipt, not a second charge.
+  `requestId` is mandatory and bound to the full basket payload
+  (`command_receipts`, migration 59): the same ID with a different basket
+  is a 409, never a second charge. Trade-ins and gifts accept an optional
+  `requestId` with the same binding; their clients don't send one yet:
   one statement debits the bucks and grants the things, each unit with its
   trade-in value (`inventory.unit_cents`), the price shared out by list
   value (largest remainder, so it adds up exactly). Promo codes never

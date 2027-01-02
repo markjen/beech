@@ -17,8 +17,8 @@ import type { Db } from '../db.js';
 
 export const EXPECTED_CATALOG = {
   /** live application tables: all public tables except the two flagged below */
-  liveTables: 60, // + push_claims, migration 58 (claim tokens, §5.3)
-  foreignKeys: 90, // + push_claims.user_id
+  liveTables: 61, // + push_claims (58), + command_receipts (59, §3.1)
+  foreignKeys: 91, // + push_claims.user_id, + command_receipts.user_id
   /** 66th is creator_royalties_units_check (migration 57, royalty
    *  aggregation §3.4); 67th is push_claims.state (migration 58) */
   checkConstraints: 67,

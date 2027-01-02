@@ -52,16 +52,15 @@ import { PACKS, PRODUCTS, bucksIn, copyBasket, packById, productById, realMoneyP
 import { ledgerOf } from './ledger.js';
 import { displayName, itemRarity } from './prizeNames.js';
 import { createWeather } from './weather.js';
-import { creditBalance, grantPurchase } from './bucksDb.js';
+import { grantPurchase } from './bucksDb.js';
 import { LOT_UPSERT } from './inventoryLots.js';
 import { autoSlotFits, BEACH_CAP, beachAllowance, checkpointLimit, checkpointRoom } from './limits.js';
 import { SECTION_IDS, SECTION_ROWS, isSection } from './sections.js';
 import { BUCK, bucksToCents, centsToBucks, listBucks, roundToBuck, shareOut, tradeable, unitsOf } from './bucks.js';
 import { issueSubmissionSession, UUID_PATTERN } from './itemSubmissions.js';
 import { createMerch, type Merch } from './merch.js';
-import { awardCheckoutCreatorCredit, awardCreatorCredit, creatorOffer, creatorOffers, lockCreditUsers, nativeSalePrice, reverseCreatorCreditByRef, reverseCreatorCreditUnits, royaltyCentsForUnit, salePriceCents } from './creatorCredit.js';
+import { awardCheckoutCreatorCredit, awardCreatorCredit, creatorOffer, creatorOffers, nativeSalePrice, royaltyCentsForUnit, salePriceCents } from './creatorCredit.js';
 import {
-  claimCreditPurchase,
   hashGiftCode,
   isGiftCodeShape,
   isPromoCodeShape,
@@ -3985,7 +3984,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       [code, me, pack?.product.id ?? null, bonus, pack?.purchaseId ?? null, now],
     );
     await tx.query('UPDATE promo_codes SET uses = uses + 1 WHERE code = $1', [code]);
-    await creditBalance(tx, me, bonus, 'promo_bonus', `promo:${code}`, now);
+    await createPgStore(tx).money.credit({ now, actorId: me }, { userId: me, cents: bonus, kind: 'promo_bonus', ref: `promo:${code}` });
     return { bonusCents: bonus };
   };
   /** what a code would give with this pack right now (checkout's check; nothing is used) */
@@ -4041,9 +4040,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       );
       if (!claimed) return null;
       const cents = Math.ceil(Number(claimed.amount_cents) / BUCK) * BUCK;
-      await creditBalance(tx, me, cents, 'gift_card', String(claimed.id), now);
-      const [u] = await tx.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [me]);
-      return { creditedCents: cents, creditCents: Number(u.credit_cents) };
+      const txStore = createPgStore(tx);
+      await txStore.money.credit({ now, actorId: me }, { userId: me, cents, kind: 'gift_card', ref: String(claimed.id) });
+      const bal = await txStore.money.balance({ now }, { userId: me });
+      return { creditedCents: cents, creditCents: bal.creditCents };
     });
     if (!result) fail(409, 'that card was just used');
     return c.json({ ...result!, credited: result!.creditedCents / BUCK, bucks: result!.creditCents / BUCK });
@@ -4053,12 +4053,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.post('/codes/redeem', requireUser, redeemGiftCard);
 
   app.get('/credit', requireUser, async (c) => {
-    const rows = await db.query<{ credit_cents: number; creator_credit_debt_cents: number }>(
-      'SELECT credit_cents, creator_credit_debt_cents FROM users WHERE id = $1',
-      [c.get('user').id],
-    );
-    const cents = Number(rows[0]?.credit_cents ?? 0);
-    return c.json({ creditCents: cents, bucks: centsToBucks(cents), debt: centsToBucks(Number(rows[0]?.creator_credit_debt_cents ?? 0)) });
+    const bal = await store.money.balance(sctx(), { userId: c.get('user').id });
+    return c.json({ creditCents: bal.creditCents, bucks: centsToBucks(bal.creditCents), debt: centsToBucks(bal.debtCents) });
   });
 
   /** An offer's price in cents of beech bucks (whole bucks): a community item's approved price, rounded; else its bucks price. */
@@ -4102,28 +4098,24 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     opts: { requestId?: string; freeOnly?: boolean; ref: string },
   ) => {
     const { requestId, freeOnly } = opts;
-    if (requestId !== undefined && (typeof requestId !== 'string' || !UUID_PATTERN.test(requestId))) fail(400, 'invalid request ID');
+    // Mandatory (plan §3.1): the shop client persists a request ID per
+    // basket/product until a receipt or a definite no comes back.
+    if (typeof requestId !== 'string' || !UUID_PATTERN.test(requestId)) fail(400, 'a request ID is needed');
     if (freeOnly !== undefined && typeof freeOnly !== 'boolean') fail(400, 'invalid free claim');
     const now = clock();
+    const ctx = { now, requestId: requestId!, actorId: me };
+    const payload = { ref: opts.ref, freeOnly: !!freeOnly, lines: lines.map((l) => ({ product: l.product.id, quantity: l.quantity })) };
+    // Replay answers before pricing, so a product that has since left
+    // sale still returns its first receipt.
+    const prior = await store.money.creditPurchaseReceipt(ctx, { userId: me, ref: opts.ref, freeOnly: !!freeOnly, payload });
+    if (prior?.status === 'request-conflict') fail(409, 'that request ID was used for a different purchase');
+    if (prior?.status === 'already') {
+      return { paidCents: prior.paidCents, discountCents: prior.discountCents, creditCents: prior.creditCents,
+        paid: centsToBucks(prior.paidCents), discount: centsToBucks(prior.discountCents), bucks: centsToBucks(prior.creditCents) };
+    }
     const result = await db.withTransaction(async (tx) => {
-      const balance = async () => (await tx.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [me]))[0]?.credit_cents ?? 0;
-      if (requestId) {
-        const [claimed] = await tx.query(
-          `INSERT INTO credit_shop_orders (user_id, request_id, product_id, promo_code, paid_cents, discount_cents)
-           VALUES ($1, $2, $3, NULL, 0, 0) ON CONFLICT DO NOTHING RETURNING 1`,
-          [me, requestId, opts.ref],
-        );
-        if (!claimed) {
-          const [order] = await tx.query<{ product_id: string; promo_code: string | null; paid_cents: number; discount_cents: number }>(
-            'SELECT product_id, promo_code, paid_cents, discount_cents FROM credit_shop_orders WHERE user_id = $1 AND request_id = $2',
-            [me, requestId],
-          );
-          if (!order || order.product_id !== opts.ref || order.promo_code !== null) fail(409, 'that request ID was used for a different purchase');
-          if (freeOnly && order.paid_cents !== 0) fail(409, 'that request ID was used for a paid purchase');
-          return { paidCents: order.paid_cents, discountCents: order.discount_cents, creditCents: await balance() };
-        }
-      }
-      // what each line costs, and its creator (if it's a community item)
+      // what each line costs, and its creator (if it's a community item);
+      // offers locked so price/creator can't change under the claim
       const priced: { product: Product; quantity: number; cents: number; offer: Awaited<ReturnType<typeof creatorOffer>> }[] = [];
       for (const l of lines) {
         const offer = await creatorOffer(tx, l.product, true);
@@ -4133,11 +4125,6 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       const price = priced.reduce((t, l) => t + l.cents * l.quantity, 0);
       if (freeOnly && price !== 0) fail(409, 'that item is no longer free. Reopen the shop for its current price.');
       const paid = price;
-      for (const l of priced) if (l.offer) await lockCreditUsers(tx, me, l.offer);
-      const available = await balance();
-      if (available < paid) throw new HTTPException(402, {
-        message: `not enough beech bucks: ${centsToBucks(paid)} needed, ${centsToBucks(available)} in your balance`,
-      });
       // every unit's trade-in value: what was paid, shared out by list value
       const perLine = priced.map((l) => Array.from({ length: l.quantity }, () => unitsOf(l.product.grants)).flat());
       const lineShares = shareOut(paid, priced.map((l) => l.cents * l.quantity));
@@ -4170,41 +4157,30 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         rows.set(key, r);
       });
       const grant = [...rows.values()];
-      const granted = await claimCreditPurchase(tx, {
-        userId: me,
-        productId: opts.ref,
-        finalCents: paid,
-        items: grant.map((g) => g.item),
-        quantities: grant.map((g) => g.qty),
-        unitCents: grant.map((g) => g.unit),
-        mergeable: grant.map((g) => g.mergeable),
-        royaltyRefs: grant.map((g) => g.royaltyRef),
-        now,
+      const claimed = await createPgStore(tx).money.claimCreditPurchase(ctx, {
+        userId: me, ref: opts.ref, paidCents: paid, freeOnly: !!freeOnly, payload,
+        grant: grant.map((g) => ({ item: g.item, quantity: g.qty, unitCents: g.unit, mergeable: g.mergeable, royaltyRef: g.royaltyRef })),
+        royalties: [...royalties.values()].flatMap((g) => {
+          const paidUnits = g.paidEach.filter((v) => v > 0);
+          if (!paidUnits.length) return [];
+          return [{
+            offerId: g.offer.id, creatorId: g.offer.submitter_user_id, productId: g.offer.product_id,
+            offerStatus: g.offer.status, ref: g.ref,
+            paidCents: paidUnits.reduce((t, v) => t + v, 0),
+            units: paidUnits.length,
+            creditCents: paidUnits.reduce((t, v) => t + royaltyCentsForUnit(v), 0),
+          }];
+        }),
       });
-      if (!granted.length) fail(409, 'that did not go through: try again');
-      // a community item's creator earns 30% of what its units were paid,
-      // rounded per unit as before and summed into the one royalty row
-      for (const g of royalties.values()) {
-        const paidUnits = g.paidEach.filter((v) => v > 0);
-        if (!paidUnits.length) continue;
-        await awardCreatorCredit(tx, {
-          offer: g.offer, buyer: me, purchaseRef: g.ref, now,
-          paidCents: paidUnits.reduce((t, v) => t + v, 0),
-          units: paidUnits.length,
-          creditCents: paidUnits.reduce((t, v) => t + royaltyCentsForUnit(v), 0),
-        });
-      }
-      if (requestId) await tx.query(
-        'UPDATE credit_shop_orders SET paid_cents = $3, discount_cents = 0 WHERE user_id = $1 AND request_id = $2',
-        [me, requestId, paid],
-      );
-      return { paidCents: paid, discountCents: 0, creditCents: await balance() };
+      if (claimed.status === 'request-conflict') return fail(409, 'that request ID was used for a different purchase');
+      if (claimed.status === 'insufficient') throw new HTTPException(402, {
+        message: `not enough beech bucks: ${centsToBucks(claimed.neededCents)} needed, ${centsToBucks(claimed.availableCents)} in your balance`,
+      });
+      return claimed;
     });
     return {
-      ...result,
-      paid: centsToBucks(Number(result.paidCents)),
-      discount: centsToBucks(Number(result.discountCents)),
-      bucks: centsToBucks(Number(result.creditCents)),
+      paidCents: result.paidCents, discountCents: result.discountCents, creditCents: result.creditCents,
+      paid: centsToBucks(result.paidCents), discount: centsToBucks(result.discountCents), bucks: centsToBucks(result.creditCents),
     };
   };
 
@@ -4282,7 +4258,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // (`{ lines: [{ item, quantity }] }`): every line or none.
   app.post('/bag/trade-in', requireUser, async (c) => {
     const me = c.get('user').id;
-    const b = await body<{ item?: string; quantity?: number; lines?: { item?: string; quantity?: number }[] }>(c);
+    const b = await body<{ item?: string; quantity?: number; lines?: { item?: string; quantity?: number }[]; requestId?: string }>(c);
     const raw = b.lines !== undefined ? b.lines : [{ item: b.item, quantity: b.quantity ?? 1 }];
     if (!Array.isArray(raw) || raw.length < 1 || raw.length > 20) fail(400, 'a trade-in is 1 to 20 things');
     // the same thing twice is one line
@@ -4296,71 +4272,25 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     }
     for (const [item, q] of want) {
       if (q > 50) fail(400, 'a quantity is 1 to 50');
-      if (!tradeable(item) || (await db.query('SELECT 1 FROM unique_items WHERE item_id = $1', [item])).length) fail(400, "that can't be traded in");
+      if (!tradeable(item)) fail(400, "that can't be traded in");
     }
+    // Accepted and bound when sent (plan §3.1); the trade-in clients
+    // don't send one yet, so it isn't mandatory here.
+    if (b.requestId !== undefined && (typeof b.requestId !== 'string' || !UUID_PATTERN.test(b.requestId))) fail(400, 'invalid request ID');
     if (!creditLimiter(me)) return c.json({ error: 'slow down' }, 429);
-    const now = clock();
-    const out = await withPlayerWriteLock(me, async (tx) => {
-      // every line checked first: a short one refuses the lot, nothing taken
-      const placedNow = await itemsElsewhere(me, NO_BEACH, tx);
-      for (const [item, quantity] of want) {
-        const [{ n: ownedN }] = await tx.query<{ n: string | null }>(
-          `SELECT SUM(quantity) AS n FROM inventory WHERE user_id = $1 AND item_id = $2 AND quantity > 0 AND (expires_at IS NULL OR expires_at > $3)`,
-          [me, item, now],
-        );
-        const owned = Number(ownedN ?? 0);
-        const free = item === 'beach' ? Math.min(owned, (await allowance(me, tx)) - (await beachCount(me, tx))) : owned - (placedNow[item] ?? 0);
-        if (free < quantity) {
-          return {
-            error: free > 0 ? `only ${free} can be traded in` : item === 'beach' ? 'every extra beach is in use' : 'pick it up off your beach first',
-            item,
-            free: Math.max(0, free),
-          };
-        }
-      }
-      const lines: { item: string; quantity: number; cents: number }[] = [];
-      for (const [item, quantity] of want) {
-        const list = bucksToCents(listBucks(item)!);
-        // the newest first: "buy it, then change your mind" gives back exactly what was paid
-        const rows = await tx.query<{ id: string; quantity: number; unit_cents: number | null; royalty_ref: string }>(
-          `SELECT id, quantity, unit_cents,
-                  COALESCE(royalty_ref, CASE WHEN purchase_id IS NOT NULL THEN 'store:' || purchase_id ELSE 'credit:' || id END) AS royalty_ref
-             FROM inventory
-            WHERE user_id = $1 AND item_id = $2 AND quantity > 0 AND (expires_at IS NULL OR expires_at > $3)
-            ORDER BY acquired_at DESC, id DESC FOR UPDATE`,
-          [me, item, now],
-        );
-        let left = quantity;
-        let cents = 0;
-        for (const r of rows) {
-          if (left <= 0) break;
-          const take = Math.min(left, Number(r.quantity));
-          const unit = r.unit_cents === null ? list : Number(r.unit_cents);
-          await tx.query('UPDATE inventory SET quantity = quantity - $2 WHERE id = $1 AND quantity >= $2', [r.id, take]);
-          await tx.query('INSERT INTO trade_ins (user_id, inventory_id, item_id, quantity, value_cents, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [
-            me, r.id, item, take, unit * take, now,
-          ]);
-          // a community item's creator gives back the credit it earned:
-          // aggregated royalties reverse per unit taken (exact component,
-          // same timing as per-unit rows); legacy/store refs reverse in
-          // full only when the row is exhausted, as before
-          if (r.royalty_ref.startsWith('credit-agg:')) {
-            if (r.unit_cents !== null && Number(r.unit_cents) > 0) {
-              await reverseCreatorCreditUnits(tx, r.royalty_ref, take, take * royaltyCentsForUnit(Number(r.unit_cents)), now);
-            }
-          } else if (take === Number(r.quantity)) await reverseCreatorCreditByRef(tx, r.royalty_ref, now);
-          cents += unit * take;
-          left -= take;
-        }
-        await creditBalance(tx, me, cents, 'trade_in', item, now);
-        lines.push({ item, quantity, cents });
-      }
-      const [u] = await tx.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [me]);
-      return { lines, balance: Number(u.credit_cents) };
-    });
-    if ('error' in out) return c.json({ error: out.error, item: out.item, free: out.free }, 409);
+    const out = await store.economy.tradeIn(
+      { now: clock(), requestId: b.requestId, actorId: me },
+      { userId: me, lines: [...want].map(([item, quantity]) => ({ item, quantity, listCents: bucksToCents(listBucks(item)!) })) },
+    );
+    if (out.status === 'request-conflict') return fail(409, 'that request ID was used for a different trade-in');
+    if (out.status === 'not-tradeable') return fail(400, "that can't be traded in");
+    if (out.status === 'short') {
+      const error = out.reason === 'only' ? `only ${out.free} can be traded in`
+        : out.reason === 'beach-in-use' ? 'every extra beach is in use' : 'pick it up off your beach first';
+      return c.json({ error, item: out.item, free: out.free }, 409);
+    }
     const total = out.lines.reduce((t, l) => t + l.cents, 0);
-    const res = { credited: centsToBucks(total), bucks: centsToBucks(out.balance) };
+    const res = { credited: centsToBucks(total), bucks: centsToBucks(out.balanceCents) };
     if (b.lines === undefined) return c.json({ item: out.lines[0].item, quantity: out.lines[0].quantity, ...res });
     return c.json({ lines: out.lines.map((l) => ({ item: l.item, quantity: l.quantity, credited: centsToBucks(l.cents) })), ...res });
   });
@@ -4392,83 +4322,25 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // there is nothing to give (everyone already has them). The row on the
   // sand is untouched: gifting moves what you own, not what's placed.
   const GIFT_PER_HOUR = 20;
-  /**
-   * Move one of `me`'s `item` to `to` (the owner of `beach`), log it, and
-   * write its inbox row, all in one statement. The oldest unexpired row
-   * goes, so a race on the last one leaves the second gift with nothing to
-   * move. Returns the inbox row's id, or null when there was nothing to give.
-   */
-  const giveOne = async (tx: Db, me: string, item: string, to: string, beach: string, now: number): Promise<string | null> => {
-    // a pier on a beach stays yours (Piers.tla, PaidAttachment): only a free
-    // one can go, checked under the giver's lock, which placing one also takes
-    if (item === 'pier') {
-      const { owned, placed } = await pierCounts(me, tx);
-      if (owned <= placed) return null;
-    }
-    // so does a placed inland section (InlandSections.tla, PaidPlacement)
-    if (isSection(item)) {
-      const { owned, placed } = await sectionCounts(me, tx);
-      if ((owned[item] ?? 0) <= (placed[item] ?? 0)) return null;
-    }
-    const rows = await tx.query<{ inbox: string | null }>(
-      `WITH giver AS (
-         UPDATE inventory SET quantity = quantity - 1
-          WHERE id = (
-            SELECT id FROM inventory
-             WHERE user_id = $1 AND item_id = $2 AND quantity > 0
-               AND (expires_at IS NULL OR expires_at > $3)
-             ORDER BY acquired_at ASC LIMIT 1
-          ) AND quantity > 0
-         RETURNING id, item_id, expires_at, purchase_id, unit_cents, royalty_ref
-       ), given AS (
-         -- the gift keeps the purchase it came from, so a refund of that
-         -- purchase takes it back from the recipient too (otherwise: buy,
-         -- gift it to a second account, get a refund, keep the item)
-         -- and its trade-in value (docs/BEECH_BUCKS.md), so a discount can't be cashed out by gifting
-         -- and the creator royalty it earned, so trading the gift in takes that back
-         INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at, purchase_id, unit_cents, royalty_ref)
-         SELECT $4, item_id, 1, 'gift', $3, expires_at, purchase_id, unit_cents,
-                COALESCE(royalty_ref, CASE WHEN purchase_id IS NOT NULL THEN 'store:' || purchase_id ELSE 'credit:' || id END)
-           FROM giver
-         RETURNING item_id
-       ), logged AS (
-         INSERT INTO gifts (from_id, to_id, item_id, created_at)
-         SELECT $1, $4, item_id, $3 FROM giver
-         RETURNING item_id
-       ), passed_on AS (
-         -- a one-of-a-kind item changes owner with it
-         UPDATE unique_items SET owner_id = $4 WHERE item_id = $2 AND owner_id = $1 AND EXISTS (SELECT 1 FROM giver)
-         RETURNING item_id
-       ), told AS (
-         INSERT INTO inbox (user_id, kind, actor_id, beach_id, item_id, created_at)
-         SELECT $4, 'gift', $1, $5, item_id, $3 FROM giver
-         RETURNING id
-       )
-       SELECT (SELECT id FROM told) AS inbox`,
-      [me, item, now, to, beach],
-    );
-    return rows[0]?.inbox ?? null;
-  };
-  const giftsThisHour = async (tx: Db, me: string, now: number) =>
-    Number((await tx.query<{ n: string }>('SELECT COUNT(*) AS n FROM gifts WHERE from_id = $1 AND created_at > $2', [me, now - 3600000]))[0].n);
-
   const sendGift = async (c: Context<Env>) => {
-    const { code, item } = await body<{ code?: string; item?: string }>(c);
+    const { code, item, requestId } = await body<{ code?: string; item?: string; requestId?: string }>(c);
     if (normalizeCode(code ?? '').length !== 6) fail(400, 'neighbor codes are 6 letters and numbers');
     if (!item || typeof item !== 'string' || item.length > 40) fail(400, 'say which item to give');
+    // Accepted and bound when sent (plan §3.1); gift clients don't send
+    // one yet, so it isn't mandatory here.
+    if (requestId !== undefined && (typeof requestId !== 'string' || !UUID_PATTERN.test(requestId))) fail(400, 'invalid request ID');
     const me = c.get('user').id;
     const them = await nodeByCode(code!);
     if (!them) fail(404, 'no beach has that code');
     if (them!.owner_id === me) fail(400, "that's your own code");
-    if (await blocked(them!.owner_id, me)) fail(403, 'that didn’t go through');
-    await db.withTransaction(async (tx) => {
-      // Share the sender lock with visitor gifts so the hourly limit holds
-      // when both actions happen at once.
-      await tx.query('SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE', [me]);
-      const now = clock();
-      if ((await giftsThisHour(tx, me, now)) >= GIFT_PER_HOUR) fail(429, 'slow down: 20 gifts an hour is the limit');
-      if (!(await giveOne(tx, me, item!, them!.owner_id, them!.id, now))) fail(409, "you don't have one of those to give");
-    });
+    const out = await store.economy.giftItem(
+      { now: clock(), requestId, actorId: me },
+      { from: me, to: them!.owner_id, toBeach: them!.id, item: item!, perHourLimit: GIFT_PER_HOUR },
+    );
+    if (out.status === 'blocked') fail(403, 'that didn’t go through');
+    if (out.status === 'rate-limited') fail(429, 'slow down: 20 gifts an hour is the limit');
+    if (out.status === 'request-conflict') fail(409, 'that request ID was used for a different gift');
+    if (out.status === 'not-owned') fail(409, "you don't have one of those to give");
     return c.json({ item, to: { name: them!.name, code: them!.code } });
   };
   app.post('/gifts', requireUser, sendGift);
@@ -4621,7 +4493,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
           const credits: [string, string][] = [[me, `invited_by:${them!.owner_id}`]];
           if (r.reward_rank !== null) credits.push([them!.owner_id, `invited:${me}`]);
           credits.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-          for (const [uid, ref] of credits) await creditBalance(tx, uid, bonus, 'invite_bonus', ref, now);
+          for (const [uid, ref] of credits) await createPgStore(tx).money.credit({ now }, { userId: uid, cents: bonus, kind: 'invite_bonus', ref });
           // the inviter's guide (a friend joined) and inbox
           await tx.query(`INSERT INTO guide_steps (user_id, step, done_at) VALUES ($1, 'invite', $2) ON CONFLICT DO NOTHING`, [them!.owner_id, now]);
           await tx.query(`INSERT INTO inbox (user_id, kind, actor_id, created_at) VALUES ($1, 'invite_joined', $2, $3)`, [them!.owner_id, me, now]);
@@ -4844,13 +4716,16 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
           else if (now - Number(prev.updated_at) < RATING_EVERY_MS) fail(429, 'one rating change a day');
         }
       }
-      if (item !== null && (await giftsThisHour(tx, me, now)) >= GIFT_PER_HOUR) fail(429, 'slow down: 20 gifts an hour is the limit');
-
       // the gift first: it moves (with its own inbox row) or nothing happens at all
       let giftRow: string | null = null;
       if (item !== null) {
-        giftRow = await giveOne(tx, me, item, them!.owner_id, them!.id, now);
-        if (!giftRow) fail(409, "you don't have one of those to give");
+        const gift = await createPgStore(tx).economy.giftItem(
+          { now, actorId: me },
+          { from: me, to: them!.owner_id, toBeach: them!.id, item, perHourLimit: GIFT_PER_HOUR },
+        );
+        if (gift.status === 'rate-limited') fail(429, 'slow down: 20 gifts an hour is the limit');
+        if (gift.status !== 'sent') return fail(409, "you don't have one of those to give");
+        giftRow = gift.inboxId;
       }
       // the note, the rating and the inbox row together. With a gift its row
       // becomes the visit; a rating alone folds into the day's "ratings" row.

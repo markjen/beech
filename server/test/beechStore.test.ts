@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 86 declared - 23
-    // implemented = 63 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 87 declared - 28
+    // implemented = 59 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', ReadModels: 'readModels',
@@ -178,9 +178,11 @@ describe('BeechStore exemplars (Postgres)', () => {
       'comms.inbox', 'comms.inboxSummary', 'comms.markRead',
       'comms.appendInbox', 'comms.foldDay', 'comms.reportNote',
       'comms.block', 'comms.unblock', 'comms.listBlocks', 'comms.isBlocked',
+      'economy.giftItem', 'economy.tradeIn', 'money.clawBack',
+      'money.claimCreditPurchase', 'money.creditPurchaseReceipt',
     ];
-    expect(declared.length).toBe(86);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(63);
+    expect(declared.length).toBe(87);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(59);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -435,6 +437,161 @@ describe('BeechStore wave 3 comms (Postgres)', () => {
     expect(await store.comms.reportNote(ctx, { userId: owner, noteId, reason: 'spam again' })).toBe('reported');
     expect(await db.query('SELECT 1 FROM reports WHERE reporter_id = $1 AND note_id = $2', [owner, noteId])).toHaveLength(1);
     expect(await store.comms.reportNote(ctx, { userId: owner, noteId: noteId + 999999, reason: 'ghost' })).toBe('not-found');
+  });
+});
+
+describe('BeechStore wave 3 economy/money (Postgres)', () => {
+  async function seedBeach(owner: string, code: string): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [id, owner, code, `Beach ${code}`, ctx.now],
+    );
+    return id;
+  }
+  const grant = async (user: string, item: string, qty: number, unitCents: number | null = null) => {
+    await db.query(
+      "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, unit_cents) VALUES ($1, $2, $3, 'shop', $4, $5)",
+      [user, item, qty, ctx.now, unitCents],
+    );
+  };
+  const owned = async (user: string, item: string) =>
+    Number((await db.query<{ n: string | null }>(
+      'SELECT SUM(quantity) AS n FROM inventory WHERE user_id = $1 AND item_id = $2', [user, item],
+    ))[0].n ?? 0);
+
+  it('money.clawBack takes what is there, remainder becomes debt, ledger logs taken', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    await store.money.credit(ctx, { userId: user, cents: 200, kind: 'pack', ref: 'cb' });
+    await store.money.clawBack(ctx, { userId: user, cents: 350, kind: 'pack_refund', ref: 'cb' });
+    expect(await store.money.balance(ctx, { userId: user })).toEqual({ creditCents: 0, debtCents: 150 });
+    const ledger = await db.query<{ amount_cents: number; kind: string }>(
+      'SELECT amount_cents, kind FROM credit_ledger WHERE user_id = $1 ORDER BY id', [user],
+    );
+    expect(ledger).toEqual([
+      { amount_cents: 200, kind: 'pack' },
+      { amount_cents: -200, kind: 'pack_refund' },
+    ]);
+    await store.money.clawBack(ctx, { userId: user, cents: 0, kind: 'pack_refund', ref: 'cb' });
+    expect(await store.money.balance(ctx, { userId: user })).toEqual({ creditCents: 0, debtCents: 150 });
+  });
+
+  it('economy.giftItem moves one unit + log + inbox; requestId replay/conflict', async () => {
+    const store = createPgStore(db);
+    const from = await seedUser();
+    const to = await seedUser();
+    const beach = await seedBeach(to, 'GIFT01');
+    await grant(from, 'shell', 2, 30);
+    const c = { ...ctx, requestId: randomUUID(), actorId: from };
+    const args = { from, to, toBeach: beach, item: 'shell', perHourLimit: 20 };
+    const sent = await store.economy.giftItem(c, args);
+    expect(sent.status).toBe('sent');
+    expect(await owned(from, 'shell')).toBe(1);
+    expect(await owned(to, 'shell')).toBe(1);
+    // Replay: same receipt, no second unit moves.
+    const replay = await store.economy.giftItem(c, args);
+    expect(replay).toEqual({ status: 'sent', inboxId: (sent as { inboxId: string }).inboxId, replayed: true });
+    expect(await owned(from, 'shell')).toBe(1);
+    expect(await owned(to, 'shell')).toBe(1);
+    // Same requestId, different payload: conflict, nothing moves.
+    expect(await store.economy.giftItem(c, { ...args, item: 'rock' })).toEqual({ status: 'request-conflict' });
+    expect(await owned(to, 'rock')).toBe(0);
+    // Blocked and not-owned are outcomes; a definite no releases the
+    // receipt so the same requestId can succeed later.
+    await db.query('INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES ($1, $2, $3)', [to, from, ctx.now]);
+    const c2 = { ...ctx, requestId: randomUUID(), actorId: from };
+    expect(await store.economy.giftItem(c2, args)).toEqual({ status: 'blocked' });
+    await db.query('DELETE FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [to, from]);
+    expect((await store.economy.giftItem(c2, args)).status).toBe('sent');
+    expect(await store.economy.giftItem(ctx, { ...args, item: 'rock' })).toEqual({ status: 'not-owned' });
+  });
+
+  it('economy.tradeIn credits lines atomically; short line takes nothing; replay/conflict', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    await grant(user, 'shell', 3, 30);
+    await grant(user, 'rock', 1, null);
+    const c = { ...ctx, requestId: randomUUID(), actorId: user };
+    const lines = [
+      { item: 'shell', quantity: 2, listCents: 50 },
+      { item: 'rock', quantity: 1, listCents: 40 },
+    ];
+    const out = await store.economy.tradeIn(c, { userId: user, lines });
+    expect(out).toEqual({
+      status: 'traded', replayed: false, balanceCents: 100,
+      lines: [{ item: 'shell', quantity: 2, cents: 60 }, { item: 'rock', quantity: 1, cents: 40 }],
+    });
+    expect(await owned(user, 'shell')).toBe(1);
+    // Replay returns the first receipt; no second credit.
+    const replay = await store.economy.tradeIn(c, { userId: user, lines });
+    expect(replay.status).toBe('traded');
+    expect((replay as { replayed: boolean }).replayed).toBe(true);
+    expect((await store.money.balance(ctx, { userId: user })).creditCents).toBe(100);
+    expect(await store.economy.tradeIn(c, { userId: user, lines: [lines[0]] })).toEqual({ status: 'request-conflict' });
+    // Short line: nothing taken, receipt released for a corrected retry.
+    const c2 = { ...ctx, requestId: randomUUID(), actorId: user };
+    const short = await store.economy.tradeIn(c2, { userId: user, lines: [{ item: 'shell', quantity: 5, listCents: 50 }] });
+    expect(short).toEqual({ status: 'short', item: 'shell', free: 1, reason: 'only' });
+    expect(await owned(user, 'shell')).toBe(1);
+    const retry = await store.economy.tradeIn(c2, { userId: user, lines: [{ item: 'shell', quantity: 1, listCents: 50 }] });
+    expect(retry.status).toBe('traded');
+  });
+
+  it('money.claimCreditPurchase debits+grants+royalty once; mandatory requestId, replay/conflict, insufficient claims nothing', async () => {
+    const store = createPgStore(db);
+    const buyer = await seedUser();
+    const creator = await seedUser();
+    await store.money.credit(ctx, { userId: buyer, cents: 500, kind: 'pack', ref: 'buy' });
+    const subId = randomUUID();
+    await db.query(
+      `INSERT INTO item_submissions (id, submitter_user_id, submitter_beach_code, name, slug, behavior,
+         size_min, size_max, proposed_price_cents, proposed_frequency, asset_format, asset_filename,
+         asset_mime, asset_bytes, asset_size, terms_accepted, terms_version, terms_accepted_at,
+         status, approved_price_cents, product_id, item_id, for_sale, created_at, updated_at)
+       VALUES ($1, $2, 'CREA01', 'Shell', 'wave3-shell', 'fixed', 1, 1, 100, 'shop',
+         'beech-json', 's.json', 'application/json', '\\x7b7d', 2, true, '1', 1,
+         'approved', 100, 'item_shell', 'shell', true, $3, $3)`,
+      [subId, creator, ctx.now],
+    );
+    const payload = { ref: 'item_shell', freeOnly: false, lines: [{ product: 'item_shell', quantity: 2 }] };
+    const args = {
+      userId: buyer, ref: 'item_shell', paidCents: 200, freeOnly: false, payload,
+      grant: [{ item: 'shell', quantity: 2, unitCents: 100, mergeable: false, royaltyRef: 'credit-agg:test-1' }],
+      royalties: [{
+        offerId: subId, creatorId: creator, productId: 'item_shell', offerStatus: 'approved',
+        ref: 'credit-agg:test-1', paidCents: 200, units: 2, creditCents: 60,
+      }],
+    };
+    // Mandatory: no requestId is a conflict error, nothing debited.
+    await expect(store.money.claimCreditPurchase(ctx, args)).rejects.toThrow(/requestId/);
+    expect((await store.money.balance(ctx, { userId: buyer })).creditCents).toBe(500);
+
+    const c = { ...ctx, requestId: randomUUID(), actorId: buyer };
+    expect(await store.money.creditPurchaseReceipt(c, { userId: buyer, ref: 'item_shell', freeOnly: false, payload })).toBeNull();
+    const granted = await store.money.claimCreditPurchase(c, args);
+    expect(granted).toEqual({ status: 'granted', paidCents: 200, discountCents: 0, creditCents: 300 });
+    expect(await owned(buyer, 'shell')).toBe(2);
+    expect((await store.money.balance(ctx, { userId: creator })).creditCents).toBe(60);
+    // Replay via receipt check and via claim: already, no double debit/grant/royalty.
+    expect(await store.money.creditPurchaseReceipt(c, { userId: buyer, ref: 'item_shell', freeOnly: false, payload }))
+      .toEqual({ status: 'already', paidCents: 200, discountCents: 0, creditCents: 300 });
+    expect((await store.money.claimCreditPurchase(c, args)).status).toBe('already');
+    expect(await owned(buyer, 'shell')).toBe(2);
+    expect((await store.money.balance(ctx, { userId: creator })).creditCents).toBe(60);
+    // Same requestId, different basket payload: conflict even though the
+    // truncated ref label matches.
+    const otherPayload = { ref: 'item_shell', freeOnly: false, lines: [{ product: 'item_shell', quantity: 3 }] };
+    expect(await store.money.creditPurchaseReceipt(c, { userId: buyer, ref: 'item_shell', freeOnly: false, payload: otherPayload }))
+      .toEqual({ status: 'request-conflict' });
+    // Insufficient claims no receipt: top up, same requestId succeeds.
+    const poor = await seedUser();
+    const c2 = { ...ctx, requestId: randomUUID(), actorId: poor };
+    const poorArgs = { ...args, userId: poor, royalties: [] };
+    expect(await store.money.claimCreditPurchase(c2, poorArgs))
+      .toEqual({ status: 'insufficient', neededCents: 200, availableCents: 0 });
+    await store.money.credit(ctx, { userId: poor, cents: 200, kind: 'pack', ref: 'buy' });
+    expect((await store.money.claimCreditPurchase(c2, poorArgs)).status).toBe('granted');
   });
 });
 

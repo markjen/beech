@@ -5,10 +5,12 @@
 // Implemented: the Stage 1 exemplars (beaches.byCode, money.balance,
 // money.credit — the debt-first credit CTE from bucksDb.creditBalance,
 // balance+ledger in one statement), Stage 3 wave 1 reads (beaches.byId,
-// accounts.sessionUser, readModels.voteCounts), and wave 2 beaches/social
+// accounts.sessionUser, readModels.voteCounts), wave 2 beaches/social
 // (beaches.star/unstar/listFavorites/linkNeighbors, readModels.voteCount/
-// myVote/toggleVote), and wave 3 comms (inbox/inboxSummary/markRead/
-// appendInbox/foldDay/block/unblock/listBlocks/isBlocked/reportNote),
+// myVote/toggleVote), wave 3 comms (inbox/inboxSummary/markRead/
+// appendInbox/foldDay/block/unblock/listBlocks/isBlocked/reportNote), and
+// wave 3 economy/money (economy.giftItem/tradeIn,
+// money.clawBack/claimCreditPurchase/creditPurchaseReceipt — pgEconomy.ts),
 // whose call sites are migrated. Everything else
 // throws NotImplementedError;
 // NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
@@ -18,6 +20,9 @@ import { INBOX_KEEP, INBOX_READ_TTL_MS } from '../inbox.js';
 import { lockPush } from '../push.js';
 import { BEACH, NODE, normalizeCode, type NodeRow } from '../shore.js';
 import { stubArea } from './stubs.js';
+import {
+  pgClaimCreditPurchase, pgClawBack, pgCredit, pgCreditPurchaseReceipt, pgGiftItem, pgTradeIn,
+} from './pgEconomy.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
@@ -162,7 +167,11 @@ export function createPgStore(db: Db): BeechStore {
         }
       },
     } as BeechStore['beaches'],
-    economy: stubArea('economy') as unknown as BeechStore['economy'],
+    economy: {
+      ...stubArea('economy'),
+      giftItem: (ctx, a) => pgGiftItem(db, ctx, a),
+      tradeIn: (ctx, a) => pgTradeIn(db, ctx, a),
+    } as BeechStore['economy'],
     money: {
       ...stubArea('money'),
       // Missing user -> {0, 0}: deliberate contract, see store.ts.
@@ -177,29 +186,12 @@ export function createPgStore(db: Db): BeechStore {
           debtCents: Number(rows[0]?.creator_credit_debt_cents ?? 0),
         };
       },
-      // Verbatim from bucksDb.creditBalance (bucksDb.ts): pay debt first,
-      // credit the rest, log it — one statement, player row locked.
-      // Missing user -> 0, no writes: deliberate contract, see store.ts.
-      credit: async (ctx, { userId, cents, kind, ref }) => {
-        if (cents <= 0) return 0;
-        const rows = await db.query<{ delta: number }>(
-          `WITH balance AS (
-             SELECT id, LEAST(creator_credit_debt_cents, $2) AS recovered FROM users WHERE id = $1 FOR NO KEY UPDATE
-           ), credited AS (
-             UPDATE users u SET credit_cents = credit_cents + $2 - balance.recovered,
-                                creator_credit_debt_cents = creator_credit_debt_cents - balance.recovered
-              FROM balance WHERE u.id = balance.id RETURNING u.id, $2 - balance.recovered AS delta
-           ), logged AS (
-             INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at)
-             SELECT id, $3, delta, $4, $5 FROM credited WHERE delta > 0
-             RETURNING 1
-           )
-           SELECT delta FROM credited`,
-          [userId, cents, kind, ref, ctx.now],
-          'money.credit',
-        );
-        return Number(rows[0]?.delta ?? 0);
-      },
+      // Verbatim SQL in pgEconomy.pgCredit (bucksDb.creditBalance now
+      // delegates there too, so there is one copy).
+      credit: (ctx, { userId, cents, kind, ref }) => pgCredit(db, userId, cents, kind, ref, ctx.now),
+      clawBack: (ctx, { userId, cents, kind, ref }) => pgClawBack(db, userId, cents, kind, ref, ctx.now),
+      creditPurchaseReceipt: (ctx, a) => pgCreditPurchaseReceipt(db, ctx, a),
+      claimCreditPurchase: (ctx, a) => pgClaimCreditPurchase(db, ctx, a),
     } as BeechStore['money'],
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],

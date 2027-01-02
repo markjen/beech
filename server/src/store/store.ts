@@ -27,12 +27,13 @@
 //   commit. Merge/delete/system fan-out are sagas with 'in-progress'
 //   outcomes Postgres never returns — a named leak, not a hidden one.
 //
-// Status: Stage 3 extraction waves 1-2: beaches.byCode/byId/star/unstar/
-// listFavorites/linkNeighbors, money.balance/credit, accounts.sessionUser,
-// readModels.voteCounts/voteCount/myVote/toggleVote are implemented on
-// Postgres with call sites migrated; wave 3 (comms) adds inbox/
-// inboxSummary/markRead/appendInbox/foldDay/block/unblock/listBlocks/
-// isBlocked/reportNote on Postgres + Firestore shapes. The rest throw
+// Status: Stage 3 extraction waves 1-3: beaches.byCode/byId/star/unstar/
+// listFavorites/linkNeighbors, money.balance/credit/clawBack/
+// claimCreditPurchase/creditPurchaseReceipt, economy.giftItem/tradeIn,
+// accounts.sessionUser, readModels.voteCounts/voteCount/myVote/toggleVote
+// are implemented on Postgres with call sites migrated; wave 3 (comms)
+// adds inbox/inboxSummary/markRead/appendInbox/foldDay/block/unblock/
+// listBlocks/isBlocked/reportNote on Postgres + Firestore shapes. The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -113,21 +114,54 @@ export interface Beaches {
   putCastleDesign(ctx: CommandContext, a: { id: string; userId: UserId; name: string; design: unknown }): Promise<'stored' | 'name-taken' | 'limit'>;
 }
 
+export type GiftItemResult =
+  | { status: 'sent'; inboxId: string; replayed: boolean }
+  | { status: 'not-owned' | 'blocked' | 'rate-limited' | 'request-conflict' };
+
+export interface TradeInLine { item: string; quantity: number; /** list trade-in value, cents (caller pricing) */ listCents: number }
+export type TradeInResult =
+  | { status: 'traded'; lines: { item: string; quantity: number; cents: number }[]; balanceCents: number; replayed: boolean }
+  | { status: 'short'; item: string; free: number; reason: 'only' | 'beach-in-use' | 'placed' }
+  | { status: 'not-tradeable'; item: string }
+  | { status: 'request-conflict' };
+
 export interface Economy {
   inventory(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
   claimPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<'granted' | 'cooling-down'>;
   claimPaidPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<Dto>;
   recordDigFind(ctx: CommandContext, a: { userId: UserId; beachId?: BeachId; found: string | null; meterM: number }): Promise<Dto>;
-  /** Extraction must make ctx.requestId mandatory here, bound to actor +
-      operation + payload digest (plan §3.1); optional in the skeleton only
-      because no call site is migrated yet. */
-  giftItem(ctx: CommandContext, a: { from: UserId; toCode: string; item: string }): Promise<'sent' | 'not-owned' | 'blocked' | 'no-such-code'>;
-  /** Extraction must make ctx.requestId mandatory here, bound to actor +
-      operation + payload digest (plan §3.1); see giftItem. */
-  tradeIn(ctx: CommandContext, a: { userId: UserId; lines: { item: string; quantity: number }[] }): Promise<{ creditedCents: number } | 'short-line'>;
+  /** Move one owned unit to the recipient (resolved from their beach code
+      by the caller), log it, fold its inbox row — one statement, sender
+      row locked, hourly limit and block checked inside. ctx.requestId is
+      accepted and bound to actor + operation + payload digest with the
+      result stored as a receipt (plan §3.1); it is not yet mandatory
+      because the gift clients don't send one — replay/conflict semantics
+      apply whenever it is present. Write-set bound: <=5 writes (giver lot
+      decrement, recipient lot, gift log, unique_items owner, inbox row)
+      + <=1 receipt. */
+  giftItem(ctx: CommandContext, a: { from: UserId; to: UserId; toBeach: BeachId; item: string; perHourLimit: number }): Promise<GiftItemResult>;
+  /** Trade lines in, every line or none, player row locked. Lines are
+      pre-merged by item (<=20 lines, <=50 units each, caller-validated).
+      ctx.requestId accepted + bound as giftItem (trade-in clients don't
+      send one yet). Write-set bound: per line, <=2 writes per inventory
+      lot touched (lot decrement + trade record) + <=1 royalty reversal
+      per lot + <=2 credit/ledger; with lots consolidated (migration 56)
+      lots touched <= lines x distinct (unit value, royalty ref) groups,
+      hard-capped by 1,000 units worst case (plan §3.4) + <=1 receipt. */
+  tradeIn(ctx: CommandContext, a: { userId: UserId; lines: TradeInLine[] }): Promise<TradeInResult>;
   guideStep(ctx: CommandContext, a: { userId: UserId; step: string }): Promise<{ isNew: boolean; gift: string | null }>;
   claimReferral(ctx: CommandContext, a: { userId: UserId; code: string }): Promise<'claimed' | 'already' | 'cap' | 'own-code' | 'no-such-code'>;
 }
+
+export interface CreditPurchaseGrant { item: string; quantity: number; unitCents: number; mergeable: boolean; royaltyRef: string | null }
+export interface CreditPurchaseRoyalty {
+  offerId: string; creatorId: UserId; productId: string; offerStatus: string;
+  ref: string; paidCents: number; units: number; creditCents: number;
+}
+export type CreditPurchaseResult =
+  | { status: 'granted' | 'already'; paidCents: number; discountCents: number; creditCents: number }
+  | { status: 'insufficient'; neededCents: number; availableCents: number }
+  | { status: 'request-conflict' };
 
 export interface Money {
   /** Balance read exemplar (pg.ts): credit + creator-credit debt, in cents.
@@ -142,14 +176,32 @@ export interface Money {
       (locked). Missing user credits 0 and writes nothing — deliberate
       contract, same as bucksDb.creditBalance today. */
   credit(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<number>;
+  /** Bucks back out: take what's there, remainder becomes debt, ledger
+      the taken part — one statement. Write-set bound: <=2 writes. */
   clawBack(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<void>;
   settleStorePurchase(ctx: CommandContext, a: { userId: UserId; store: string; transactionId: string; productId: string; promoCode?: string }): Promise<'granted' | 'already' | 'refunded'>;
   settleWebOrder(ctx: CommandContext, a: { orderId: string; provider: 'xsolla' | 'stripe' }): Promise<'granted' | 'already' | 'refunded'>;
   revokePurchase(ctx: CommandContext, a: { store: string; transactionId: string }): Promise<'revoked' | 'in-progress' | 'unknown'>;
   redeemGiftCard(ctx: CommandContext, a: { userId: UserId; codeHash: string }): Promise<{ creditedCents: number } | 'invalid' | 'spent' | 'expired'>;
-  /** Extraction must make ctx.requestId mandatory here, bound to actor +
-      operation + payload digest (plan §3.1); see economy.giftItem. */
-  claimCreditPurchase(ctx: CommandContext, a: { userId: UserId; lines: { item: string; quantity: number }[] }): Promise<'granted' | 'already' | 'insufficient'>;
+  /** Replay check for a credit-shop requestId, before pricing: a stored
+      receipt (or legacy credit_shop_orders row) answers 'already' even
+      if the product has since left sale; a digest mismatch is
+      'request-conflict'; null = never seen. 0 writes. */
+  creditPurchaseReceipt(ctx: CommandContext, a: { userId: UserId; ref: string; freeOnly: boolean; payload: unknown }): Promise<CreditPurchaseResult | null>;
+  /** Credit-shop buy, priced by the caller under the offer locks: debit +
+      ledger + inventory lots + aggregated royalties (one per creator
+      offer, migration 57) + order/receipt, one transaction.
+      ctx.requestId is MANDATORY (the shop client persists one per basket)
+      and bound to actor + operation + full payload digest — the truncated
+      basket label in `ref` is not the binding (plan §3.1). Write-set
+      bound: <=3 (user debit, ledger, order) + <=1 lot per grant row
+      (<=20 lines' distinct item/value/ref groups) + <=3 per royalty
+      (royalty row, creator credit/ledger, submission counters; royalties
+      <= distinct creator offers in the basket) + 1 receipt. */
+  claimCreditPurchase(ctx: CommandContext, a: {
+    userId: UserId; ref: string; paidCents: number; freeOnly: boolean; payload: unknown;
+    grant: CreditPurchaseGrant[]; royalties: CreditPurchaseRoyalty[];
+  }): Promise<CreditPurchaseResult>;
   issueGiftCard(ctx: CommandContext, a: { id: string; codeHash: string; amountCents: number; expiresAt: number | null; note: string }): Promise<'issued' | 'hash-collision'>;
 }
 

@@ -41,7 +41,7 @@ import { HTTPException } from 'hono/http-exception';
 import { adminConsoleHtml, adminSignInHtml } from './adminPage.js';
 import { hashToken, newSessionToken, verifyGoogleIdToken } from './auth.js';
 import { BUCK, centsToBucks } from './bucks.js';
-import { clawBack, creditBalance } from './bucksDb.js';
+import { createPgStore } from './store/pg.js';
 import { BadBlob, inspectBlob } from './checkpoints.js';
 import { toBytes, type Db } from './db.js';
 import { formatCents, hashesEqual, hashGiftCode, isAdminEmail, isPromoCodeShape, newGiftCardCode, normalizePromoCode } from './giftCards.js';
@@ -1067,8 +1067,8 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
         [id],
       );
       if (!before) fail(404, 'no such user');
-      if (bucks > 0) await creditBalance(tx, id, bucks * BUCK, kind, reason, now);
-      else await clawBack(tx, id, Math.abs(bucks) * BUCK, kind, reason, now);
+      if (bucks > 0) await createPgStore(tx).money.credit({ now, actorId: actor }, { userId: id, cents: bucks * BUCK, kind, ref: reason });
+      else await createPgStore(tx).money.clawBack({ now, actorId: actor }, { userId: id, cents: Math.abs(bucks) * BUCK, kind, ref: reason });
       const [after] = await tx.query<{ credit_cents: number; creator_credit_debt_cents: number }>(
         'SELECT credit_cents, creator_credit_debt_cents FROM users WHERE id = $1',
         [id],
