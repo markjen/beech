@@ -1625,9 +1625,11 @@ describe('BeechStore wave 7 push + live + shore (Postgres)', () => {
     await store.comms.subscribePush(pctx, sub(a.user, a.sessionHash, 'https://push.example/1'));
     // Rebind the same endpoint to b: generation 0 -> 1, owner moves.
     await store.comms.subscribePush(pctx, sub(b.user, b.sessionHash, 'https://push.example/1'));
-    const rows = await db.query<{ user_id: string; generation: number }>(
+    const rows = await db.query<{ user_id: string; generation: string | number }>(
       'SELECT user_id, generation FROM push_subscriptions WHERE endpoint = $1', ['https://push.example/1']);
-    expect(rows).toEqual([{ user_id: b.user, generation: 1 }]);
+    // Real PG returns bigint as string, PGlite as number.
+    expect(rows.map((r) => ({ user_id: r.user_id, generation: Number(r.generation) })))
+      .toEqual([{ user_id: b.user, generation: 1 }]);
     // a cannot unsubscribe b's endpoint; b can.
     await store.comms.unsubscribePush(pctx, { userId: a.user, endpoint: 'https://push.example/1' });
     expect((await db.query('SELECT 1 FROM push_subscriptions WHERE endpoint = $1', ['https://push.example/1'])).length).toBe(1);
