@@ -104,10 +104,11 @@ export const MAPPERS: TableMapper[] = [
       'sand split to subdoc so shore lists never fetch it (plan §4.1); ' +
       'shape commitment (wave 4 beaches CRUD/shoreWalk): beach doc carries home, items, ' +
       'sections_rev, pier_attached/pier_site, neighbors {left,right} id denorms, ' +
-      'stretchEndEligible + stretchKey (padded created_at + id), publicEligible, stars — ' +
-      'migrator populates all; link/unlink/save/delete writers maintain them in-tx, and ' +
-      'the on-shore toggle writer must too (on_shore flips both stretchEndEligible and ' +
-      'publicEligible, as does a save: sand null -> saved)',
+      'stretchEndEligible + stretchKey (padded created_at + id), publicEligible, stars, ' +
+      'updated_at (null allowed; publicAnchor orderBy excludes docs missing stars/updated_at) — ' +
+      'migrator populates all; link/unlink/delete maintain neighbor denorms in-tx, and ' +
+      'save (sand null -> saved) + on-shore toggle writers must also maintain ' +
+      'stretchEndEligible/publicEligible in-tx, not just link/unlink/delete',
   }),
   M({
     table: 'neighbors',

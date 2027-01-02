@@ -875,6 +875,18 @@ describe('BeechStore wave 4 beaches CRUD + shoreWalk (Postgres)', () => {
     expect(await db.query('SELECT 1 FROM notes WHERE from_id = $1', [visitor])).toHaveLength(1);
     // Gift rate limit: masked as its own outcome, note rolls back too.
     expect(await visit({ note: 'again', item: 'pebble', giftPerHourLimit: 0 })).toEqual({ status: 'gift-rate-limited' });
+
+    // Ambient composition: a non-visited outcome does not roll back
+    // the composed transaction — later composed writes still commit.
+    await store.transact(async (uow) => {
+      expect(await uow.comms.visitBeach({ now: ctx.now }, {
+        userId: visitor, ownerId: owner, beachId: beach, shells: null, note: 'composed',
+        quick: false, item: 'no-such-item', day: '2027-01-01', notesPerHour: 5,
+        notesPerBeachDay: 3, ratingEveryMs: 86_400_000, giftPerHourLimit: 20,
+      })).toEqual({ status: 'gift-not-owned' });
+      await uow.beaches.star(ctx, { userId: visitor, beachId: beach, ownerId: owner, day: '2027-01-01' });
+    });
+    expect((await store.beaches.listFavorites(ctx, { userId: visitor })).map((b) => b.id)).toEqual([beach]);
     expect(await db.query('SELECT 1 FROM notes WHERE from_id = $1', [visitor])).toHaveLength(1);
 
     // Note suspension is checked under the sender lock.
@@ -882,6 +894,8 @@ describe('BeechStore wave 4 beaches CRUD + shoreWalk (Postgres)', () => {
     expect(await visit({ note: 'hello' })).toEqual({ status: 'notes-suspended', until: ctx.now + 86_400_000 });
     expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: visitor, freeTextAfterMs: 86_400_000 })).toBe(true);
     expect(await store.accounts.isNewAccount({ now: ctx.now + 90_000_000 }, { userId: visitor, freeTextAfterMs: 86_400_000 })).toBe(false);
+    // Missing account reads as NOT new (created_at ?? 0).
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: randomUUID(), freeTextAfterMs: 86_400_000 })).toBe(false);
   });
 });
 

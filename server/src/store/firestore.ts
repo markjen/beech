@@ -29,7 +29,9 @@
 //   publicEligible (on_shore + saved, maintained by save/on-shore
 //   writers), stars counter. The migrator
 //   must populate all of them (registry.ts beach/neighbors notes), else
-//   walk/listMine silently miss beaches.
+//   walk/listMine silently miss beaches. Every beach doc must also
+//   carry stars + updated_at (null allowed): publicAnchor's orderBy
+//   silently excludes docs missing either.
 // - users/{userId}.beachCount: tx-maintained counter (§4.4), the
 //   create-allowance check and beaches.count read it; create/delete/
 //   merge maintain it in-tx and the migrator populates it. Absent reads
@@ -697,7 +699,8 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         });
       },
       isNewAccount: async (ctx, { userId, freeTextAfterMs }) => {
-        if (!validId(userId)) return true;
+        // Missing/invalid reads as NOT new, matching PG's created_at ?? 0.
+        if (!validId(userId)) return false;
         const doc = await get(userRef(userId));
         return ctx.now - Number((doc.data() as Doc | undefined)?.created_at ?? 0) < freeTextAfterMs;
       },
@@ -1369,13 +1372,16 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // Most-starred public beach via the publicEligible denorm +
       // stars counter (Appendix C index); updated_at desc tie-break
       // matches PG's NULLS LAST (Firestore null sorts smallest), and
-      // the explicit documentId asc is PG's final b.id tiebreak —
-      // without it Firestore's implicit __name__ follows the last
-      // orderBy (desc) and a full stars+updated_at tie picks the
-      // opposite beach from PG.
+      // the explicit __name__ asc is PG's final b.id tie-break (the
+      // implicit __name__ order would follow updated_at desc and pick
+      // the opposite beach on a full tie). orderBy excludes docs
+      // missing stars/updated_at, so every beach doc must carry both
+      // (updated_at may be null) — create writes them, the migrator
+      // must populate them (header/registry obligation).
       publicAnchor: async () => {
         const snap = await queryGet(
-          db.collection('beaches').where('publicEligible', '==', true).orderBy('stars', 'desc').orderBy('updated_at', 'desc').orderBy(FieldPath.documentId(), 'asc').limit(1),
+          db.collection('beaches').where('publicEligible', '==', true)
+            .orderBy('stars', 'desc').orderBy('updated_at', 'desc').orderBy(FieldPath.documentId(), 'asc').limit(1),
         );
         const doc = snap.docs[0];
         return doc ? beachRow(doc.id, doc.data() as Doc) : null;

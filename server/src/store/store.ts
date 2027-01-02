@@ -123,7 +123,9 @@ export interface Accounts {
       without deleting the doc. Expiry stays the caller's call. */
   sessionUser(ctx: CommandContext, a: { tokenHash: string }): Promise<SessionUser | null>;
   /** Account younger than freeTextAfterMs (quick-notes-only window).
-      Missing account reads as new, matching today's lookup. 0 writes. */
+      A missing account (or invalid id) reads as NOT new, matching
+      today's lookup (created_at falls back to 0, far outside any
+      window). 0 writes. */
   isNewAccount(ctx: CommandContext, a: { userId: UserId; freeTextAfterMs: number }): Promise<boolean>;
   /** Start a session for a caller-minted token hash; a duplicate hash
       throws (PG PK), never reassigns. Write-set bound:
@@ -499,6 +501,12 @@ export interface Comms {
       rating alone folds into the day's ratings row. Caller validated
       shells/note/item and the own-beach/block pre-checks, as today;
       outcomes map back to the handler's exact statuses/messages.
+      Ambient composition: a non-'visited' outcome does NOT roll back
+      a composed ambient transaction (the outcome error is caught
+      inside the command, and no writes precede a non-visited outcome
+      — a non-sent gift writes nothing), so the ambient tx stays
+      healthy and the composer decides what the outcome means; do
+      not rely on rollback to undo earlier composed writes.
       Write-set bound: <=1 note + <=1 rating + <=1 inbox row/fold +
       the gift's bound when item is set. Firestore form waits on the
       gift inventory-lot shape + note-limit/suspension shapes (stubs.ts). */
@@ -556,8 +564,10 @@ export interface ReadModels {
   publicAnchor(ctx: CommandContext): Promise<NodeRow | null>;
   /** A beach's rating summary: count, average in shells (null until
       enough ratings to show), and the rater's own shells when raterId
-      is given. 0 writes; Firestore reads the beach doc counters +
-      ratings/{raterId} point read. */
+      is given. 0 writes; Firestore reads the beach doc counters
+      (rating_count/rating_avg, maintained by the visitBeach writer
+      when its Firestore form lands — stubs.ts) + ratings/{raterId}
+      point read. */
   beachRating(ctx: CommandContext, a: { beachId: BeachId; raterId?: UserId }): Promise<{ count: number; average: number | null; mine: number | null }>;
   shoreList(ctx: CommandContext, a: { sort: 'top' | 'rising' | 'new'; page: Page }): Promise<PageResult<Dto>>;
   searchBeaches(ctx: CommandContext, a: { query: string; page: Page }): Promise<PageResult<Dto>>;

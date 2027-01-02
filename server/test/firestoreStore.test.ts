@@ -800,6 +800,9 @@ describe('Firestore BeechStore exemplars', () => {
     expect(await store.beaches.resolveMine(ctx, { userId: 'someone-else', beachId: 'b1' })).toBeNull();
     expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: 'u1', freeTextAfterMs: 86_400_000 })).toBe(true);
     expect(await store.accounts.isNewAccount({ now: ctx.now + 90_000_000 }, { userId: 'u1', freeTextAfterMs: 86_400_000 })).toBe(false);
+    // Missing/invalid account reads as NOT new (PG created_at ?? 0 parity).
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: 'ghost', freeTextAfterMs: 86_400_000 })).toBe(false);
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: 'a/b', freeTextAfterMs: 86_400_000 })).toBe(false);
   });
 
   it('shoreWalk follows neighbor denorms, skips non-public, crosses stretches', async () => {
