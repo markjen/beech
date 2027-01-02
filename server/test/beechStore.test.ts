@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 87 declared - 28
-    // implemented = 59 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 101 declared - 48
+    // implemented = 53 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', ReadModels: 'readModels',
@@ -180,9 +180,19 @@ describe('BeechStore exemplars (Postgres)', () => {
       'comms.block', 'comms.unblock', 'comms.listBlocks', 'comms.isBlocked',
       'economy.giftItem', 'economy.tradeIn', 'money.clawBack',
       'money.claimCreditPurchase', 'money.creditPurchaseReceipt',
+      'accounts.findByIdentity', 'accounts.createAccount',
+      'accounts.ensureHomeBeach', 'accounts.refreshProviderName',
+      'accounts.refreshVerifiedEmail', 'accounts.startSession',
+      'accounts.pruneExpiredSessions', 'accounts.listSessions',
+      'accounts.endSession', 'accounts.getProfile', 'accounts.updateProfile',
+      'accounts.attachIdentity', 'accounts.listIdentities',
+      'accounts.storeAppleRefreshToken', 'accounts.appleRevocationTokens',
+      'accounts.issueLinkCode', 'accounts.lookupLinkCode',
+      'accounts.consumeLinkCode', 'accounts.claimEditSession',
+      'accounts.checkEditSession',
     ];
-    expect(declared.length).toBe(87);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(59);
+    expect(declared.length).toBe(101);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(53);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -618,6 +628,99 @@ describe('BeechStore wave 3 economy/money (Postgres)', () => {
       .toEqual({ status: 'insufficient', neededCents: 200, availableCents: 0 });
     await store.money.credit(ctx, { userId: poor, cents: 200, kind: 'pack', ref: 'buy' });
     expect((await store.money.claimCreditPurchase(c2, poorArgs)).status).toBe('granted');
+  });
+});
+
+describe('BeechStore wave 4 accounts/auth (Postgres)', () => {
+  it('identity resolution, creation collision, home beach, profile refresh', async () => {
+    const store = createPgStore(db);
+    const id = randomUUID();
+    const created = await store.accounts.createAccount(ctx, {
+      id, provider: 'google', sub: 'wave4-sub', name: 'Wave', neighborCode: 'WAVE41', email: 'w@example.com',
+    });
+    expect(created).toEqual({ status: 'created', profile: { id, name: 'Wave', nameChosen: false } });
+    expect(await store.accounts.findByIdentity(ctx, { provider: 'google', sub: 'wave4-sub' }))
+      .toEqual({ id, name: 'Wave', nameChosen: false });
+    expect(await store.accounts.findByIdentity(ctx, { provider: 'google', sub: 'nobody' })).toBeNull();
+    // Neighbor-code collision throws for the handler's retry, as today.
+    await expect(store.accounts.createAccount(ctx, {
+      id: randomUUID(), provider: 'apple', sub: 'wave4-other', name: 'Other', neighborCode: 'WAVE41', email: null,
+    })).rejects.toThrow();
+    await store.accounts.ensureHomeBeach(ctx, { userId: id });
+    await store.accounts.ensureHomeBeach(ctx, { userId: id }); // idempotent
+    const beaches = await db.query<{ code: string; home: boolean }>('SELECT code, home FROM beach WHERE id = $1', [id]);
+    expect(beaches).toEqual([{ code: 'WAVE41', home: true }]);
+    // Provider rename applies until a screen name is chosen.
+    expect(await store.accounts.refreshProviderName(ctx, { userId: id, name: 'Waverly' })).toBe('Waverly');
+    expect(await store.accounts.updateProfile(ctx, { userId: id, name: 'Chosen' })).toEqual({ id, name: 'Chosen' });
+    expect(await store.accounts.refreshProviderName(ctx, { userId: id, name: 'Provider' })).toBe('Chosen');
+    expect(await store.accounts.getProfile(ctx, { userId: id })).toEqual({ id, name: 'Chosen' });
+    expect(await store.accounts.getProfile(ctx, { userId: randomUUID() })).toBeNull();
+    expect(await store.accounts.updateProfile(ctx, { userId: randomUUID(), name: 'Ghost' })).toBeNull();
+    await store.accounts.refreshVerifiedEmail(ctx, { userId: id, email: 'new@example.com' });
+    const emails = await db.query<{ email: string }>('SELECT email FROM users WHERE id = $1', [id]);
+    expect(emails).toEqual([{ email: 'new@example.com' }]);
+  });
+
+  it('sessions: start/list/prune/end, expiry passthrough', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    await store.accounts.startSession(ctx, { userId: user, tokenHash: 'wave4-old', ttlMs: -1000 });
+    await store.accounts.startSession({ now: ctx.now + 1000 }, { userId: user, tokenHash: 'wave4-new', ttlMs: 86_400_000 });
+    expect((await store.accounts.listSessions(ctx, { userId: user })).map((s) => s.tokenHash))
+      .toEqual(['wave4-new', 'wave4-old']);
+    await store.accounts.pruneExpiredSessions(ctx, { userId: user });
+    expect((await store.accounts.listSessions(ctx, { userId: user })).map((s) => s.tokenHash)).toEqual(['wave4-new']);
+    expect(await store.accounts.sessionUser(ctx, { tokenHash: 'wave4-new' }))
+      .toMatchObject({ id: user, expiresAt: ctx.now + 1000 + 86_400_000 });
+    await store.accounts.endSession(ctx, { tokenHash: 'wave4-new' });
+    await store.accounts.endSession(ctx, { tokenHash: 'wave4-new' }); // repeat is a no-op
+    expect(await store.accounts.sessionUser(ctx, { tokenHash: 'wave4-new' })).toBeNull();
+    expect(await store.accounts.listSessions(ctx, { userId: user })).toEqual([]);
+  });
+
+  it('attach/list identities and Apple token storage/revocation read', async () => {
+    const store = createPgStore(db);
+    const a = await seedUser();
+    const b = await seedUser();
+    expect(await store.accounts.attachIdentity(ctx, { userId: a, provider: 'apple', sub: 'wave4-apple' })).toBe('attached');
+    expect(await store.accounts.attachIdentity(ctx, { userId: a, provider: 'apple', sub: 'wave4-apple' })).toBe('already-mine');
+    expect(await store.accounts.attachIdentity(ctx, { userId: b, provider: 'apple', sub: 'wave4-apple' })).toBe('owned-by-other');
+    expect(await store.accounts.listIdentities(ctx, { userId: a })).toEqual(['apple']);
+    expect(await store.accounts.appleRevocationTokens(ctx, { userId: a })).toEqual([]);
+    await store.accounts.storeAppleRefreshToken(ctx, { sub: 'wave4-apple', clientId: 'com.example', refreshToken: 'secret-token' });
+    expect(await store.accounts.appleRevocationTokens(ctx, { userId: a }))
+      .toEqual([{ refreshToken: 'secret-token', clientId: 'com.example' }]);
+    // Missing identity: storage is a no-op, as the UPDATE was.
+    await store.accounts.storeAppleRefreshToken(ctx, { sub: 'nobody', clientId: 'x', refreshToken: 'y' });
+  });
+
+  it('link codes: issue replaces, lookup, consume exactly once, expiry', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const first = await store.accounts.issueLinkCode(ctx, { userId: user, codeHash: 'wave4-code-1', ttlMs: 600_000 });
+    expect(first.expiresAt).toBe(ctx.now + 600_000);
+    await store.accounts.issueLinkCode(ctx, { userId: user, codeHash: 'wave4-code-2', ttlMs: 600_000 });
+    expect(await store.accounts.lookupLinkCode(ctx, { codeHash: 'wave4-code-1' })).toBeNull();
+    expect(await store.accounts.lookupLinkCode(ctx, { codeHash: 'wave4-code-2' }))
+      .toEqual({ userId: user, expiresAt: ctx.now + 600_000 });
+    expect(await store.accounts.consumeLinkCode(ctx, { codeHash: 'wave4-code-2' })).toBe(user);
+    expect(await store.accounts.consumeLinkCode(ctx, { codeHash: 'wave4-code-2' })).toBeNull();
+    await store.accounts.issueLinkCode(ctx, { userId: user, codeHash: 'wave4-code-3', ttlMs: 1000 });
+    expect(await store.accounts.consumeLinkCode({ now: ctx.now + 1000 }, { codeHash: 'wave4-code-3' })).toBeNull();
+  });
+
+  it('edit session claim fences the previous holder; heartbeat touches only the holder', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    expect(await store.accounts.claimEditSession(ctx, { userId: user, token: 'edit-1' })).toEqual({ wasEditing: false });
+    expect(await store.accounts.checkEditSession(ctx, { userId: user, token: 'edit-1', touch: false })).toBe(true);
+    expect(await store.accounts.claimEditSession({ now: ctx.now + 1000 }, { userId: user, token: 'edit-2' }))
+      .toEqual({ wasEditing: true });
+    expect(await store.accounts.checkEditSession(ctx, { userId: user, token: 'edit-1', touch: true })).toBe(false);
+    expect(await store.accounts.checkEditSession({ now: ctx.now + 2000 }, { userId: user, token: 'edit-2', touch: true })).toBe(true);
+    const rows = await db.query<{ last_seen_at: string }>('SELECT last_seen_at FROM edit_sessions WHERE user_id = $1', [user]);
+    expect(Number(rows[0].last_seen_at)).toBe(ctx.now + 2000);
   });
 });
 

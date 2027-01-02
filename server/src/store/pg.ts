@@ -8,10 +8,11 @@
 // accounts.sessionUser, readModels.voteCounts), wave 2 beaches/social
 // (beaches.star/unstar/listFavorites/linkNeighbors, readModels.voteCount/
 // myVote/toggleVote), wave 3 comms (inbox/inboxSummary/markRead/
-// appendInbox/foldDay/block/unblock/listBlocks/isBlocked/reportNote), and
+// appendInbox/foldDay/block/unblock/listBlocks/isBlocked/reportNote),
 // wave 3 economy/money (economy.giftItem/tradeIn,
 // money.clawBack/claimCreditPurchase/creditPurchaseReceipt — pgEconomy.ts),
-// whose call sites are migrated. Everything else
+// and wave 4 accounts/auth (identity/session/profile/link-code/edit-session
+// — pgAccounts.ts), whose call sites are migrated. Everything else
 // throws NotImplementedError;
 // NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
 
@@ -23,6 +24,13 @@ import { stubArea } from './stubs.js';
 import {
   pgClaimCreditPurchase, pgCreditPurchaseReceipt, pgGiftItem, pgMoneyClawBack, pgMoneyCredit, pgTradeIn,
 } from './pgEconomy.js';
+import {
+  pgAppleRevocationTokens, pgAttachIdentity, pgCheckEditSession, pgClaimEditSession,
+  pgConsumeLinkCode, pgCreateAccount, pgEndSession, pgEnsureHomeBeach, pgFindByIdentity,
+  pgGetProfile, pgIssueLinkCode, pgListIdentities, pgListSessions, pgLookupLinkCode,
+  pgPruneExpiredSessions, pgRefreshProviderName, pgRefreshVerifiedEmail, pgStartSession,
+  pgStoreAppleRefreshToken, pgUpdateProfile,
+} from './pgAccounts.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
@@ -54,6 +62,27 @@ export function createPgStore(db: Db): BeechStore {
   const store: BeechStore = {
     accounts: {
       ...stubArea('accounts'),
+      // Wave 4 accounts/auth: verbatim SQL in pgAccounts.ts.
+      findByIdentity: (ctx, a) => pgFindByIdentity(db, ctx, a),
+      createAccount: (ctx, a) => pgCreateAccount(db, ctx, a),
+      ensureHomeBeach: (ctx, a) => pgEnsureHomeBeach(db, ctx, a),
+      refreshProviderName: (ctx, a) => pgRefreshProviderName(db, ctx, a),
+      refreshVerifiedEmail: (ctx, a) => pgRefreshVerifiedEmail(db, ctx, a),
+      startSession: (ctx, a) => pgStartSession(db, ctx, a),
+      pruneExpiredSessions: (ctx, a) => pgPruneExpiredSessions(db, ctx, a),
+      listSessions: (ctx, a) => pgListSessions(db, ctx, a),
+      endSession: (ctx, a) => pgEndSession(db, ctx, a),
+      getProfile: (ctx, a) => pgGetProfile(db, ctx, a),
+      updateProfile: (ctx, a) => pgUpdateProfile(db, ctx, a),
+      attachIdentity: (ctx, a) => pgAttachIdentity(db, ctx, a),
+      listIdentities: (ctx, a) => pgListIdentities(db, ctx, a),
+      storeAppleRefreshToken: (ctx, a) => pgStoreAppleRefreshToken(db, ctx, a),
+      appleRevocationTokens: (ctx, a) => pgAppleRevocationTokens(db, ctx, a),
+      issueLinkCode: (ctx, a) => pgIssueLinkCode(db, ctx, a),
+      lookupLinkCode: (ctx, a) => pgLookupLinkCode(db, ctx, a),
+      consumeLinkCode: (ctx, a) => pgConsumeLinkCode(db, ctx, a),
+      claimEditSession: (ctx, a) => pgClaimEditSession(db, ctx, a),
+      checkEditSession: (ctx, a) => pgCheckEditSession(db, ctx, a),
       // Verbatim from requireUser (app.ts): session row joined to its user.
       // Expiry is the caller's call against its clock, as today.
       sessionUser: async (_ctx, { tokenHash }) => {

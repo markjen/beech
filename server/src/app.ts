@@ -315,6 +315,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       ? (refreshToken: string, clientId: string) =>
           revokeAppleToken(refreshToken, clientId, cfg.appleAuthKey!, fetch, (cfg.now ?? Date.now)())
       : undefined);
+  const app = new Hono<Env>();
+  // the sea keeps working while nobody has a beach open (docs/LIVE_SIM.md)
+  const liveClock = () => cfg.now?.() ?? Date.now();
+  // BeechStore boundary (Firestore migration #330): extracted commands go
+  // through here; Postgres-served until cutover (plan §2.7, §12 Stage 3).
+  const store = createPgStore(db);
+  const sctx = () => ({ now: liveClock(), nowAfterLock: liveClock });
   const saveAppleRefreshToken = async (
     sub: string,
     clientId: string | undefined,
@@ -324,21 +331,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (!exchangeAppleCode || !authorizationCode || !clientId) return;
     try {
       const refreshToken = await exchangeAppleCode(authorizationCode, clientId, redirectUri);
-      await db.query(
-        "UPDATE user_identities SET apple_refresh_token = $1, apple_client_id = $2 WHERE provider = 'apple' AND provider_sub = $3",
-        [refreshToken, clientId, sub],
-      );
+      await store.accounts.storeAppleRefreshToken(sctx(), { sub, clientId, refreshToken });
     } catch (e) {
       logEvent('apple_token_exchange_failed', { message: (e as Error).message }, 'WARNING');
     }
   };
-  const app = new Hono<Env>();
-  // the sea keeps working while nobody has a beach open (docs/LIVE_SIM.md)
-  const liveClock = () => cfg.now?.() ?? Date.now();
-  // BeechStore boundary (Firestore migration #330): extracted reads go
-  // through here; Postgres-served until cutover (plan §2.7, §12 Stage 3).
-  const store = createPgStore(db);
-  const sctx = () => ({ now: liveClock(), nowAfterLock: liveClock });
   const live = createLiveBeaches(db, liveClock, cfg.live ?? liveConfig(), (e) => logEvent(String(e.event), e));
 
   // Request logging (httpLogger) is mounted once, on the root app in
@@ -404,55 +401,36 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   /** Find or create the account for a verified identity and start a game session for it. */
   async function createSession(who: VerifiedIdentity | { provider: 'dev'; sub: string; name: string }) {
     const now = (cfg.now ?? Date.now)();
+    const ctx = { now };
     const email = 'email' in who ? who.email ?? null : null;
-    let rows = await db.query<User & { name_chosen?: boolean }>(
-      'SELECT u.id, u.name, u.name_chosen FROM user_identities ui JOIN users u ON u.id = ui.user_id WHERE ui.provider = $1 AND ui.provider_sub = $2',
-      [who.provider, who.sub],
-    );
-    let user = rows[0];
+    let user = await store.accounts.findByIdentity(ctx, { provider: who.provider, sub: who.sub });
     if (!user) {
       // a fresh neighbor code; retry on the (very unlikely) collision
       for (let attempt = 0; attempt < 5 && !user; attempt++) {
         try {
-          rows = await db.query<User>(
-            'INSERT INTO users (id, provider, provider_sub, name, neighbor_code, email, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, name',
-            [crypto.randomUUID(), who.provider, who.sub, who.name, newNeighborCode(), email, now],
-          );
-          user = rows[0];
-          await db.query(
-            'INSERT INTO user_identities (provider, provider_sub, user_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
-            [who.provider, who.sub, user!.id, now],
-          );
+          const created = await store.accounts.createAccount(ctx, {
+            id: crypto.randomUUID(), provider: who.provider, sub: who.sub, name: who.name,
+            neighborCode: newNeighborCode(), email,
+          });
+          if (created.status !== 'created') throw new Error(`account creation collision: ${created.status}`);
+          user = created.profile;
         } catch (e) {
           if (attempt === 4) throw e;
         }
       }
-    } else if (who.name && who.name !== user.name && !user.name_chosen) {
-      const updated = await db.query<{ name: string }>(
-        'UPDATE users SET name = $1 WHERE id = $2 AND NOT name_chosen RETURNING name',
-        [who.name, user.id],
-      );
-      if (updated[0]) user.name = updated[0].name;
+    } else if (who.name && who.name !== user.name && !user.nameChosen) {
+      const name = await store.accounts.refreshProviderName(ctx, { userId: user.id, name: who.name });
+      if (name !== null) user = { ...user, name };
     }
     // a Google sign-in refreshes the verified email (the admin console
     // searches by it); an unverified or absent address never overwrites a stored one
-    if (email) await db.query('UPDATE users SET email = $1 WHERE id = $2 AND (email IS NULL OR email <> $1)', [email, user!.id]);
+    if (email) await store.accounts.refreshVerifiedEmail(ctx, { userId: user!.id, email });
     // everyone has a home beach: its id is theirs, its code their neighbor code
-    await db.query(
-      `INSERT INTO beach (id, owner_id, code, home, created_at)
-       SELECT id, id, neighbor_code, true, created_at FROM users WHERE id = $1
-       ON CONFLICT DO NOTHING`,
-      [user!.id],
-    );
+    await store.accounts.ensureHomeBeach(ctx, { userId: user!.id });
     const token = newSessionToken();
     const tokenHash = await hashToken(token);
-    await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
-      tokenHash,
-      user!.id,
-      now,
-      now + SESSION_DAYS * 86400000,
-    ]);
-    await db.query('DELETE FROM sessions WHERE user_id = $1 AND expires_at < $2', [user!.id, now]);
+    await store.accounts.startSession(ctx, { userId: user!.id, tokenHash, ttlMs: SESSION_DAYS * 86400000 });
+    await store.accounts.pruneExpiredSessions(ctx, { userId: user!.id });
     return { token, tokenHash, user: { id: user!.id, name: user!.name } };
   }
 
@@ -716,7 +694,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   });
 
   app.post('/auth/logout', requireUser, async (c) => {
-    await db.query('DELETE FROM sessions WHERE token_hash = $1', [c.get('tokenHash')]);
+    await store.accounts.endSession(sctx(), { tokenHash: c.get('tokenHash') });
     return c.body(null, 204);
   });
 
@@ -725,10 +703,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const b = await body<{ name?: unknown }>(c);
     const chk = checkScreenName(b.name);
     if (!chk.ok) return fail(400, chk.reason);
-    const [updated] = await db.query<User>(
-      'UPDATE users SET name = $1, name_chosen = true WHERE id = $2 RETURNING id, name',
-      [chk.text, me],
-    );
+    const updated = await store.accounts.updateProfile(sctx(), { userId: me, name: chk.text });
     if (!updated) fail(404, 'no such user');
     return c.json({ user: updated });
   };
@@ -753,15 +728,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.post('/edit-session', requireUser, async (c) => {
     const me = c.get('user').id;
     const token = crypto.randomUUID();
-    const wasEditing = await withPlayerWriteLock(me, async (tx) => {
-      const prev = await tx.query('SELECT 1 FROM edit_sessions WHERE user_id = $1', [me]);
-      await tx.query(
-        `INSERT INTO edit_sessions (user_id, token, created_at, last_seen_at) VALUES ($1, $2, $3, $3)
-         ON CONFLICT (user_id) DO UPDATE SET token = EXCLUDED.token, created_at = EXCLUDED.created_at, last_seen_at = EXCLUDED.last_seen_at`,
-        [me, token, Date.now()],
-      );
-      return prev.length > 0;
-    });
+    const { wasEditing } = await store.accounts.claimEditSession(sctx(), { userId: me, token });
     if (wasEditing) logEvent('edit_takeover', {}, 'INFO');
     return c.json({ token });
   });
@@ -769,9 +736,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.get('/edit-session', requireUser, async (c) => {
     const sent = c.req.header('X-Edit-Token');
     if (!sent) return c.json({ active: false });
-    const rows = await db.query<{ token: string }>('SELECT token FROM edit_sessions WHERE user_id = $1', [c.get('user').id]);
-    const active = !!rows[0] && rows[0].token === sent;
-    if (active) await db.query('UPDATE edit_sessions SET last_seen_at = $2 WHERE user_id = $1', [c.get('user').id, Date.now()]);
+    const active = await store.accounts.checkEditSession(sctx(), { userId: c.get('user').id, token: sent, touch: true });
     return c.json({ active });
   });
 
@@ -781,8 +746,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // no token at all: an app from before edit sessions — it can't prove it
     // is the editor, so it reloads to save (the same 426 as other old apps)
     if (!sent) outdated(c, 'no X-Edit-Token');
-    const rows = await q.query<{ token: string }>('SELECT token FROM edit_sessions WHERE user_id = $1', [c.get('user').id]);
-    if (!rows[0] || rows[0].token !== sent) fail(409, 'fenced');
+    const active = await createPgStore(q).accounts.checkEditSession(sctx(), { userId: c.get('user').id, token: sent!, touch: false });
+    if (!active) fail(409, 'fenced');
   };
   /**
    * Run a beach write as one transaction holding the player's row lock, so
@@ -808,14 +773,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const userId = c.get('user').id;
     const code = newLinkCode();
     const codeHash = await hashToken(normalizeLinkCode(code));
-    const expiresAt = now + LINK_CODE_TTL_MS;
-    await db.query('DELETE FROM account_link_codes WHERE user_id = $1 OR expires_at <= $2', [userId, now]);
-    await db.query('INSERT INTO account_link_codes (code_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
-      codeHash,
-      userId,
-      now,
-      expiresAt,
-    ]);
+    const { expiresAt } = await store.accounts.issueLinkCode({ now }, { userId, codeHash, ttlMs: LINK_CODE_TTL_MS });
     return c.json({ code, expiresAt });
   });
 
@@ -824,13 +782,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const normalized = normalizeLinkCode(code ?? '');
     if (normalized.length !== 8) fail(400, 'enter the 8-character link code');
     const codeHash = await hashToken(normalized);
-    const rows = await db.query<{ user_id: string; expires_at: string }>(
-      'SELECT user_id, expires_at FROM account_link_codes WHERE code_hash = $1',
-      [codeHash],
-    );
-    const row = rows[0];
-    if (!row || Number(row.expires_at) <= now) fail(404, 'that link code is invalid or has expired');
-    return { targetId: row.user_id, codeHash };
+    const row = await store.accounts.lookupLinkCode({ now }, { codeHash });
+    if (!row || row.expiresAt <= now) fail(404, 'that link code is invalid or has expired');
+    return { targetId: row!.userId, codeHash };
   };
 
   /** What redeeming this code would do — shown before the user confirms. */
@@ -862,11 +816,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       const plan = await planAccountMerge(tx, targetId, currentId, now, BEACH_CAP);
       if (plan.preview.blocks.length) return { blocked: plan.preview };
       if (!plan.preview.empty && confirmed !== true) return { needsConfirm: plan.preview };
-      const claimed = await tx.query<{ user_id: string }>(
-        'DELETE FROM account_link_codes WHERE code_hash = $1 AND expires_at > $2 RETURNING user_id',
-        [codeHash, now],
-      );
-      if (!claimed.length || claimed[0].user_id !== targetId) return { gone: true };
+      const claimed = await createPgStore(tx).accounts.consumeLinkCode({ now }, { codeHash });
+      if (claimed !== targetId) return { gone: true };
       await executeAccountMerge(tx, plan, now);
       return { merged: plan.preview };
     });
@@ -876,31 +827,24 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     }
     if (outcome.gone) fail(404, 'that link code is invalid or has expired');
 
-    const targetRows = await db.query<User>('SELECT id, name FROM users WHERE id = $1', [targetId]);
-    const targetUser = targetRows[0];
+    const targetUser = await store.accounts.getProfile({ now }, { userId: targetId });
     if (!targetUser) fail(404, 'target account no longer exists');
 
     const token = newSessionToken();
-    await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
-      await hashToken(token),
-      targetUser.id,
-      now,
-      now + SESSION_DAYS * 86400000,
-    ]);
+    await store.accounts.startSession({ now }, {
+      userId: targetUser!.id, tokenHash: await hashToken(token), ttlMs: SESSION_DAYS * 86400000,
+    });
     return c.json({ token, user: targetUser, merged: outcome.merged });
   });
 
   app.delete('/account', requireUser, async (c) => {
     const userId = c.get('user').id;
     if (revokeApple) {
-      const tokens = await db.query<{ apple_refresh_token: string; apple_client_id: string }>(
-        "SELECT apple_refresh_token, apple_client_id FROM user_identities WHERE user_id = $1 AND provider = 'apple' AND apple_refresh_token IS NOT NULL AND apple_client_id IS NOT NULL",
-        [userId],
-      );
+      const tokens = await store.accounts.appleRevocationTokens(sctx(), { userId });
       for (const row of tokens) {
         try {
-          await revokeApple(row.apple_refresh_token, row.apple_client_id);
-          logEvent('apple_token_revoked', { clientId: row.apple_client_id });
+          await revokeApple(row.refreshToken, row.clientId);
+          logEvent('apple_token_revoked', { clientId: row.clientId });
         } catch (e) {
           logEvent('apple_token_revoke_failed', { message: (e as Error).message }, 'WARNING');
         }
@@ -920,11 +864,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const ATTACHABLE = ['google', 'apple', 'steam'] as const;
   type AttachableProvider = (typeof ATTACHABLE)[number];
   const identitiesOf = async (userId: string): Promise<AttachableProvider[]> => {
-    const rows = await db.query<{ provider: string }>(
-      'SELECT provider FROM user_identities WHERE user_id = $1 ORDER BY provider',
-      [userId],
-    );
-    return rows.map((r) => r.provider).filter((p): p is AttachableProvider => (ATTACHABLE as readonly string[]).includes(p));
+    const providers = await store.accounts.listIdentities(sctx(), { userId });
+    return providers.filter((p): p is AttachableProvider => (ATTACHABLE as readonly string[]).includes(p));
   };
   app.get('/account/identities', requireUser, async (c) => {
     return c.json({ identities: await identitiesOf(c.get('user').id) });
@@ -950,28 +891,17 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       if (e instanceof HTTPException) throw e;
       return fail(401, `${provider} sign-in failed: ${(e as Error).message}`);
     }
-    const attached = await db.withTransaction(async (tx) => {
-      const rows = await tx.query<{ user_id: string }>(
-        'SELECT user_id FROM user_identities WHERE provider = $1 AND provider_sub = $2',
-        [who.provider, who.sub],
+    const outcome = await store.accounts.attachIdentity(sctx(), { userId: me, provider: who.provider, sub: who.sub });
+    if (outcome === 'owned-by-other') {
+      fail(
+        409,
+        `that ${provider} sign-in is already linked to another Beech account. To use it here, sign in with that account and delete this one first, or link this account to it with a link code from the other device.`,
       );
-      const owner = rows[0]?.user_id;
-      if (owner && owner !== me) {
-        fail(
-          409,
-          `that ${provider} sign-in is already linked to another Beech account. To use it here, sign in with that account and delete this one first, or link this account to it with a link code from the other device.`,
-        );
-      }
-      if (owner === me) return false;
-      await tx.query(
-        'INSERT INTO user_identities (provider, provider_sub, user_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
-        [who.provider, who.sub, me, (cfg.now ?? Date.now)()],
-      );
-      return true;
-    });
+    }
+    const attached = outcome === 'attached';
     // a Google attach refreshes the verified email, as a Google sign-in does
     if (attached && 'email' in who && who.email) {
-      await db.query('UPDATE users SET email = $1 WHERE id = $2 AND (email IS NULL OR email <> $1)', [who.email, me]);
+      await store.accounts.refreshVerifiedEmail(sctx(), { userId: me, email: who.email });
     }
     if (who.provider === 'apple') {
       await saveAppleRefreshToken(who.sub, who.clientId, authorizationCode, redirectUri);

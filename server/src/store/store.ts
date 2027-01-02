@@ -27,13 +27,16 @@
 //   commit. Merge/delete/system fan-out are sagas with 'in-progress'
 //   outcomes Postgres never returns — a named leak, not a hidden one.
 //
-// Status: Stage 3 extraction waves 1-3: beaches.byCode/byId/star/unstar/
+// Status: Stage 3 extraction waves 1-4: beaches.byCode/byId/star/unstar/
 // listFavorites/linkNeighbors, money.balance/credit/clawBack/
 // claimCreditPurchase/creditPurchaseReceipt, economy.giftItem/tradeIn,
-// accounts.sessionUser, readModels.voteCounts/voteCount/myVote/toggleVote
+// readModels.voteCounts/voteCount/myVote/toggleVote
 // are implemented on Postgres with call sites migrated; wave 3 (comms)
 // adds inbox/inboxSummary/markRead/appendInbox/foldDay/block/unblock/
-// listBlocks/isBlocked/reportNote on Postgres + Firestore shapes. The rest throw
+// listBlocks/isBlocked/reportNote on Postgres + Firestore shapes; wave 4
+// (accounts/auth) adds identity resolution/creation, sessions, profile,
+// link codes, identity attach/list, Apple-token storage, and edit-session
+// claim/check on both backends (merge/delete sagas stay tracked). The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -58,16 +61,121 @@ export interface SessionUser {
   expiresAt: number;
 }
 
+export interface AccountProfile {
+  id: UserId;
+  name: string;
+  nameChosen: boolean;
+}
+
+export type CreateAccountResult =
+  | { status: 'created'; profile: AccountProfile }
+  | { status: 'identity-taken' | 'code-taken' };
+
+export interface SessionInfo {
+  /** SHA-256 of the bearer token — the session's id, never the token. */
+  tokenHash: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface Accounts {
-  findByIdentity(ctx: CommandContext, a: { provider: string; sub: string }): Promise<Dto | null>;
-  createWithHomeBeach(ctx: CommandContext, a: { id: UserId; provider: string; sub: string; name: string; neighborCode: string; email: string | null }): Promise<'created' | 'identity-taken'>;
+  /** Sign-in identity resolution: the account a verified provider
+      identity belongs to. Privacy-authoritative (§2.7): PG-served until
+      cutover. 0 writes; reads identity sentinel + user (Firestore:
+      identities/{provider}_{hash(sub)} -> users/{id}, one snapshot). */
+  findByIdentity(ctx: CommandContext, a: { provider: string; sub: string }): Promise<AccountProfile | null>;
+  /** One account-creation attempt with caller-minted id + neighbor code
+      (the sign-in handler retries collisions with fresh candidates, as
+      today). Postgres runs the verbatim user + identity inserts and a
+      unique violation still throws for the handler's retry; Firestore
+      decides identity/code ownership from the sentinel read set and
+      returns 'identity-taken'/'code-taken' with no partial writes.
+      Neither form resolves a concurrent sign-in to the winner's account
+      — that atomic create-or-resolve is decision D11, not smuggled in.
+      Write-set bound: user + identity + neighborCodes sentinel. */
+  createAccount(ctx: CommandContext, a: { id: UserId; provider: string; sub: string; name: string; neighborCode: string; email: string | null }): Promise<CreateAccountResult>;
+  /** Everyone has a home beach (id == user id, code == neighbor code);
+      create it if missing, else no-op (PG ON CONFLICT DO NOTHING: a
+      code already naming another beach succeeds without one, never
+      fails sign-in; Firestore also repairs a missing beachCodes
+      sentinel for an existing beach). Write-set bound: ≤1 beach +
+      ≤1 beachCodes sentinel. */
+  ensureHomeBeach(ctx: CommandContext, a: { userId: UserId }): Promise<void>;
+  /** Provider name refresh on sign-in: applies only while the user has
+      not chosen a screen name; returns the resulting name, or null for
+      a missing user. Write-set bound: ≤1 user. (Firestore owner-name
+      denorm propagation to beach docs is the versioned projection of
+      plan §4.1, not this command.) */
+  refreshProviderName(ctx: CommandContext, a: { userId: UserId; name: string }): Promise<string | null>;
+  /** Verified-email refresh (Google sign-in/attach): an absent address
+      never reaches here, so a stored one is never blanked.
+      Write-set bound: ≤1 user. */
+  refreshVerifiedEmail(ctx: CommandContext, a: { userId: UserId; email: string }): Promise<void>;
   /** Privacy-authoritative (plan §2.7): PG-served until cutover.
-      Write-set bound: 0 writes; reads ≤1 session + its user. */
+      Write-set bound: 0 writes; reads ≤1 session + its user. Firestore
+      sessions/{tokenHash} carries the user's sessionGeneration at
+      issue; a generation bump (merge freeze, §5.1) invalidates it
+      without deleting the doc. Expiry stays the caller's call. */
   sessionUser(ctx: CommandContext, a: { tokenHash: string }): Promise<SessionUser | null>;
+  /** Start a session for a caller-minted token hash; a duplicate hash
+      throws (PG PK), never reassigns. Write-set bound:
+      1 session doc/row (Firestore stamps sessionGeneration + TTL). */
   startSession(ctx: CommandContext, a: { userId: UserId; tokenHash: string; ttlMs: number }): Promise<void>;
+  /** Delete the user's expired sessions (sign-in cleanup).
+      Write-set bound: the user's expired sessions, batched ≤500/tx on
+      Firestore (ambient transact: bounded by the caller's composition). */
+  pruneExpiredSessions(ctx: CommandContext, a: { userId: UserId }): Promise<void>;
+  /** The user's sessions, newest first. 0 writes; reads the user's
+      sessions (index sessions(userId, expiresAt), Appendix C). */
+  listSessions(ctx: CommandContext, a: { userId: UserId }): Promise<SessionInfo[]>;
+  /** Revoke one session by token hash (logout); missing is a no-op.
+      Write-set bound: ≤1 session delete. */
   endSession(ctx: CommandContext, a: { tokenHash: string }): Promise<void>;
+  /** Profile read. 0 writes; reads ≤1 user. */
+  getProfile(ctx: CommandContext, a: { userId: UserId }): Promise<{ id: UserId; name: string } | null>;
+  /** Chosen screen name (marks name_chosen). Null for a missing user.
+      Write-set bound: ≤1 user (owner-name projection as above). */
+  updateProfile(ctx: CommandContext, a: { userId: UserId; name: string }): Promise<{ id: UserId; name: string } | null>;
+  /** Attach a verified identity to the signed-in account; never moves
+      data. A missing user throws (PG FK), leaving no dangling identity.
+      Write-set bound: ≤1 identity sentinel. */
   attachIdentity(ctx: CommandContext, a: { userId: UserId; provider: string; sub: string }): Promise<'attached' | 'already-mine' | 'owned-by-other'>;
+  /** Providers attached to the account, alphabetical. 0 writes. */
+  listIdentities(ctx: CommandContext, a: { userId: UserId }): Promise<string[]>;
+  /** Store the Apple refresh token for revocation on delete. The token
+      is a secret: it never enters logs, manifests, or the command
+      journal (§2.7). Missing identity is a no-op. Write-set: ≤1. */
+  storeAppleRefreshToken(ctx: CommandContext, a: { sub: string; clientId: string; refreshToken: string }): Promise<void>;
+  /** Apple tokens to revoke before account deletion (the delete itself
+      is the §5.4 saga, still tracked). 0 writes. */
+  appleRevocationTokens(ctx: CommandContext, a: { userId: UserId }): Promise<{ refreshToken: string; clientId: string }[]>;
+  /** Issue a one-time link code (caller-minted hash), replacing the
+      user's previous code. Postgres also sweeps every expired code;
+      Firestore leaves expired codes to TTL (lookup/consume check
+      expiry either way). Write-set bound: 1 code + own prior codes,
+      Firestore batched ≤500 writes/tx (ambient transact: bounded by
+      the caller's composition). */
+  issueLinkCode(ctx: CommandContext, a: { userId: UserId; codeHash: string; ttlMs: number }): Promise<{ expiresAt: number }>;
+  /** The account a link code belongs to, expiry included for the
+      caller's check. 0 writes; reads ≤1 code. */
+  lookupLinkCode(ctx: CommandContext, a: { codeHash: string }): Promise<{ userId: UserId; expiresAt: number } | null>;
+  /** Consume a link code exactly once: delete + return its owner, or
+      null when missing/expired. Runs inside the merge transaction on
+      Postgres (tx-bound store); the merge saga itself stays tracked.
+      Write-set bound: ≤1 code delete. */
+  consumeLinkCode(ctx: CommandContext, a: { codeHash: string }): Promise<UserId | null>;
+  /** Claim the one active edit session, fencing every older instance.
+      Postgres holds the player write lock, as today; Firestore's
+      users/{id}/private/editSession doc is the serializing read set
+      (beach saves must include it when they extract — shape
+      commitment). No TTL: fencing never expires (§4.7).
+      created_at/last_seen_at sampled after the lock/read-set
+      (ctx.nowAfterLock). Write-set bound: 1 edit-session row/doc. */
   claimEditSession(ctx: CommandContext, a: { userId: UserId; token: string }): Promise<{ wasEditing: boolean }>;
+  /** Is this token the current editor? With touch, the heartbeat also
+      refreshes last_seen_at (only when active, as today; sampled via
+      ctx.nowAfterLock). Write-set bound: ≤1 edit-session update. */
+  checkEditSession(ctx: CommandContext, a: { userId: UserId; token: string; touch: boolean }): Promise<boolean>;
   planMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number }): Promise<Dto>;
   executeMerge(ctx: CommandContext, a: { plan: Dto; linkCodeHash: string }): Promise<'merged' | 'in-progress' | 'code-gone' | 'blocked'>;
   /** Saga on Firestore (unbounded cascade, plan §5): may return
