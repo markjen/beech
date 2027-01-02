@@ -16,10 +16,12 @@
 // log line (canonicalDoc hashes them; plan §2.7). Blobs: beach/checkpoint
 // sand lands in its sand/current subdoc as bytes; other BYTEA (submission
 // assets, merch design) becomes a content-addressed blob reference
-// {blobSha256, bytes, blobRef} — the GCS upload of those objects is a
-// separate step (plan §4.5), and the verifier checks count/bytes/sha256
-// against the source so the reference can never silently point at nothing
-// the source did not have.
+// {blobSha256, bytes, blobRef, generation} in the runtime namespace
+// (blobStore.ts: submission-assets/merch-designs). generation is null
+// until the write path uploads the object through a blob store and
+// stamps the observed generation (write.ts); the verifier reconciles
+// per-doc attachment, ref shape, and — with a blob store — object
+// existence/hash/generation against the source.
 import { createHash } from 'node:crypto';
 import { blobBytes, type Row, type TableMapper } from './registry.js';
 import type { DocData, PlannedDoc } from './target.js';
@@ -72,7 +74,11 @@ function coerce(value: unknown, dataType: string | undefined, col: string): unkn
 function blobRefDoc(value: unknown, table: string): DocData {
   const buf = blobBytes(value);
   const sha = createHash('sha256').update(buf).digest('hex');
-  return { blobSha256: sha, bytes: buf.length, blobRef: `blobs/${table}/${sha}` };
+  const namespace = table === 'merch_lines' ? 'merch-designs' : 'submission-assets';
+  return {
+    blobSha256: sha, bytes: buf.length,
+    blobRef: `${namespace}/sha256/${sha}`, generation: null,
+  };
 }
 
 /** sentinel doc data: {owner} plus the field the runtime reader expects */
@@ -82,6 +88,11 @@ function sentinelData(collection: string, owner: string, row: Row): DocData {
   if (collection === 'beachCodes') data.beachId = owner;
   if (collection === 'merchPaymentIntents' || collection === 'merchStripeSessions') {
     data.orderId = owner;
+  }
+  if (collection === 'printKeys') {
+    // Runtime printDesign resolves sentinel -> order line doc.
+    data.orderId = row.order_id ?? null;
+    data.lineId = String(row.id);
   }
   if (collection === 'checkpointSlots') {
     data.ownerId = row.owner_id ?? null;
@@ -187,6 +198,12 @@ export function rowToDocs(
     // queries where('commentId','==',…), so a doc carrying only the
     // generic camelCase `id` vanishes from lists and cannot be deleted.
     data.commentId = String(row.id);
+  }
+  if (mapper.table === 'checkpoints') {
+    // Runtime checkpoint shape reads fromBeachId (firestoreBlobs.ts);
+    // generic camelCase would write fromBeach.
+    data.fromBeachId = row.from_beach ?? null;
+    delete data.fromBeach;
   }
   if (mapper.table === 'item_submissions') {
     // Registry/runtime commitment: hasPreview mirrors preview_bytes

@@ -59,16 +59,9 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // sentinel shapes committed together (plan §4.2, Appendix B).
   'money.claimCreditPurchase',
   'money.creditPurchaseReceipt',
-  // Wave 4 catalog: reads/comments/offers landed on Firestore shapes
-  // (items/{id}/comments, itemSubmissions docs, submissionProductIds
-  // sentinel, priceHistory append log). Create/review write asset and
-  // replacement blobs, which belong in GCS (registry blobColumns), and
-  // review must maintain the sentinel + priceHistory atomically with
-  // the submission doc; that write shape is not committed yet. The
-  // 10/day submission limit also needs its counter shape (a query
-  // count inside the tx is not a serialization point on Firestore).
-  'catalog.createSubmission',
-  'catalog.applyReview',
+  // Wave 4 catalog + blob wave: reads/comments/offers and
+  // create/review landed (firestoreBlobs.ts: content-addressed GCS
+  // refs, submissionRate window doc, sentinel + priceHistory in-tx).
   // Wave 5 payments: order/promo/gift-card shapes landed on Firestore
   // (webOrders + provider sentinel, steamOrders + trans sentinel,
   // promoCodes/promoUseClaims, giftCards + hash sentinel), but settle
@@ -82,15 +75,9 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'money.cancelWebOrder',
   'money.settleSteamOrder',
   'money.revokePurchase',
-  // Wave 5 merch: the order queue (claim/complete/fail + tick) landed
-  // on merchOrders/{id} + lines subcollection + payment-intent
-  // sentinel. Checkout snapshots beach sand as the print design and
-  // ownBeaches/printDesign return sand/design bytes — those belong in
-  // GCS (registry blobColumns: merch-designs/{printKey}), so the three
-  // byte-carrying commands wait for the blob shape.
-  'merch.createOrder',
-  'merch.ownBeaches',
-  'merch.printDesign',
+  // Wave 5 merch + blob wave: queue and the byte-carrying
+  // createOrder/ownBeaches/printDesign landed (design snapshots are
+  // content-addressed GCS refs on the line doc, printKeys sentinel).
   // Wave 5 admin: audit + note suspension landed (adminAudit append
   // log, users/{id}.notesSuspendedUntil + notes hide). User search is
   // substring ILIKE over name/email, which has no Firestore form —
@@ -105,7 +92,7 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // beach read/update/new-code, ledger adjustment/forgiveness,
   // system-message/audit lists landed on Firestore shapes
   // (adminSessions, giftCards, promoCodes, beach doc, adminAudit).
-  // The rest wait: submissionFile bytes are GCS blobs; stats and the
+  // The rest wait: stats and the
   // referrals/bucks aggregates need maintained counters (counting by
   // scan bills whole collections); redemptions/searchBeaches are
   // substring/aggregate admin reads (search parity, plan §4.6);
@@ -115,7 +102,6 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // money.revokePurchase; reports wait on the legacy-id index +
   // sender-count shape; money.ledger waits on the creditLedger
   // enrichment (product/traded/inviter) shape.
-  'admin.submissionFile',
   'admin.stats',
   'admin.redemptions',
   'admin.referrals',
@@ -129,16 +115,13 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'money.ledger',
   // Wave 9a app gameplay part 1: checkpoints/castle/pull+dig state/
   // guide reads/unique claim/submission sessions landed on Firestore
-  // shapes (firestoreGameplay.ts). What waits: checkpoint sand bytes
-  // belong in GCS (registry blobColumns) beside the metadata doc,
-  // and putCheckpoint's room check needs the byte-accounting counter
-  // maintained with it; pull/dig/guide/settle grants write inventory
+  // shapes (firestoreGameplay.ts); checkpoint/putCheckpoint landed
+  // in the blob wave (sand/current subdocs + checkpoint counters).
+  // What waits: pull/dig/guide/settle grants write inventory
   // lots, whose grant shape lands with gift/trade/buy (above);
   // referral claim composes referralRanks sentinel + money credit +
   // guide step + inbox sequence in one tx and lands with that
   // composition proven.
-  'beaches.checkpoint',
-  'beaches.putCheckpoint',
   'economy.claimPull',
   'economy.claimPaidPull',
   'economy.claimDigFind',
@@ -148,11 +131,7 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // Wave 9b final remainder: lock/dev/away/neighbor-requests/code
   // rotation/pier/copy-source/owned-totals landed on Firestore
   // shapes (firestoreFinal.ts); unlink denorms landed in the gaps
-  // wave. What waits: writeOnto/copyBeach move sand bytes + the
-  // auto-checkpoint slot and wait on the blob shape with
-  // putCheckpoint (above), plus the copies/inbox composition.
-  'beaches.writeOnto',
-  'beaches.copyBeach',
+  // wave; writeOnto/copyBeach landed in the blob wave.
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;

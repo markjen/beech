@@ -3,7 +3,7 @@
 `FIRESTORE_NOT_IMPLEMENTED_COMMANDS` (`server/src/store/stubs.ts`) is the
 machine-checked list; this doc groups it by blocker. Postgres forms are
 all implemented (263 declared / 263 implemented / 0 tracked on PG);
-these 45 commands throw `NotImplementedError` on Firestore only.
+these 35 commands throw `NotImplementedError` on Firestore only.
 
 ## Closed in the gaps wave
 
@@ -21,7 +21,40 @@ these 45 commands throw `NotImplementedError` on Firestore only.
   remainder in ≤499 batches (ambient over-cap throws retryable).
 - `beaches.allowance`: live extra-beach inventory lots, capped.
 
-## Remaining 45, by blocker
+## Closed in the blob wave
+
+- `catalog.createSubmission` / `applyReview`, `admin.submissionFile`:
+  submission asset/preview/replacement bytes are content-addressed
+  GCS objects (`submission-assets/sha256/<hex>`, create-only puts,
+  generation recorded on the doc ref — `server/src/store/blobStore.ts`);
+  object first, then doc. The 10/day limit is the
+  `users/{id}/private/submissionRate` rolling-window doc;
+  `submissionProductIds` sentinel + price-history append (legacy-id
+  seq in `meta/creatorPriceHistorySeq`) maintain in the review tx.
+- `merch.createOrder` / `ownBeaches` / `printDesign`: design
+  snapshots are `merch-designs/sha256/<hex>` refs on the line doc;
+  `printKeys/{sha256(key)} -> {owner, orderId, lineId}` resolves the
+  print fetch; line legacy ids mint from `meta/merchLineSeq`.
+  Ownership/saved revalidated in the write tx (sand change retries).
+- `beaches.checkpoint` / `putCheckpoint` / `writeOnto` / `copyBeach`:
+  sand stays in Firestore `sand/current {sand, blobSha256, bytes}`
+  subdocs (atomicity, plan §4.5); checkpoint named/non-tide/tide
+  counters on the user doc maintain in-tx (scan-derive when
+  unstamped); auto/tide slot sentinels carry `{owner, ownerId,
+  createdAt}`; copy decides strict-short before writes.
+- Migrator/verifier parity: canonical refs + optional blob upload
+  (`--blob-bucket=beech-staging-*`, generations stamped), derived
+  checkpoint counters + submission-rate window + meta seq seeds,
+  verifier per-doc blob attachment (path+field -> sha/bytes/ref,
+  object existence/generation with a blob store).
+- Caveats: dark backend only (PG authoritative; factory requires
+  explicit `BLOB_BUCKET`, prod bucket refused until D15); no real
+  GCS bucket exists yet (Terraform §11) and no staging upload has run
+  — the adapter is fake-fetch tested only. Orphan-object sweep is
+  still a cutover job. Shadow journaling for blob/sand writers is
+  still a gap (journal args carry digests; replay design first).
+
+## Remaining 35, by blocker
 
 ### Saga mechanism (6) — §5 multi-transaction steps on Firestore
 
@@ -44,14 +77,6 @@ suspension shapes + rating counters), `admin.refundPurchase`
 (composes revoke). Lot reads and treat-lot consume/grant exist;
 the general grant/royalty/receipt composition is the blocker.
 
-### GCS blob shape (10) — bytes belong in GCS, not docs
-
-`catalog.createSubmission`, `catalog.applyReview`,
-`merch.createOrder`, `merch.ownBeaches`, `merch.printDesign`,
-`admin.submissionFile`, `beaches.checkpoint`,
-`beaches.putCheckpoint` (+ byte-accounting counter),
-`beaches.writeOnto`, `beaches.copyBeach`.
-
 ### Search parity / maintained counters / admin read shapes (12)
 
 `admin.searchUsers`, `admin.searchBeaches`, `admin.redemptions`
@@ -59,6 +84,6 @@ the general grant/royalty/receipt composition is the blocker.
 `admin.stats`, `admin.referrals`, `admin.bucks` (maintained
 counters, not collection scans); `admin.userDetail`,
 `admin.beachDetail`, `money.ledger` (join/enrichment shapes);
-`admin.clearBeach` (auto-checkpoint slot, with putCheckpoint);
+`admin.clearBeach` (auto-checkpoint slot shape now exists; admin clear composition remains);
 `admin.listReports`, `admin.resolveReport` (legacy-id index +
 sender-count shape).

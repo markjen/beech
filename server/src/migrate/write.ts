@@ -31,7 +31,8 @@ import {
   type DryRunManifest,
   type TablePlan,
 } from './manifest.js';
-import { MAPPER_BY_TABLE, docHash, sha256, type Row } from './registry.js';
+import { blobBytes, MAPPER_BY_TABLE, docHash, sha256, type Row } from './registry.js';
+import type { BlobRef, BlobStore } from '../store/blobStore.js';
 import { rowToDocs } from './transform.js';
 import type { MigrationTarget, PlannedDoc } from './target.js';
 
@@ -55,6 +56,11 @@ export interface MigrateCopyOptions {
   /** read the source in one REPEATABLE READ READ ONLY transaction
       (default true; the pinned-image rehearsal path) */
   snapshot?: boolean;
+  /** upload non-sand BYTEA to this blob store during the write pass
+      and stamp observed generations into doc refs (blob wave).
+      Absent: refs land with generation null and objects are not
+      uploaded — the verifier then checks attachment/shape only. */
+  blobStore?: BlobStore;
 }
 
 export interface MigrateCopyResult {
@@ -62,7 +68,7 @@ export interface MigrateCopyResult {
   docsWritten: number;
   docsDeleted: number;
   derivedDocs: number;
-  blobs: { count: number; bytes: number };
+  blobs: { count: number; bytes: number; uploaded: number };
 }
 
 const META_PATH = '_migration/meta';
@@ -78,7 +84,7 @@ const isMetaPath = (p: string) => p.startsWith('_migration/') || p.startsWith('_
  * excludes these collections from its count reconciliation.
  */
 export const isApplierPath = (p: string): boolean =>
-  p === 'shadowMeta/stream' || p.startsWith('shadowReceipts/') || p === 'meta/steamOrderSeq';
+  p === 'shadowMeta/stream' || p.startsWith('shadowReceipts/') || p.startsWith('meta/');
 
 async function claimRun(
   target: MigrationTarget,
@@ -264,7 +270,8 @@ async function copyFrom(
 
   const tables: TablePlan[] = [];
   const collections: Record<string, number> = {};
-  const blobs = { count: 0, bytes: 0 };
+  const blobs = { count: 0, bytes: 0, uploaded: 0 };
+  const uploadedRefs = new Map<string, Promise<BlobRef>>();
 
   // Two passes over the same snapshot: pass 1 plans every path/sentinel
   // and detects collisions BEFORE any doc is written (a collision used
@@ -299,6 +306,27 @@ async function copyFrom(
           if (write) {
             if (mapper.copy === false) continue;
             const docs = rowToDocs(mapper, row, table.columnTypes);
+            if (opts.blobStore) {
+              // Object first, then the doc referencing it: upload
+              // non-sand BYTEA (deduped by content address) and stamp
+              // the observed generation into the main doc's ref.
+              for (const col of mapper.blobColumns ?? []) {
+                if (col === 'sand') continue;
+                const raw = row[col];
+                if (raw === null || raw === undefined) continue;
+                const bytes = blobBytes(raw);
+                const field = col.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
+                const ref = docs[0].data[field] as { blobRef: string; generation: string | null };
+                let pendingRef = uploadedRefs.get(ref.blobRef);
+                if (!pendingRef) {
+                  const namespace = table.name === 'merch_lines' ? 'merch-designs' : 'submission-assets';
+                  pendingRef = opts.blobStore.put(namespace, bytes);
+                  uploadedRefs.set(ref.blobRef, pendingRef);
+                  blobs.uploaded++;
+                }
+                ref.generation = (await pendingRef).generation;
+              }
+            }
             for (const doc of docs) {
               if (!plannedPaths.has(doc.path)) {
                 throw new Error(
@@ -360,11 +388,17 @@ async function copyFrom(
   };
 
   await streamTables(false);
-  if (selectedNames.has('steam_orders')) {
-    // Derived-pass doc (seeded below): planned here so collision
-    // detection and the sweep see it as this run's own doc.
-    claimPath('meta/steamOrderSeq', 'steam_orders derived');
-    collections['meta'] = (collections['meta'] ?? 0) + 1;
+  for (const [table, path] of [
+    ['steam_orders', 'meta/steamOrderSeq'],
+    ['merch_lines', 'meta/merchLineSeq'],
+    ['creator_price_history', 'meta/creatorPriceHistorySeq'],
+  ] as const) {
+    if (selectedNames.has(table)) {
+      // Derived-pass doc (seeded below): planned here so collision
+      // detection and the sweep see it as this run's own doc.
+      claimPath(path, `${table} derived`);
+      collections['meta'] = (collections['meta'] ?? 0) + 1;
+    }
   }
   if (collisions.length > 0) {
     throw new Error(
@@ -509,8 +543,14 @@ async function derivedPass(
       inbox_seq: number;
       unread: number;
       pet_bag_next: number;
+      cp_named: number;
+      cp_bytes: number;
+      cp_tide_bytes: number;
     }[] = await db.query(
       `SELECT u.id,
+              (SELECT count(*)::int FROM checkpoints c WHERE c.owner_id = u.id AND c.kind = 'named') AS cp_named,
+              (SELECT coalesce(sum(c.bytes), 0)::bigint FROM checkpoints c WHERE c.owner_id = u.id AND c.kind <> 'tide') AS cp_bytes,
+              (SELECT coalesce(sum(c.bytes), 0)::bigint FROM checkpoints c WHERE c.owner_id = u.id AND c.kind = 'tide') AS cp_tide_bytes,
               (SELECT count(*)::int FROM beach b WHERE b.owner_id = u.id) AS beach_count,
               (SELECT coalesce(max(i.id), 0)::bigint FROM inbox i WHERE i.user_id = u.id) AS inbox_seq,
               (SELECT count(*)::int FROM inbox i WHERE i.user_id = u.id AND i.read_at IS NULL
@@ -528,6 +568,15 @@ async function derivedPass(
         unreadInboxCount: Number(u.unread),
         petBagNextId: Number(u.pet_bag_next),
         bagTotals: bagTotals.get(u.id) ?? {},
+        // Checkpoint counters only when checkpoints were copied too;
+        // stamping them for uncopied docs would lie (partial runs).
+        ...(selected.has('checkpoints')
+          ? {
+              checkpointNamedCount: Number(u.cp_named),
+              checkpointBytesUsed: Number(u.cp_bytes),
+              checkpointTideBytes: Number(u.cp_tide_bytes),
+            }
+          : {}),
       });
     }
     if (users.length < DERIVED_PAGE) break;
@@ -710,6 +759,43 @@ async function derivedPass(
       'migrate.derived',
     );
     await add('meta/steamOrderSeq', { next: Number(rows[0].max_id) + 1 });
+  }
+
+  if (selected.has('users') && selected.has('item_submissions')) {
+    // Rolling 24h submission-rate window (firestoreBlobs.ts): latest
+    // 10 timestamps per submitter inside the window at derivedNow.
+    let lastUser: string | null = null;
+    for (;;) {
+      const rows: { submitter_user_id: string; stamps: number[] }[] = await db.query(
+        `SELECT submitter_user_id,
+                array_agg(created_at ORDER BY created_at) AS stamps
+           FROM item_submissions
+          WHERE created_at > $2::bigint - 86400000
+            AND ($1::uuid IS NULL OR submitter_user_id > $1::uuid)
+          GROUP BY submitter_user_id ORDER BY submitter_user_id LIMIT ${DERIVED_PAGE}`,
+        [lastUser, derivedNow],
+        'migrate.derived',
+      );
+      for (const r of rows) {
+        const stamps = (r.stamps as unknown[]).map(Number).slice(-10);
+        await add(`users/${r.submitter_user_id}/private/submissionRate`, { timestamps: stamps });
+      }
+      if (rows.length < DERIVED_PAGE) break;
+      lastUser = rows[rows.length - 1].submitter_user_id;
+    }
+  }
+
+  if (selected.has('merch_lines')) {
+    const rows: { max_id: number }[] = await db.query(
+      'SELECT coalesce(max(id), 0)::bigint AS max_id FROM merch_lines', [], 'migrate.derived',
+    );
+    await add('meta/merchLineSeq', { next: Number(rows[0].max_id) + 1 });
+  }
+  if (selected.has('creator_price_history')) {
+    const rows: { max_id: number }[] = await db.query(
+      'SELECT coalesce(max(id), 0)::bigint AS max_id FROM creator_price_history', [], 'migrate.derived',
+    );
+    await add('meta/creatorPriceHistorySeq', { next: Number(rows[0].max_id) + 1 });
   }
 
   await flushMerges();
