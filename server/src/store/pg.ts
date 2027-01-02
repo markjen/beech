@@ -19,9 +19,11 @@
 // section+pier counts, inventory/tradeBag/ownedCounts/itemsElsewhere/
 // placedShort — pgSave.ts), whose
 // call sites are migrated. Everything else
-// history — pgCatalog.ts), and wave 5 merch + admin (order queue
+// history — pgCatalog.ts), wave 5 merch + admin (order queue
 // claim/complete/fail + tick sweep — pgMerch.ts; user search/detail,
-// audit, note suspension — pgAdmin.ts), whose call sites are migrated.
+// audit, note suspension — pgAdmin.ts), and wave 6 gameplay (pets
+// aggregate — pgPets.ts; readModels.leaderboard — pgBeaches.ts),
+// whose call sites are migrated.
 // Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS
 // is the tracked list later waves shrink.
 
@@ -43,7 +45,7 @@ import {
 import {
   pgAllowance, pgBeachCount, pgBeachRating, pgCreateBeach, pgDeleteMine,
   pgIsNewAccount, pgLinkedNeighbor, pgListMine, pgPublicAnchor,
-  pgResolveMine, pgShoreWalk, pgUpdateMine, pgVisitBeach,
+  pgLeaderboard, pgResolveMine, pgShoreWalk, pgUpdateMine, pgVisitBeach,
 } from './pgBeaches.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import { pgCatalog } from './pgCatalog.js';
@@ -54,6 +56,7 @@ import {
   pgSectionCounts, pgTakeLease, pgTradeBag,
 } from './pgSave.js';
 import { pgMerch } from './pgMerch.js';
+import { pgPets } from './pgPets.js';
 import { pgAdmin } from './pgAdmin.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
@@ -273,7 +276,7 @@ export function createPgStore(db: Db): BeechStore {
       ...pgPayments(db, (tx) => createPgStore(tx)),
     } as BeechStore['money'],
     merch: pgMerch(db),
-    pets: stubArea('pets') as unknown as BeechStore['pets'],
+    pets: pgPets(db),
     comms: {
       ...stubArea('comms'),
       // Verbatim from GET /inbox (app.ts): trim, then newest-first page
@@ -453,6 +456,7 @@ export function createPgStore(db: Db): BeechStore {
       shoreWalk: (_ctx: CommandContext, a: Parameters<BeechStore['readModels']['shoreWalk']>[1]) => pgShoreWalk(db, a),
       publicAnchor: () => pgPublicAnchor(db),
       beachRating: (_ctx: CommandContext, a: { beachId: string; raterId?: string }) => pgBeachRating(db, a),
+      leaderboard: (ctx: CommandContext, a: Parameters<BeechStore['readModels']['leaderboard']>[1]) => pgLeaderboard(db, ctx, a),
     } as unknown as BeechStore['readModels'],
     admin: pgAdmin(db),
     // One Postgres transaction; nested transact joins it (db.withTransaction

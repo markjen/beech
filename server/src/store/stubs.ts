@@ -18,12 +18,10 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'economy.recordDigFind',
   'economy.guideStep', 'economy.claimReferral',
   'money.ledger',
-  'pets.beachPet', 'pets.feed', 'pets.adopt', 'pets.stow', 'pets.place',
-  'pets.bag', 'pets.visitorFeed',
   'comms.subscribePush', 'comms.unsubscribePush',
   'comms.notifyPrefs', 'comms.setNotifyPrefs', 'comms.claimPush',
   'comms.completePush', 'comms.pushCandidates',
-  'readModels.leaderboard', 'readModels.shoreList',
+  'readModels.shoreList',
   'readModels.searchBeaches',
   'admin.stats',
 ];
@@ -113,6 +111,15 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // enrichment; waits on the purchases shape (money settle gaps above).
   'admin.searchUsers',
   'admin.userDetail',
+  // Wave 6 gameplay: pets landed on both backends (pgPets.ts +
+  // firestorePets.ts) and leaderboard on Postgres. The Firestore
+  // leaderboard reads maintained beaches/{id}.{stars,recentStars,
+  // velocity,velocityAt} counters (plan §4.6 event-driven velocity +
+  // decay at display): star/unstar must maintain recent/velocity in
+  // their txs and a bounded expiry job must remove stars crossing the
+  // 7-day window. Until those writers exist, reading the counters
+  // would lie (stars alone is maintained today), so it waits.
+  'readModels.leaderboard',
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;

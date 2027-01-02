@@ -72,31 +72,7 @@ import { currentSet, drawVending, nextUtcMidnight } from './vending.js';
 import { CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS, claimPaidPull, paidTryPrice } from './paidPulls.js';
 import { countryCode, paidRandomBlocked } from './paidRandomCountries.js';
 import { DIG_METER_PER_FIND_M, DIG_RATE_HELD_M_S, drawDigFind, dugMeters, qualifiesForFind } from './digFinds.js';
-import {
-  adoptPet,
-  cleanPetName,
-  consumeTreat,
-  feedBeachPet,
-  getBeachPet,
-  getBondProgress,
-  hasVisitorFedToday,
-  maybeGrantBonusTreat,
-  recentPetFeeders,
-  recordSnackOut,
-  recordWildFeed,
-  returnSnack,
-  renameBeachPet,
-  renameBagPet,
-  visitorFeedPet,
-  speciesOf,
-  listBagPets,
-  stowPet,
-  placePet,
-  cleanHome,
-  setPetHome,
-  updateBeachPetAppearance,
-  updateBagPetAppearance,
-} from './animals.js';
+import { cleanHome, cleanPetName, FREE_TREAT_CHANCE, speciesOf } from './animals.js';
 import { PETS } from './petCatalog.js';
 import {
   exchangeAppleAuthorizationCode,
@@ -1582,47 +1558,24 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // owner's own. Beaches off the shore, or never saved, aren't listed.
   const RISING_WINDOW = 7 * 86400000;
   const RISING_HALF_LIFE = 2 * 86400000;
-  interface BoardRow extends NodeRow {
-    stars: string;
-    recent: string;
-    velocity: string | number | null;
-    starred: boolean;
-  }
   app.get('/leaderboard', requireUser, async (c) => {
     const board = c.req.query('board') ?? 'all';
     if (board !== 'all' && board !== 'rising') fail(400, 'board must be all or rising');
     const limit = Math.min(100, Math.max(1, Number(c.req.query('limit') ?? 50) | 0 || 50));
     const me = c.get('user').id;
-    const now = clock();
-    const since = now - RISING_WINDOW;
-    const rows = await db.query<BoardRow>(
-      `SELECT ${NODE},
-              COUNT(*) AS stars,
-              COUNT(*) FILTER (WHERE s.at > $2) AS recent,
-              COALESCE(SUM(POWER(0.5, GREATEST(0, $3::bigint - s.at)::float8 / $4)) FILTER (WHERE s.at > $2), 0) AS velocity,
-              BOOL_OR(f.user_id = $1) AS starred
-         FROM favorites f
-         JOIN ${BEACH} ON b.id = f.beach_id
-         JOIN star_first s ON s.user_id = f.user_id AND s.beach_id = f.beach_id
-        WHERE b.on_shore AND b.sand IS NOT NULL AND f.user_id <> b.owner_id
-        GROUP BY b.id, u.name
-       ${board === 'rising' ? 'HAVING COUNT(*) FILTER (WHERE s.at > $2) > 0' : ''}
-        ORDER BY ${board === 'rising' ? 'velocity DESC, stars DESC' : 'stars DESC, velocity DESC'}, b.created_at, b.id
-        LIMIT $5`,
-      [me, since, now, RISING_HALF_LIFE, limit],
-    );
+    const rows = await store.readModels.leaderboard({ now: clock() }, { board: board as 'all' | 'rising', limit, viewerId: me });
     return c.json({
       board,
       window: RISING_WINDOW,
       halfLife: RISING_HALF_LIFE,
       entries: rows.map((r, i) => ({
         rank: i + 1,
-        ...beachJson(r),
-        stars: Number(r.stars),
-        recent: Number(r.recent),
-        velocity: Math.round(Number(r.velocity) * 100) / 100,
-        starred: !!r.starred,
-        yours: r.owner_id === me,
+        ...beachJson(r.node),
+        stars: r.stars,
+        recent: r.recent,
+        velocity: r.velocity,
+        starred: r.starred,
+        yours: r.node.owner_id === me,
       })),
     });
   });
@@ -2050,7 +2003,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       return c.json({ found: false, meterM: after, meterPerFindM: DIG_METER_PER_FIND_M });
     }
     const st = (await db.query<{ finds: number; meter_m: number }>('SELECT finds, meter_m FROM dig_state WHERE user_id = $1', [me]))[0];
-    const bonusTreat = await maybeGrantBonusTreat(db, me, now, rand);
+    const bonusTreat = rand() < FREE_TREAT_CHANCE;
+    if (bonusTreat) await store.pets.grantBonusTreat({ now }, { userId: me });
     return c.json({
       found: true,
       item,
@@ -2069,23 +2023,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const species = speciesOf(b.species) ?? fail(400, 'unknown species');
     // resolve the beach first, so a foreign or bad beach id never spends a snack
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
-    const fed = await db.withTransaction(async (tx) => {
-      // A toss and a pickup take the same lock before touching inventory or the snack row.
-      await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [beachId]);
-      const now = clock();
-      const res = await consumeTreat(tx, user.id, now);
-      if (!res.ok) return null;
-
-      const existingPet = await getBeachPet(tx, beachId, now);
-      if (existingPet) {
-        const pet = await feedBeachPet(tx, beachId, user.id, user.name, now);
-        await recordSnackOut(tx, { beachId, userId: user.id, inventoryId: res.rowId, now, petPrevFedAt: existingPet.lastFedAt });
-        return { remaining: res.remaining, pet };
-      }
-      const bond = await recordWildFeed(tx, beachId, species, now);
-      await recordSnackOut(tx, { beachId, userId: user.id, inventoryId: res.rowId, now, wildSpecies: species });
-      return { remaining: res.remaining, bond };
-    });
+    const fed = await store.pets.tossSnack(
+      { now: clock(), nowAfterLock: clock },
+      { beachId, userId: user.id, userName: user.name, species },
+    );
     if (!fed) return c.json({ error: 'no beach snacks left', remaining: 0 }, 409);
     return c.json({ ok: true, ...fed });
   });
@@ -2095,10 +2036,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const user = c.get('user');
     const b = await body<{ beachId?: string }>(c).catch(() => ({} as { beachId?: string }));
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
-    const back = await db.withTransaction(async (tx) => {
-      await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [beachId]);
-      return returnSnack(tx, beachId, user.id, clock());
-    });
+    const back = await store.pets.returnSnack(
+      { now: clock(), nowAfterLock: clock },
+      { beachId, userId: user.id },
+    );
     if (!back) return c.json({ error: 'no snack out on this beach' }, 409);
     return c.json({ ok: true, ...back });
   });
@@ -2107,22 +2048,22 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const me = c.get('user').id;
     const beachId = await mine(c, c.req.query('beach'));
     const now = clock();
-    const pet = await getBeachPet(db, beachId, now);
-    const bonds = await Promise.all(PETS.map((p) => getBondProgress(db, beachId, p.species)));
-    const recentFeeders = pet ? await recentPetFeeders(db, beachId, me) : [];
+    const pet = await store.pets.beachPet({ now }, { beachId });
+    const bonds = await Promise.all(PETS.map((p) => store.pets.bondProgress({ now }, { beachId, species: p.species })));
+    const recentFeeders = pet ? await store.pets.recentFeeders({ now }, { beachId, ownerId: me }) : [];
     return c.json({ pet, bond: bonds[0], bonds, recentFeeders });
   });
 
   // ---------------------------------------------------------------- pets as things you own and move (docs/PETS.md)
-  app.get('/pet/bag', requireUser, async (c) => c.json({ pets: await listBagPets(db, c.get('user').id) }));
+  app.get('/pet/bag', requireUser, async (c) => c.json({ pets: await store.pets.bag(sctx(), { userId: c.get('user').id }) }));
 
   app.post('/pet/stow', requireUser, async (c) => {
     const user = c.get('user');
     const b = await body<{ beachId?: string }>(c).catch(() => ({} as { beachId?: string }));
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
-    const pet = await stowPet(db, { beachId, userId: user.id, now: clock() });
+    const pet = await store.pets.stow({ now: clock() }, { beachId, userId: user.id });
     if (!pet) return c.json({ error: 'no pet on this beach' }, 404);
-    return c.json({ pet, bag: await listBagPets(db, user.id) });
+    return c.json({ pet, bag: await store.pets.bag(sctx(), { userId: user.id }) });
   });
 
   app.post('/pet/place', requireUser, async (c) => {
@@ -2131,7 +2072,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const petId = Number(b.petId);
     if (!Number.isSafeInteger(petId) || petId <= 0) fail(400, 'expected petId');
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
-    const res = await placePet(db, { petId, beachId, userId: user.id, now: clock(), home: b.home ?? null });
+    const res = await store.pets.place({ now: clock() }, { petId, beachId, userId: user.id, home: b.home ?? null });
     if (!res.ok) return c.json({ error: res.error }, res.status);
     return c.json({ pet: res.pet });
   });
@@ -2142,13 +2083,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const mode = b.mode === 'shop' ? 'shop' : b.mode === 'befriend' ? 'befriend' : fail(400, 'expected mode "befriend" or "shop"');
     const species = speciesOf(b.species) ?? fail(400, 'unknown species');
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
-    const res = await adoptPet(db, {
+    const res = await store.pets.adopt({ now: clock() }, {
       beachId,
       userId: user.id,
       species,
       name: cleanPetName(b.name),
       mode,
-      now: clock(),
       home: cleanHome(b.home),
       // validated per-field in adoptLocked (unknown values fall back to Classic)
       appearance: (b.appearance ?? null) as import('./petAppearance.js').PetAppearance | null,
@@ -2162,17 +2102,17 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // rename a pet in the bag (Pet Builder name field): owner-only, no beach
     const petId = Number(b.petId);
     if (b.name !== undefined && Number.isSafeInteger(petId) && petId > 0) {
-      const pet = await renameBagPet(db, petId, c.get('user').id, cleanPetName(b.name));
+      const pet = await store.pets.renameBagPet(sctx(), { petId, userId: c.get('user').id, name: cleanPetName(b.name) });
       if (!pet) return c.json({ error: 'no such pet in your bag' }, 404);
       return c.json({ pet });
     }
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
     if (b.home !== undefined && b.name === undefined) {
-      const moved = await setPetHome(db, beachId, cleanHome(b.home), clock());
+      const moved = await store.pets.setHome({ now: clock() }, { beachId, home: cleanHome(b.home) });
       if (!moved) return c.json({ error: 'no pet on this beach' }, 404);
       return c.json({ pet: moved });
     }
-    const pet = await renameBeachPet(db, beachId, cleanPetName(b.name), clock());
+    const pet = await store.pets.renameBeachPet({ now: clock() }, { beachId, name: cleanPetName(b.name) });
     if (!pet) return c.json({ error: 'no pet on this beach' }, 404);
     return c.json({ pet });
   });
@@ -2187,12 +2127,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (b.appearance === undefined) fail(400, 'expected appearance');
     const petId = Number(b.petId);
     if (Number.isSafeInteger(petId) && petId > 0) {
-      const pet = await updateBagPetAppearance(db, petId, user.id, b.appearance);
+      const pet = await store.pets.updateBagAppearance(sctx(), { petId, userId: user.id, appearance: b.appearance });
       if (!pet) return c.json({ error: 'that pet isn’t in your bag' }, 404);
       return c.json({ pet });
     }
     const beachId = await mine(c, b.beachId ?? c.req.query('beach'));
-    const pet = await updateBeachPetAppearance(db, beachId, b.appearance, clock());
+    const pet = await store.pets.updateBeachAppearance({ now: clock() }, { beachId, appearance: b.appearance });
     if (!pet) return c.json({ error: 'no pet on this beach' }, 404);
     return c.json({ pet });
   });
@@ -2201,29 +2141,24 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.get('/beaches/:code/pet', async (c) => {
     const code = normalizeCode(c.req.param('code'));
     const now = clock();
-    const rows = await db.query<{ id: string; owner_id: string; on_shore: boolean }>(
-      `SELECT id, owner_id, on_shore FROM beach WHERE code = $1`,
-      [code],
-    );
-    const beach = rows[0];
+    const beach = await store.beaches.byCode({ now }, { code });
     if (!beach) return c.json({ error: 'beach not found' }, 404);
 
     // Optional caller lookup so signed-in visitors get `canFreeFeed` and owners can view off-shore beaches
     let viewerId: string | null = null;
     const auth = c.req.header('Authorization');
     if (auth?.startsWith('Bearer ')) {
-      const s = await db.query<{ user_id: string }>(
-        `SELECT user_id FROM sessions WHERE token_hash = $1 AND expires_at > $2`,
-        [await hashToken(auth.slice(7)), now],
-      );
-      viewerId = s[0]?.user_id ?? null;
+      const session = await store.accounts.sessionUser({ now }, { tokenHash: await hashToken(auth.slice(7)) });
+      viewerId = session && session.expiresAt > now ? session.id : null;
     }
     if (!beach.on_shore && viewerId !== beach.owner_id) return c.json({ error: 'beach not found' }, 404);
 
-    const pet = await getBeachPet(db, beach.id, now);
-    const recentFeeders = pet ? await recentPetFeeders(db, beach.id, beach.owner_id) : [];
+    const pet = await store.pets.beachPet({ now }, { beachId: beach.id });
+    const recentFeeders = pet ? await store.pets.recentFeeders({ now }, { beachId: beach.id, ownerId: beach.owner_id }) : [];
     const canFreeFeed =
-      pet && viewerId && viewerId !== beach.owner_id ? !(await hasVisitorFedToday(db, beach.id, viewerId, now)) : undefined;
+      pet && viewerId && viewerId !== beach.owner_id
+        ? !(await store.pets.hasVisitorFedToday({ now }, { beachId: beach.id, visitorId: viewerId }))
+        : undefined;
     return c.json({ pet, recentFeeders, ...(canFreeFeed !== undefined ? { canFreeFeed } : {}) });
   });
 
@@ -2232,21 +2167,16 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const code = normalizeCode(c.req.param('code') ?? '');
     const now = clock();
     const b = await body<{ useFood?: boolean }>(c).catch(() => ({} as { useFood?: boolean }));
-    const rows = await db.query<{ id: string; owner_id: string; on_shore: boolean }>(
-      `SELECT id, owner_id, on_shore FROM beach WHERE code = $1`,
-      [code],
-    );
-    const beach = rows[0];
+    const beach = await store.beaches.byCode({ now }, { code });
     if (!beach || (!beach.on_shore && beach.owner_id !== user.id)) return c.json({ error: 'beach not found' }, 404);
     // someone the owner has blocked can't leave their name on the pet either
     if (beach.owner_id !== user.id && (await blocked(beach.owner_id, user.id))) fail(403, 'that didn’t go through');
 
-    const res = await visitorFeedPet(db, {
+    const res = await store.pets.visitorFeed({ now }, {
       beachId: beach.id,
       visitorId: user.id,
       visitorName: user.name,
       useFood: Boolean(b.useFood),
-      now,
     });
     if (!res.ok) return c.json({ error: res.error, ...(res.freeUsedToday ? { freeUsedToday: true } : {}) }, res.status);
     return c.json({
