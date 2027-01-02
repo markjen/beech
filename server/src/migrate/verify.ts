@@ -17,14 +17,19 @@
 //   surviving rows would reopen an exhausted promo.
 // - Sentinels are compared by actual owner, not count: counts can match
 //   with two owners swapped.
+// - Orphan scan is a named SUBSET of FK-turned-references (parent
+//   subcollections, beach owner, favorites/starFirst/blocks/inbox refs,
+//   identities/sessions/link-code userId, notes/gifts/referrals/tradeIns
+//   parties, merch order user, code sentinel owners) — not every FK in
+//   the catalog; collection counts + sentinel owners cover the rest
+//   only in aggregate. Do not read it as full referential proof.
 //
 // Coverage (complete §8.3 for the copy): per-account money components,
 // promo lifetime vs surviving uses (by identity), all 15 Appendix B
 // sentinel collections by owner, per-top-level-collection doc counts vs
 // source row/sentinel/subdoc counts, derived counters (beachCount,
 // inboxSeq, unreadInboxCount, bagTotals, petBagNextId, beach stars /
-// eligibility / rating denorms, submission sales counters), FK-turned-
-// reference orphan scan, and blob count/bytes/sha256 vs source BYTEA.
+// eligibility / rating denorms, submission sales counters), FK-turned-reference orphan scan (subset, below), and blob count/bytes/sha256 vs source BYTEA.
 // The redacted report artifact carries counts by mismatch kind and hashed
 // sample subjects only — no row values, no secrets.
 import { createHash } from 'node:crypto';
@@ -90,25 +95,30 @@ class MismatchSink {
   }
 }
 
-/** target ledger docs for one user, keyed by legacy source id */
-function targetLedger(
+/**
+ * Target ledger docs indexed ONCE for all users:
+ * userId -> legacyId -> doc. (Per-user rescans of the whole target made
+ * verification O(users x docs).)
+ */
+function targetLedgerIndex(
   target: TargetDocs,
-  userId: string,
   sink: MismatchSink,
-): Map<string, Record<string, unknown>> {
-  const prefix = `users/${userId}/creditLedger/`;
-  const out = new Map<string, Record<string, unknown>>();
+): Map<string, Map<string, Record<string, unknown>>> {
+  const out = new Map<string, Map<string, Record<string, unknown>>>();
   for (const [path, data] of target) {
-    if (!path.startsWith(prefix)) continue;
+    const m = /^users\/([^/]+)\/creditLedger\//.exec(path);
+    if (!m) continue;
     const legacyId = String(data.legacyId ?? data.id);
-    if (out.has(legacyId)) {
+    const byLegacy = out.get(m[1]) ?? new Map();
+    if (byLegacy.has(legacyId)) {
       sink.push({
         kind: 'ledger-entry-duplicate',
         subject: path,
         detail: `duplicate target ledger doc for legacy id ${legacyId}`,
       });
     }
-    out.set(legacyId, data);
+    byLegacy.set(legacyId, data);
+    out.set(m[1], byLegacy);
   }
   return out;
 }
@@ -162,6 +172,7 @@ async function verifyMoney(
     ledgerByUser.set(e.user_id, list);
   }
 
+  const ledgerIndex = targetLedgerIndex(target, sink);
   for (const user of users) {
     const doc = target.get(`users/${user.id}`);
     if (!doc) {
@@ -183,7 +194,7 @@ async function verifyMoney(
       });
     }
     const sourceEntries = ledgerByUser.get(user.id) ?? [];
-    const targetEntries = targetLedger(target, user.id, sink);
+    const targetEntries = ledgerIndex.get(user.id) ?? new Map();
     for (const e of sourceEntries) {
       const t = targetEntries.get(String(e.id));
       if (!t) {
@@ -428,6 +439,7 @@ async function expectedCollectionCounts(db: Db): Promise<Map<string, number>> {
   add('promoUses', await table('promo_uses'));
   add('refundObligations', await table('refund_obligations'));
   add('accountMerges', await table('account_merges'));
+  add('deletionJobs', await table('deletion_jobs'));
   add('creatorRoyalties', await table('creator_royalties'));
   add('itemSubmissions', await table('item_submissions'));
   add('itemSubmissions', await table('creator_price_history'));
@@ -524,8 +536,17 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
   const beaches = await db.query<{
     id: string; stars: number; public_eligible: boolean; stretch_end: boolean;
     rating_count: number; rating_avg: number | null;
+    owner_name: string; created_at: number;
+    pier_attached: boolean; pier_site: boolean; sections: string | null;
   }>(
-    `SELECT b.id,
+    `SELECT b.id, (SELECT u.name FROM users u WHERE u.id = b.owner_id) AS owner_name,
+            b.created_at,
+            EXISTS (SELECT 1 FROM beach_piers p WHERE p.beach_id = b.id) AS pier_attached,
+            (EXISTS (SELECT 1 FROM neighbors n JOIN beach nb ON nb.id = n.neighbor_beach_id
+                      WHERE n.beach_id = b.id AND n.side = 'left' AND nb.owner_id = b.owner_id)
+             AND EXISTS (SELECT 1 FROM neighbors n JOIN beach nb ON nb.id = n.neighbor_beach_id
+                      WHERE n.beach_id = b.id AND n.side = 'right' AND nb.owner_id = b.owner_id)) AS pier_site,
+            (SELECT string_agg(bs.item_id, ',' ORDER BY bs.row) FROM beach_sections bs WHERE bs.beach_id = b.id) AS sections,
             (SELECT count(*)::int FROM favorites f WHERE f.beach_id = b.id) AS stars,
             (b.on_shore AND b.sand IS NOT NULL) AS public_eligible,
             (b.on_shore
@@ -550,6 +571,62 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
     const sourceAvg = b.rating_avg === null ? null : Number(b.rating_avg);
     const targetAvg = doc.rating_avg === null || doc.rating_avg === undefined ? null : Number(doc.rating_avg);
     expect(`beaches/${b.id}`, 'rating_avg', sourceAvg, targetAvg);
+    expect(`beaches/${b.id}`, 'name(owner)', b.owner_name, doc.name);
+    expect(
+      `beaches/${b.id}`,
+      'stretchKey',
+      `${String(Number(b.created_at)).padStart(15, '0')}_${b.id}`,
+      doc.stretchKey,
+    );
+    expect(`beaches/${b.id}`, 'pier_attached', Boolean(b.pier_attached), Boolean(doc.pier_attached));
+    expect(`beaches/${b.id}`, 'pier_site', Boolean(b.pier_site), Boolean(doc.pier_site));
+    expect(`beaches/${b.id}`, 'sections', b.sections, doc.sections ?? null);
+  }
+
+  // Derived denorms beyond counters: starFirst.active, neighbor-request
+  // owner denorms, trade-in purchaseId.
+  const starFirst = await db.query<{ user_id: string; beach_id: string; active: boolean }>(
+    `SELECT s.user_id, s.beach_id,
+            EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id) AS active
+       FROM star_first s ORDER BY s.user_id, s.beach_id`,
+    [],
+    'migrate.verify',
+  );
+  for (const r of starFirst) {
+    const doc = target.get(`users/${r.user_id}/starFirst/${r.beach_id}`);
+    expect(`users/${r.user_id}/starFirst/${r.beach_id}`, 'active', Boolean(r.active), Boolean(doc?.active));
+  }
+  const neighborReqs = await db.query<{
+    from_beach: string; side: string; from_owner: string; to_owner: string;
+  }>(
+    `SELECT r.from_beach, r.side, fb.owner_id AS from_owner, tb.owner_id AS to_owner
+       FROM neighbor_requests r
+       JOIN beach fb ON fb.id = r.from_beach
+       JOIN beach tb ON tb.id = r.to_beach
+      ORDER BY r.from_beach, r.side`,
+    [],
+    'migrate.verify',
+  );
+  for (const r of neighborReqs) {
+    const doc = target.get(`neighborRequests/${r.from_beach}_${r.side}`);
+    expect(`neighborRequests/${r.from_beach}_${r.side}`, 'fromOwnerId', r.from_owner, doc?.fromOwnerId);
+    expect(`neighborRequests/${r.from_beach}_${r.side}`, 'toOwnerId', r.to_owner, doc?.toOwnerId);
+  }
+  const trades = await db.query<{ id: number; created_at: number; purchase_id: number | null }>(
+    `SELECT t.id, t.created_at, i.purchase_id
+       FROM trade_ins t LEFT JOIN inventory i ON i.id = t.inventory_id ORDER BY t.id`,
+    [],
+    'migrate.verify',
+  );
+  for (const t of trades) {
+    const docId = `${String(Number(t.created_at)).padStart(15, '0')}_${t.id}`;
+    const doc = target.get(`tradeIns/${docId}`);
+    expect(
+      `tradeIns/${docId}`,
+      'purchaseId',
+      t.purchase_id === null ? null : Number(t.purchase_id),
+      doc?.purchaseId === null || doc?.purchaseId === undefined ? null : Number(doc.purchaseId),
+    );
   }
 
   const submissions = await db.query<{
@@ -630,6 +707,37 @@ function verifyOrphans(target: TargetDocs, sink: MismatchSink): number {
     if (parts[0] === 'beachCodes') {
       checked++;
       if (!beachIds.has(String(data.beachId ?? data.owner))) orphan(path, 'beach code owner');
+    }
+    // Named-subset party references (see header): identity/session/link
+    // userId, notes/gifts/referrals/tradeIns parties.
+    const userRefFields: Record<string, string[]> = {
+      identities: ['userId'],
+      sessions: ['userId'],
+      accountLinkCodes: ['userId'],
+      notes: ['fromId', 'toId'],
+      gifts: ['fromId', 'toId'],
+      referrals: ['inviterId', 'inviteeId'],
+      tradeIns: ['userId'],
+    };
+    for (const field of userRefFields[parts[0]] ?? []) {
+      const v = data[field];
+      if (v !== null && v !== undefined) {
+        checked++;
+        if (!userIds.has(String(v))) orphan(path, `users/${String(v)} (${field})`);
+      }
+    }
+    if (parts[0] === 'notes' && data.beachId) {
+      checked++;
+      if (!beachIds.has(String(data.beachId))) orphan(path, `beaches/${String(data.beachId)}`);
+    }
+    if (parts[0] === 'neighborRequests') {
+      for (const field of ['fromOwnerId', 'toOwnerId']) {
+        const v = data[field];
+        if (v) {
+          checked++;
+          if (!userIds.has(String(v))) orphan(path, `users/${String(v)} (${field})`);
+        }
+      }
     }
   }
   return checked;

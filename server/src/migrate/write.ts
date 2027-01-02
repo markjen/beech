@@ -17,7 +17,11 @@
 //   stale worker whose token no longer owns the target is refused before
 //   its next batch write, so it can never interleave or sweep.
 // - Streaming: keyset pagination by primary key, bounded batches to the
-//   target — never a whole table in memory, never one giant write.
+//   target — source rows are never held whole-table. In-memory state is
+//   the plan itself (planned paths, per-table hash lists, bagTotals
+//   aggregate map), bounded by doc count, not row width; target
+//   scan/listPaths (sweep/wipe/verify) load target paths/docs at
+//   rehearsal scale (target.ts).
 // - The manifest/report is redacted by construction (counts + hashes);
 //   secret column values land only in their target docs.
 import type { Db } from '../db.js';
@@ -69,31 +73,35 @@ async function claimRun(
   opts: MigrateCopyOptions,
 ): Promise<void> {
   const tokenHash = sha256(opts.fencingToken);
-  if (opts.wipeFirst || opts.forceRestart) {
-    const paths = await target.listPaths();
+  const force = Boolean(opts.wipeFirst || opts.forceRestart);
+  // Claim FIRST, atomically (tryClaimMeta is one transaction): the old
+  // wipe-then-claim / get-then-set order let two concurrent runs
+  // interleave and wipe each other. A force claim takes ownership, then
+  // the wipe deletes everything except the meta doc, re-asserting
+  // ownership between batches so a newer force claim stops this wipe.
+  const claimed = await target.tryClaimMeta(
+    {
+      runId: opts.runId,
+      fencingTokenHash: tokenHash,
+      state: 'running',
+      sourceSnapshot: opts.sourceSnapshot ?? null,
+    },
+    { force },
+  );
+  if (!claimed) {
+    throw new Error(
+      'refusing: another migration run owns this target (state=running, different fencing token); ' +
+        'wait for it, or restart clean with --wipe-first on a staging target',
+    );
+  }
+  if (force) {
+    const paths = (await target.listPaths()).filter((p) => p !== META_PATH);
     for (let i = 0; i < paths.length; i += 400) {
+      await assertStillOwner(target, tokenHash);
       await target.delete(paths.slice(i, i + 400));
     }
-  } else {
-    const meta = await target.get(META_PATH);
-    if (meta && meta.state === 'running' && meta.fencingTokenHash !== tokenHash) {
-      throw new Error(
-        'refusing: another migration run owns this target (state=running, different fencing token); ' +
-          'wait for it, or restart clean with --wipe-first on a staging target',
-      );
-    }
+    await assertStillOwner(target, tokenHash);
   }
-  await target.set([
-    {
-      path: META_PATH,
-      data: {
-        runId: opts.runId,
-        fencingTokenHash: tokenHash,
-        state: 'running',
-        sourceSnapshot: opts.sourceSnapshot ?? null,
-      },
-    },
-  ]);
 }
 
 async function assertStillOwner(target: MigrationTarget, tokenHash: string): Promise<void> {
@@ -108,6 +116,15 @@ export async function migrateCopy(
   target: MigrationTarget,
   opts: MigrateCopyOptions,
 ): Promise<MigrateCopyResult> {
+  // Library-level validation (the CLI validates too): a NaN/0/huge page
+  // or batch size must refuse before claiming or writing anything.
+  if (opts.pageSize !== undefined && (!Number.isInteger(opts.pageSize) || opts.pageSize < 1 || opts.pageSize > 5000)) {
+    throw new Error(`pageSize must be an integer in 1..5000, got ${opts.pageSize}`);
+  }
+  if (opts.batchDocs !== undefined && (!Number.isInteger(opts.batchDocs) || opts.batchDocs < 1 || opts.batchDocs > 500)) {
+    throw new Error(`batchDocs must be an integer in 1..500, got ${opts.batchDocs}`);
+  }
+  if (!opts.runId || !opts.fencingToken) throw new Error('runId and fencingToken are required');
   const tokenHash = sha256(opts.fencingToken);
   await claimRun(target, opts);
   try {
@@ -214,79 +231,107 @@ async function copyFrom(
   const collections: Record<string, number> = {};
   const blobs = { count: 0, bytes: 0 };
 
-  for (const table of selected) {
-    const mapper = MAPPER_BY_TABLE.get(table.name)!;
-    const orderBy = table.primaryKey.map((c) => `"${c}"`).join(', ');
-    const hashes: string[] = [];
-    let rows = 0;
-    let docCount = 0;
-    let sentinelCount = 0;
-    let lastPk: unknown[] | null = null;
-    for (;;) {
-      const where: string = lastPk
-        ? table.primaryKey.length === 1
-          ? `WHERE "${table.primaryKey[0]}" > $1`
-          : `WHERE (${orderBy}) > (${table.primaryKey.map((_, i) => `$${i + 1}`).join(', ')})`
-        : '';
-      const page: Row[] = await db.query<Row>(
-        `SELECT * FROM "${table.name}" ${where} ORDER BY ${orderBy} LIMIT ${pageSize}`,
-        lastPk ?? [],
-        'migrate.write',
-      );
-      if (page.length === 0) break;
-      for (const row of page) {
-        rows++;
-        const mainPath = mapper.docPath(row);
-        claimPath(mainPath, table.name);
-        docCount++;
-        hashes.push(`${mainPath}:${docHash(mapper, row)}`);
-        for (const col of mapper.blobColumns ?? []) {
-          const v = row[col];
-          if (v !== null && v !== undefined) {
-            blobs.count++;
-            // byte count via the canonical blob ref the transform emits;
-            // recomputed here from the raw value form.
-            blobs.bytes += blobByteCount(v);
+  // Two passes over the same snapshot: pass 1 plans every path/sentinel
+  // and detects collisions BEFORE any doc is written (a collision used
+  // to abort only after the colliding docs had already landed, sentinel
+  // owner last-wins); pass 2 streams again and writes. The default
+  // REPEATABLE READ snapshot makes the passes identical; with
+  // snapshot:false a source change between passes is caught by the
+  // planned-path check in pass 2 and aborts (docs already written then
+  // need a wipe-first restart — documented in README).
+  const streamTables = async (write: boolean): Promise<void> => {
+    for (const table of selected) {
+      const mapper = MAPPER_BY_TABLE.get(table.name)!;
+      const orderBy = table.primaryKey.map((c) => `"${c}"`).join(', ');
+      const hashes: string[] = [];
+      let rows = 0;
+      let docCount = 0;
+      let sentinelCount = 0;
+      let lastPk: unknown[] | null = null;
+      for (;;) {
+        const where: string = lastPk
+          ? table.primaryKey.length === 1
+            ? `WHERE "${table.primaryKey[0]}" > $1`
+            : `WHERE (${orderBy}) > (${table.primaryKey.map((_, i) => `$${i + 1}`).join(', ')})`
+          : '';
+        const page: Row[] = await db.query<Row>(
+          `SELECT * FROM "${table.name}" ${where} ORDER BY ${orderBy} LIMIT ${pageSize}`,
+          lastPk ?? [],
+          'migrate.write',
+        );
+        if (page.length === 0) break;
+        for (const row of page) {
+          if (write) {
+            if (mapper.copy === false) continue;
+            const docs = rowToDocs(mapper, row, table.columnTypes);
+            for (const doc of docs) {
+              if (!plannedPaths.has(doc.path)) {
+                throw new Error(
+                  `source changed between plan and write passes: unplanned doc ${doc.path}; ` +
+                    'restart with --wipe-first from a pinned snapshot',
+                );
+              }
+            }
+            await enqueue(docs);
+            continue;
+          }
+          rows++;
+          const mainPath = mapper.docPath(row);
+          hashes.push(`${mainPath}:${docHash(mapper, row)}`);
+          // copy:false (shadow counter/journal): counted + hashed, no docs.
+          if (mapper.copy === false) continue;
+          claimPath(mainPath, table.name);
+          docCount++;
+          for (const col of mapper.blobColumns ?? []) {
+            const v = row[col];
+            if (v !== null && v !== undefined) {
+              blobs.count++;
+              blobs.bytes += blobByteCount(v);
+            }
+          }
+          const docs = rowToDocs(mapper, row, table.columnTypes);
+          for (const doc of docs) {
+            if (doc.path !== mainPath) claimPath(doc.path, `${table.name} derived/sentinel`);
+            const top = doc.path.split('/')[0];
+            collections[top] = (collections[top] ?? 0) + 1;
+          }
+          for (const s of mapper.sentinels?.(row) ?? []) {
+            sentinelCount++;
+            const owner = sentinelOwners.get(s.path);
+            if (owner !== undefined && owner !== s.owner) {
+              collisions.push(`${s.path}: conflicting sentinel owners ${owner} and ${s.owner}`);
+            } else {
+              sentinelOwners.set(s.path, s.owner);
+            }
+            hashes.push(`${s.path}:sentinel:${s.owner}`);
           }
         }
-        const docs = rowToDocs(mapper, row, table.columnTypes);
-        for (const doc of docs) {
-          if (doc.path !== mainPath) claimPath(doc.path, `${table.name} derived/sentinel`);
-          const top = doc.path.split('/')[0];
-          collections[top] = (collections[top] ?? 0) + 1;
-        }
-        for (const s of mapper.sentinels?.(row) ?? []) {
-          sentinelCount++;
-          const owner = sentinelOwners.get(s.path);
-          if (owner !== undefined && owner !== s.owner) {
-            collisions.push(`${s.path}: conflicting sentinel owners ${owner} and ${s.owner}`);
-          } else {
-            sentinelOwners.set(s.path, s.owner);
-          }
-          hashes.push(`${s.path}:sentinel:${s.owner}`);
-        }
-        await enqueue(docs);
+        const last = page[page.length - 1];
+        lastPk = table.primaryKey.map((c) => last[c]);
+        if (page.length < pageSize) break;
       }
-      const last = page[page.length - 1];
-      lastPk = table.primaryKey.map((c) => last[c]);
-      if (page.length < pageSize) break;
+      if (!write) {
+        hashes.sort();
+        tables.push({
+          table: table.name,
+          target: mapper.target,
+          rows,
+          plannedDocs: docCount,
+          plannedSentinels: sentinelCount,
+          hashRollup: sha256(hashes.join('\n')),
+        });
+      }
     }
-    hashes.sort();
-    tables.push({
-      table: table.name,
-      target: mapper.target,
-      rows,
-      plannedDocs: docCount,
-      plannedSentinels: sentinelCount,
-      hashRollup: sha256(hashes.join('\n')),
-    });
-  }
-  await flush();
+  };
+
+  await streamTables(false);
   if (collisions.length > 0) {
     throw new Error(
-      `planned doc path collisions (${collisions.length}); copy aborted before sweep:\n  ${collisions.join('\n  ')}`,
+      `planned doc path collisions (${collisions.length}); copy aborted before any doc write:\n  ${collisions.join('\n  ')}`,
     );
   }
+  await streamTables(true);
+  await flush();
 
   const derivedDocs = await derivedPass(db, target, selectedNames, tokenHash, plannedPaths);
   docsWritten += derivedDocs;
@@ -366,20 +411,57 @@ async function derivedPass(
   tokenHash: string,
   plannedPaths: Map<string, string>,
 ): Promise<number> {
-  const merges: PlannedDoc[] = [];
-  const add = (path: string, data: Record<string, unknown>) => {
+  // Derived rows stream in keyset pages and merge batches flush as they
+  // fill — no whole-table result or merge list is held. The one retained
+  // aggregate is bagTotals (users x items counters), noted in the header.
+  const DERIVED_PAGE = 500;
+  let merges: PlannedDoc[] = [];
+  let derivedCount = 0;
+  const flushMerges = async () => {
+    if (merges.length === 0) return;
+    await assertStillOwner(target, tokenHash);
+    await target.set(merges, { merge: true });
+    derivedCount += merges.length;
+    merges = [];
+  };
+  const add = async (path: string, data: Record<string, unknown>) => {
     merges.push({ path, data });
     if (!plannedPaths.has(path)) plannedPaths.set(path, 'derived');
+    if (merges.length >= 400) await flushMerges();
   };
 
   if (selected.has('users')) {
-    const users = await db.query<{
+    const bagTotals = new Map<string, Record<string, number>>();
+    {
+      let lastUser: string | null = null;
+      let lastItem: string | null = null;
+      for (;;) {
+        const bagRows: { user_id: string; item_id: string; qty: number }[] = await db.query(
+          `SELECT user_id, item_id, sum(quantity)::int AS qty FROM inventory
+            WHERE quantity > 0 AND ($1::uuid IS NULL OR (user_id, item_id) > ($1::uuid, $2))
+            GROUP BY user_id, item_id ORDER BY user_id, item_id LIMIT ${DERIVED_PAGE}`,
+          [lastUser, lastItem],
+          'migrate.derived',
+        );
+        for (const r of bagRows) {
+          const totals = bagTotals.get(r.user_id) ?? {};
+          totals[r.item_id] = Number(r.qty);
+          bagTotals.set(r.user_id, totals);
+        }
+        if (bagRows.length < DERIVED_PAGE) break;
+        lastUser = bagRows[bagRows.length - 1].user_id;
+        lastItem = bagRows[bagRows.length - 1].item_id;
+      }
+    }
+    let lastId: string | null = null;
+    for (;;) {
+    const users: {
       id: string;
       beach_count: number;
       inbox_seq: number;
       unread: number;
       pet_bag_next: number;
-    }>(
+    }[] = await db.query(
       `SELECT u.id,
               (SELECT count(*)::int FROM beach b WHERE b.owner_id = u.id) AS beach_count,
               (SELECT coalesce(max(i.id), 0)::bigint FROM inbox i WHERE i.user_id = u.id) AS inbox_seq,
@@ -387,24 +469,12 @@ async function derivedPass(
                  AND (i.actor_id IS NULL OR NOT EXISTS (
                    SELECT 1 FROM blocks bl WHERE bl.blocker_id = u.id AND bl.blocked_id = i.actor_id))) AS unread,
               (SELECT coalesce(max(p.id), 0)::bigint + 1 FROM pet_bag p WHERE p.user_id = u.id) AS pet_bag_next
-         FROM users u ORDER BY u.id`,
-      [],
+         FROM users u WHERE ($1::uuid IS NULL OR u.id > $1::uuid) ORDER BY u.id LIMIT ${DERIVED_PAGE}`,
+      [lastId],
       'migrate.derived',
     );
-    const bagRows = await db.query<{ user_id: string; item_id: string; qty: number }>(
-      `SELECT user_id, item_id, sum(quantity)::int AS qty FROM inventory
-        WHERE quantity > 0 GROUP BY user_id, item_id ORDER BY user_id, item_id`,
-      [],
-      'migrate.derived',
-    );
-    const bagTotals = new Map<string, Record<string, number>>();
-    for (const r of bagRows) {
-      const totals = bagTotals.get(r.user_id) ?? {};
-      totals[r.item_id] = Number(r.qty);
-      bagTotals.set(r.user_id, totals);
-    }
     for (const u of users) {
-      add(`users/${u.id}`, {
+      await add(`users/${u.id}`, {
         beachCount: Number(u.beach_count),
         inboxSeq: Number(u.inbox_seq),
         unreadInboxCount: Number(u.unread),
@@ -412,10 +482,15 @@ async function derivedPass(
         bagTotals: bagTotals.get(u.id) ?? {},
       });
     }
+    if (users.length < DERIVED_PAGE) break;
+    lastId = users[users.length - 1].id;
+    }
   }
 
   if (selected.has('beach')) {
-    const beaches = await db.query<{
+    let lastId: string | null = null;
+    for (;;) {
+    const beaches: {
       id: string;
       owner_name: string;
       on_shore: boolean;
@@ -429,7 +504,7 @@ async function derivedPass(
       sections: string | null;
       rating_count: number;
       rating_avg: number | null;
-    }>(
+    }[] = await db.query(
       `SELECT b.id, u.name AS owner_name, b.on_shore, (b.sand IS NOT NULL) AS saved, b.created_at,
               (SELECT count(*)::int FROM favorites f WHERE f.beach_id = b.id) AS stars,
               (SELECT n.neighbor_beach_id FROM neighbors n WHERE n.beach_id = b.id AND n.side = 'left') AS left_id,
@@ -442,13 +517,14 @@ async function derivedPass(
               (SELECT string_agg(bs.item_id, ',' ORDER BY bs.row) FROM beach_sections bs WHERE bs.beach_id = b.id) AS sections,
               (SELECT count(*)::int FROM ratings r WHERE r.beach_id = b.id) AS rating_count,
               (SELECT avg(r.shells)::float8 FROM ratings r WHERE r.beach_id = b.id) AS rating_avg
-         FROM beach b JOIN users u ON u.id = b.owner_id ORDER BY b.id`,
-      [],
+         FROM beach b JOIN users u ON u.id = b.owner_id
+        WHERE ($1::uuid IS NULL OR b.id > $1::uuid) ORDER BY b.id LIMIT ${DERIVED_PAGE}`,
+      [lastId],
       'migrate.derived',
     );
     for (const b of beaches) {
       const neighbors = { left: b.left_id, right: b.right_id };
-      add(`beaches/${b.id}`, {
+      await add(`beaches/${b.id}`, {
         name: b.owner_name,
         stars: Number(b.stars),
         neighbors,
@@ -464,63 +540,86 @@ async function derivedPass(
         rating_avg: b.rating_avg === null ? null : Number(b.rating_avg),
       });
     }
+    if (beaches.length < DERIVED_PAGE) break;
+    lastId = beaches[beaches.length - 1].id;
+    }
   }
 
   if (selected.has('star_first')) {
-    const stars = await db.query<{ user_id: string; beach_id: string; active: boolean }>(
-      `SELECT s.user_id, s.beach_id,
-              EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id) AS active
-         FROM star_first s ORDER BY s.user_id, s.beach_id`,
-      [],
-      'migrate.derived',
-    );
-    for (const s of stars) {
-      add(`users/${s.user_id}/starFirst/${s.beach_id}`, { active: Boolean(s.active) });
+    let lastUser: string | null = null;
+    let lastBeach: string | null = null;
+    for (;;) {
+      const stars: { user_id: string; beach_id: string; active: boolean }[] = await db.query(
+        `SELECT s.user_id, s.beach_id,
+                EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = s.user_id AND f.beach_id = s.beach_id) AS active
+           FROM star_first s
+          WHERE ($1::uuid IS NULL OR (s.user_id, s.beach_id) > ($1::uuid, $2::uuid))
+          ORDER BY s.user_id, s.beach_id LIMIT ${DERIVED_PAGE}`,
+        [lastUser, lastBeach],
+        'migrate.derived',
+      );
+      for (const s of stars) {
+        await add(`users/${s.user_id}/starFirst/${s.beach_id}`, { active: Boolean(s.active) });
+      }
+      if (stars.length < DERIVED_PAGE) break;
+      lastUser = stars[stars.length - 1].user_id;
+      lastBeach = stars[stars.length - 1].beach_id;
     }
   }
 
   if (selected.has('neighbor_requests')) {
-    const reqs = await db.query<{
+    let lastBeach: string | null = null;
+    let lastSide: string | null = null;
+    for (;;) {
+    const reqs: {
       from_beach: string;
       side: string;
       from_owner: string;
       to_owner: string;
-    }>(
+    }[] = await db.query(
       `SELECT r.from_beach, r.side, fb.owner_id AS from_owner, tb.owner_id AS to_owner
          FROM neighbor_requests r
          JOIN beach fb ON fb.id = r.from_beach
          JOIN beach tb ON tb.id = r.to_beach
-        ORDER BY r.from_beach, r.side`,
-      [],
+        WHERE ($1::uuid IS NULL OR (r.from_beach, r.side) > ($1::uuid, $2))
+        ORDER BY r.from_beach, r.side LIMIT ${DERIVED_PAGE}`,
+      [lastBeach, lastSide],
       'migrate.derived',
     );
     for (const r of reqs) {
-      add(`neighborRequests/${r.from_beach}_${r.side}`, {
+      await add(`neighborRequests/${r.from_beach}_${r.side}`, {
         fromOwnerId: r.from_owner,
         toOwnerId: r.to_owner,
       });
     }
-  }
-
-  if (selected.has('trade_ins')) {
-    const trades = await db.query<{ id: number; created_at: number; purchase_id: number | null }>(
-      `SELECT t.id, t.created_at, i.purchase_id
-         FROM trade_ins t LEFT JOIN inventory i ON i.id = t.inventory_id
-        ORDER BY t.id`,
-      [],
-      'migrate.derived',
-    );
-    for (const t of trades) {
-      const docId = `${String(Number(t.created_at)).padStart(15, '0')}_${t.id}`;
-      add(`tradeIns/${docId}`, {
-        purchaseId: t.purchase_id === null ? null : Number(t.purchase_id),
-      });
+    if (reqs.length < DERIVED_PAGE) break;
+    lastBeach = reqs[reqs.length - 1].from_beach;
+    lastSide = reqs[reqs.length - 1].side;
     }
   }
 
-  for (let i = 0; i < merges.length; i += 400) {
-    await assertStillOwner(target, tokenHash);
-    await target.set(merges.slice(i, i + 400), { merge: true });
+  if (selected.has('trade_ins')) {
+    let lastId: number | null = null;
+    for (;;) {
+      const trades: { id: number; created_at: number; purchase_id: number | null }[] = await db.query(
+        `SELECT t.id, t.created_at, i.purchase_id
+           FROM trade_ins t LEFT JOIN inventory i ON i.id = t.inventory_id
+          WHERE ($1::bigint IS NULL OR t.id > $1)
+          ORDER BY t.id LIMIT ${DERIVED_PAGE}`,
+        [lastId],
+        'migrate.derived',
+      );
+      for (const t of trades) {
+        const docId = `${String(Number(t.created_at)).padStart(15, '0')}_${t.id}`;
+        await add(`tradeIns/${docId}`, {
+          purchaseId: t.purchase_id === null ? null : Number(t.purchase_id),
+        });
+      }
+      if (trades.length < DERIVED_PAGE) break;
+      lastId = Number(trades[trades.length - 1].id);
+    }
   }
-  return merges.length;
+
+  await flushMerges();
+  return derivedCount;
 }

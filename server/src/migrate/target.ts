@@ -12,6 +12,7 @@
 // by omission. Removing these guards is part of the Stage 5 / D15 cutover
 // decision, not a migrator change.
 import type { Firestore } from '@google-cloud/firestore';
+import { targetSubcollections } from './registry.js';
 
 export type DocData = Record<string, unknown>;
 
@@ -21,13 +22,26 @@ export interface PlannedDoc {
 }
 
 export interface MigrationTarget {
+  /**
+   * Atomically claim the run-fencing meta doc: succeeds iff force, or no
+   * meta exists, or the existing meta is not `running` under a different
+   * fencingTokenHash. One transaction / synchronous check-and-set — two
+   * concurrent claims can never both win (the get-then-set race the
+   * review flagged). Returns whether this caller now owns the target.
+   */
+  tryClaimMeta(data: DocData, opts: { force: boolean }): Promise<boolean>;
   /** upsert docs (set semantics; merge=true merges top-level fields) */
   set(docs: PlannedDoc[], opts?: { merge?: boolean }): Promise<void>;
   delete(paths: string[]): Promise<void>;
   get(path: string): Promise<DocData | null>;
   /** every doc path in the target (sweep + verifier scan) */
   listPaths(): Promise<string[]>;
-  /** every doc, path -> data (verifier scan; rehearsal scale) */
+  /**
+   * every doc, path -> data. Whole-target in memory by design: the
+   * verifier reconciles the full target (rehearsal scale, ~110 MB
+   * source). The copy path itself streams; scan/listPaths are the
+   * bounded-by-target-size exceptions (sweep, wipe, verify).
+   */
   scan(): Promise<Map<string, DocData>>;
 }
 
@@ -69,6 +83,21 @@ export class MemoryMigrationTarget implements MigrationTarget {
   setBatches: number[] = [];
   deleteBatches: number[] = [];
 
+  async tryClaimMeta(data: DocData, opts: { force: boolean }): Promise<boolean> {
+    // No await between check and set: atomic within the event loop.
+    const meta = this.docs.get('_migration/meta');
+    if (
+      !opts.force &&
+      meta &&
+      meta.state === 'running' &&
+      meta.fencingTokenHash !== data.fencingTokenHash
+    ) {
+      return false;
+    }
+    this.docs.set('_migration/meta', { ...data });
+    return true;
+  }
+
   async set(docs: PlannedDoc[], opts?: { merge?: boolean }): Promise<void> {
     this.setBatches.push(docs.length);
     for (const { path, data } of docs) {
@@ -108,6 +137,24 @@ export class FirestoreMigrationTarget implements MigrationTarget {
     assertStagingTarget(projectId, databaseId);
     const { Firestore } = await import('@google-cloud/firestore');
     return new FirestoreMigrationTarget(new Firestore({ projectId, databaseId }));
+  }
+
+  async tryClaimMeta(data: DocData, opts: { force: boolean }): Promise<boolean> {
+    const ref = this.db.doc('_migration/meta');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const meta = snap.exists ? (snap.data() as DocData) : null;
+      if (
+        !opts.force &&
+        meta &&
+        meta.state === 'running' &&
+        meta.fencingTokenHash !== data.fencingTokenHash
+      ) {
+        return false;
+      }
+      tx.set(ref, data);
+      return true;
+    });
   }
 
   async set(docs: PlannedDoc[], opts?: { merge?: boolean }): Promise<void> {
@@ -171,14 +218,9 @@ export class FirestoreMigrationTarget implements MigrationTarget {
     // Orphan subcollection docs under a deleted/nonexistent parent are
     // invisible to the recursive walk; sweep/wipe completeness needs
     // them, so also scan every known subcollection as a collection group.
-    const subcollections = [
-      'inbox', 'favorites', 'starFirst', 'blocks', 'inventory', 'creditLedger',
-      'creditShopOrders', 'receipts', 'pulls', 'pullState', 'guideSteps',
-      'petBag', 'checkpoints', 'castleDesigns', 'private', 'pushClaims',
-      'neighbors', 'ratings', 'copies', 'sections', 'pier', 'snack', 'pet',
-      'wildFeed', 'petFeedLog', 'lease', 'events', 'sand', 'priceHistory',
-      'votes', 'comments', 'lines',
-    ];
+    // Derived from the registry target templates, never hand-listed:
+    // a new mapper subcollection is swept/scanned automatically.
+    const subcollections = targetSubcollections();
     for (const name of subcollections) {
       const snap = await this.db.collectionGroup(name).get();
       for (const doc of snap.docs) {

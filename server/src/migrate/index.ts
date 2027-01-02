@@ -24,6 +24,7 @@ export {
   canonicalDoc,
   canonicalValue,
   docHash,
+  targetSubcollections,
   type PlannedSentinel,
   type Row,
   type TableMapper,

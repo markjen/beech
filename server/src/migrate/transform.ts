@@ -146,11 +146,40 @@ export function rowToDocs(
 
   if (mapper.table === 'beach') {
     // NodeRow: beach_name is the beach's name; `name` is the OWNER name
-    // denorm, set by the derived pass in write.ts (placeholder until then
-    // so a partial beach-only run never writes a doc missing the field).
+    // denorm, set by the derived pass in write.ts. Placeholder is null —
+    // never the beach's own name, which a crash between copy and derived
+    // pass (or a partial run) would leave masquerading as the owner.
     data.beach_name = row.name ?? null;
+    data.name = null;
     data.saved = row.sand !== null && row.sand !== undefined;
     delete data.sand;
+  }
+  if (mapper.table === 'user_identities') {
+    // Runtime identity doc is { provider, sub, userId, ... }
+    // (firestore.ts identitySub reads `sub`); plain camelCase would
+    // write providerSub and identitySub would return "undefined".
+    // (users.provider_sub -> providerSub on the USER doc is correct.)
+    data.sub = row.provider_sub ?? null;
+    delete data.providerSub;
+  }
+  if (mapper.table === 'command_receipts') {
+    // PG stores the outcome in result JSONB; Firestore money.credit
+    // replay reads top-level `delta`. Lift it (result kept verbatim for
+    // the other ops whose Firestore forms are still tracked gaps).
+    const result = row.result;
+    const parsed =
+      typeof result === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(result) as Record<string, unknown>;
+            } catch {
+              return null;
+            }
+          })()
+        : (result as Record<string, unknown> | null);
+    if (parsed && typeof parsed === 'object' && 'delta' in parsed) {
+      data.delta = Number(parsed.delta ?? 0);
+    }
   }
   if (mapper.table === 'inbox') {
     data.seq = Number(row.id);

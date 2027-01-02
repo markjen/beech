@@ -137,10 +137,13 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
     const sentinelPaths = new Set<string>();
     for (const row of rows) {
       const path = mapper.docPath(row);
+      hashes.push(`${path}:${docHash(mapper, row)}`);
+      // copy:false tables (shadow counter/journal) are catalogued and
+      // hashed but plan no docs — the applier owns their target paths.
+      if (mapper.copy === false) continue;
       claimPath(path, table.name);
       docPaths.add(path);
       collections[topCollection(path)] = (collections[topCollection(path)] ?? 0) + 1;
-      hashes.push(`${path}:${docHash(mapper, row)}`);
       for (const s of mapper.sentinels?.(row) ?? []) {
         claimPath(s.path, `${table.name} sentinel`);
         const owner = sentinelOwners.get(s.path);

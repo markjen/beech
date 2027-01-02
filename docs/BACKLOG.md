@@ -140,7 +140,7 @@ The single list of what's left to do, for the owner and for agents.
   staging database `fs-stage1-20270101` — report in
   [FIRESTORE_STAGE1.md](FIRESTORE_STAGE1.md); same-region latency/
   contention and sleepy staging-Postgres pricing still open.
-- [ ] **Migrator write path + complete verifier** (plan §8): streaming
+- [x] **Migrator write path + complete verifier** (plan §8, PR #374): streaming
   keyset copy from a REPEATABLE READ snapshot to a target interface
   (in-memory fake in CI, BulkWriter for real Firestore), run fencing via
   `_migration/meta` token hash, clean-target restart (`--wipe-first` /

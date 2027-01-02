@@ -6,9 +6,9 @@ The repeatable migrator: catalog checklist, mapper registry, dry-run
 manifest, streaming write path, and the independent verifier.
 
 - `catalog.ts` — migration checklist generated from `pg_catalog` /
-  `information_schema`, verified against the plan §1.1 counts (63 live
+  `information_schema`, verified against the plan §1.1 counts (66 live
   tables excluding flagged `schema_migrations`/`beaches_v1`, 91 FKs,
-  70 CHECKs, 18 unique constraints + 7 unique indexes). Drift fails
+  77 CHECKs, 18 unique constraints + 8 unique indexes). Drift fails
   loudly before any copy: update the registry/Appendix A first.
 - `registry.ts` — one mapper per live table: deterministic doc path from
   PK/natural key (same row → same path → re-runs overwrite in place),
@@ -23,8 +23,13 @@ manifest, streaming write path, and the independent verifier.
   redacted manifest (counts + hash rollups only). Re-running over the
   same source yields the identical `manifestHash`.
 - `write.ts` — streaming copy: keyset pagination by primary key inside
-  one REPEATABLE READ READ ONLY snapshot, bounded batches to the target,
-  collision detection, a derived counter/denorm pass (beachCount,
+  one REPEATABLE READ READ ONLY snapshot, bounded batches to the target.
+  Two passes over the snapshot: pass 1 plans every path/sentinel and
+  detects collisions BEFORE any doc write; pass 2 writes (with
+  `snapshot:false`, a source change between passes aborts and recovery
+  is a `--wipe-first` restart from a pinned snapshot). Shadow
+  counter/journal tables (`copy:false`) are counted/hashed, never
+  copied over the applier's progress/receipts. a derived counter/denorm pass (beachCount,
   inboxSeq/unreadInboxCount, bagTotals, petBagNextId, beach stars /
   eligibility / rating denorms, starFirst.active, neighbor-request owner
   denorms, trade-in purchaseId), then a fencing-checked sweep on full
@@ -41,7 +46,8 @@ manifest, streaming write path, and the independent verifier.
   money (credit, debt, individual ledger entries, references — never
   ledger-sum), promo lifetime counter vs surviving uses by identity, all
   15 Appendix B sentinel collections by actual owner, per-collection doc
-  counts, derived counters, FK-reference orphan scan, and blob
+  counts, derived counters/denorms, FK-reference orphan scan (named subset —
+  see verify.ts header; not full referential proof), and blob
   count/bytes/sha256 vs source BYTEA. `redactedReport` is the shareable
   artifact (counts by kind + hashed sample subjects, no values).
 
@@ -73,8 +79,10 @@ its own manifest.
 
 Every run carries a `runId` + fencing token. The target's
 `_migration/meta` doc names the owning run by token **hash** (the raw
-token is never stored or printed). A second run with a different token
-while one is running is refused; a stale worker is refused before its
+token is never stored or printed). Claiming is atomic
+(`tryClaimMeta`, one transaction; wipe happens after the claim, with
+ownership re-asserted between delete batches). A second run with a
+different token while one is running is refused; a stale worker is refused before its
 next batch write once it no longer owns the target. Sweeps delete only
 doc IDs absent from the sweeping run's manifest, only on a full run, and
 only while the presented token matches the run that owns the target
