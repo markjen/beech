@@ -19,6 +19,14 @@
 (* warning only, so held value stays spendable; obligations strand on    *)
 (* the absorbed account when the buyer merges.                           *)
 (*                                                                         *)
+(* NOT YET MODELED (plan S6 names): TombstoneWins as an atomicity       *)
+(* claim (tombstone-before-grant is modeled, the grant-vs-tombstone     *)
+(* race inside one transaction is not), ValueConserved (amounts, debt   *)
+(* overflow, partial balances -- components are abstract), the fast     *)
+(* path as a degenerate schedule of this saga, and crash DURING Apply   *)
+(* (Apply is atomic here). This model alone does not discharge the      *)
+(* Stage 2 gate for refunds.                                            *)
+(*                                                                      *)
 (* Liveness (Fixed, FairSpec): a tombstoned refund eventually completes. *)
 (* Assumptions: at most 2 worker crashes, at most 3 deliveries; resume/  *)
 (* apply/finish weakly fair.                                             *)
@@ -51,7 +59,11 @@ GrantPurchase ==
     /\ purchase = "none"
     /\ purchase' = "granted"
     /\ IF tombstone /\ Fixed
-         THEN held' = [c \in Components |-> TRUE]  \* refund arrived first: value born held
+         THEN held' = [c \in Components |-> oblig[c] = "pending"]
+              \* refund arrived first: value born held -- but only for
+              \* components not yet applied; if the saga already finished
+              \* before the grant landed, nothing is held (a blanket TRUE
+              \* here stranded the hold forever: Apply can never re-run)
          ELSE UNCHANGED held  \* naive: granted spendable despite tombstone
     /\ UNCHANGED <<tombstone, deliveries, oblig, applied, userMarker, spentHeld, merged, refundDone, crashes, workerUp>>
 
@@ -60,7 +72,9 @@ DeliverRefund ==
     /\ deliveries' = deliveries + 1 /\ tombstone' = TRUE
     /\ IF Fixed
          THEN /\ oblig' = [c \in Components |-> IF oblig[c] = "applied" THEN "applied" ELSE "pending"]
-              /\ held' = [c \in Components |-> TRUE]
+              /\ held' = [c \in Components |-> oblig[c] # "applied"]
+              \* redelivery re-holds only unapplied components; re-holding
+              \* an applied one would strand it (Apply cannot re-run)
          ELSE /\ oblig' = [c \in Components |->
                   IF deliveries = 0 THEN "pending"
                   ELSE IF oblig[c] = "applied" THEN "pending" ELSE oblig[c]]
@@ -144,5 +158,13 @@ ExactlyOncePerComponent == \A c \in Components : applied[c] <= 1
 \* Value under a refund hold cannot be spent, gifted, or traded --
 \* a UI warning is not a hold.
 NoSpendOfHeldValue == ~spentHeld
+\* Once the refund is done and the purchase has landed, no hold may
+\* remain: a stranded hold blocks spend/gift/trade forever with no
+\* action able to clear it. (Fixed-only invariant: the naive form
+\* never sets holds at all, so it cannot break this -- its failure is
+\* NoSpendOfHeldValue. Listed only in RefundSagaFixed.cfg, like
+\* EffectOutbox's LossPolicyOneAttempt.)
+NoStrandedHold ==
+    (refundDone /\ purchase = "granted") => \A c \in Components : ~held[c]
 EventuallyDone == tombstone ~> refundDone
 =============================================================================

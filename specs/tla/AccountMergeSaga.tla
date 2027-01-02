@@ -18,7 +18,17 @@
 (* Fixed = FALSE (naive): no fence (incoming writes land on the absorbed *)
 (* account mid-merge and are deleted with it), link code consumed at     *)
 (* the END (a second attempt can present it during the merge), sessions  *)
-(* deleted inside the freeze transaction (unbounded freeze).             *)
+(* deleted inside the freeze transaction (unbounded freeze), and the     *)
+(* absorbed beaches deleted at finish to fit the allowance.              *)
+(*                                                                      *)
+(* NOT YET MODELED (plan S6 names): MoneyConserved (amounts -- assets   *)
+(* are abstract here; CodeOnce = CodeConsumedOnce and                   *)
+(* NoWriteDuringMerge = NoWriteToFrozenAbsorbed ARE modeled),           *)
+(* IdentityResolves and HomeCodeResolves (identity aliases from the     *)
+(* freeze), NoRollbackAfterMoney, money-move atomicity, and crash       *)
+(* DURING a move step (steps are atomic; only between-step crash/       *)
+(* resume is modeled). This model alone does not discharge the          *)
+(* Stage 2 gate for merge.                                              *)
 (*                                                                         *)
 (* Liveness (Fixed, FairSpec): a started merge eventually finishes.      *)
 (* Assumptions: at most 2 worker crashes; resume and move/finish         *)
@@ -27,6 +37,7 @@
 EXTENDS Integers, FiniteSets
 CONSTANTS Fixed
 Allowance == 2
+Beaches == {"b1","b2","b3","b4","b5"}  \* b5: created after the merge
 VARIABLES
     phase,        \* idle | frozen | done (moving = frozen with moved # {})
     code,         \* unused | consumed (link code)
@@ -38,10 +49,10 @@ VARIABLES
     moved,        \* completed move steps
     workerUp, crashes,
     writeDuringMerge, sessionsDeletedInFreeze,  \* ghosts
-    beachesCreated
+    beachesCreated, deleted  \* owner-deleted beaches after merge (not a merge loss)
 vars == <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets,
           aAssets, accepted, moved, workerUp, crashes, writeDuringMerge,
-          sessionsDeletedInFreeze, beachesCreated>>
+          sessionsDeletedInFreeze, beachesCreated, deleted>>
 Init ==
     /\ phase = "idle" /\ code = "unused" /\ codeUses = 0
     /\ fenced = FALSE /\ sessGen = 1 /\ tokenGen = 1
@@ -49,7 +60,7 @@ Init ==
     /\ accepted = {"b1","b2","b3","b4","i1","l1"}
     /\ moved = {} /\ workerUp = TRUE /\ crashes = 0
     /\ writeDuringMerge = FALSE /\ sessionsDeletedInFreeze = FALSE
-    /\ beachesCreated = 0
+    /\ beachesCreated = 0 /\ deleted = {}
 StartMerge ==
     /\ phase = "idle" /\ code = "unused"
     /\ phase' = "frozen"
@@ -60,44 +71,44 @@ StartMerge ==
               /\ UNCHANGED sessionsDeletedInFreeze
          ELSE /\ UNCHANGED <<code, codeUses, fenced, sessGen>>  \* naive: code consumed at end, no fence
               /\ sessionsDeletedInFreeze' = TRUE  \* naive: unbounded session deletion inside freeze tx
-    /\ UNCHANGED <<tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, writeDuringMerge, beachesCreated>>
+    /\ UNCHANGED <<tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, writeDuringMerge, beachesCreated, deleted>>
 
 UseCodeAgain ==
     /\ phase # "idle" /\ code = "unused" /\ codeUses < 2
     /\ codeUses' = codeUses + 1
-    /\ UNCHANGED <<phase, code, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 MoveBeaches ==
     /\ phase = "frozen" /\ workerUp /\ "beaches" \notin moved
     /\ moved' = moved \cup {"beaches"}
     /\ sAssets' = sAssets \cup {"b4", "b3"}
     /\ aAssets' = aAssets \ {"b4", "b3"}
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, accepted, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, accepted, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 MoveInventory ==
     /\ phase = "frozen" /\ workerUp /\ "inventory" \notin moved
     /\ moved' = moved \cup {"inventory"}
     /\ sAssets' = sAssets \cup {"i1"}
     /\ aAssets' = aAssets \ {"i1"}
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, accepted, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, accepted, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 MoveLedger ==
     /\ phase = "frozen" /\ workerUp /\ "ledger" \notin moved
     /\ moved' = moved \cup {"ledger"}
     /\ sAssets' = sAssets \cup {"l1"}
     /\ aAssets' = aAssets \ {"l1"}
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, accepted, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, accepted, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 Crash ==
     /\ workerUp /\ crashes < 2
     /\ workerUp' = FALSE
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 Resume ==
     /\ ~workerUp
     /\ workerUp' = TRUE  \* resumes from durable phase/moved state; steps are idempotent
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 IncomingGift ==
     /\ phase \in {"frozen","moving"}
@@ -105,38 +116,51 @@ IncomingGift ==
     /\ ~fenced
     /\ aAssets' = aAssets \cup {"g1"} /\ accepted' = accepted \cup {"g1"}
     /\ writeDuringMerge' = TRUE
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 IncomingRating ==
     /\ phase \in {"frozen","moving"} /\ ~fenced
     /\ writeDuringMerge' = TRUE
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 IncomingWebhook ==
     /\ phase \in {"frozen","moving"} /\ ~fenced
     /\ writeDuringMerge' = TRUE
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated>>
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 FinishMerge ==
     /\ phase = "frozen" /\ workerUp
     /\ moved = {"beaches","inventory","ledger"}
     /\ phase' = "done" /\ fenced' = FALSE
     /\ aAssets' = {}  \* absorbed account deleted; anything left on it is lost
-    /\ IF Fixed THEN UNCHANGED <<code, codeUses>>
-                 ELSE /\ code' = "consumed" /\ codeUses' = codeUses + 1  \* naive: consumed at end
-    /\ UNCHANGED <<sessGen, tokenGen, sAssets, accepted, moved, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated>>
+    /\ IF Fixed
+         THEN /\ UNCHANGED <<code, codeUses, sAssets>>
+         ELSE /\ code' = "consumed" /\ codeUses' = codeUses + 1  \* naive: consumed at end
+              /\ sAssets' = sAssets \ {"b3","b4"}  \* naive: beaches deleted to fit the allowance
+    /\ UNCHANGED <<sessGen, tokenGen, accepted, moved, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated, deleted>>
+
+\* After the merge the owner may delete beaches; once under the
+\* allowance, creation works again. Without DeleteBeach, CreateBeach
+\* could never fire (a correct merge ends over allowance) and
+\* NoCreateOverAllowance would be vacuous.
+DeleteBeach(b) ==
+    /\ phase = "done" /\ b \in sAssets \cap Beaches
+    /\ sAssets' = sAssets \ {b} /\ deleted' = deleted \cup {b}
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, aAssets, accepted, moved, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated>>
 
 CreateBeach ==
-    /\ phase = "done"
-    /\ Cardinality(sAssets \cap {"b1","b2","b3","b4"}) < Allowance
+    /\ phase = "done" /\ beachesCreated = 0
+    /\ Cardinality(sAssets \cap Beaches) < Allowance
     /\ beachesCreated' = beachesCreated + 1
-    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze>>
+    /\ sAssets' = sAssets \cup {"b5"} /\ accepted' = accepted \cup {"b5"}
+    /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, aAssets, moved, workerUp, crashes, writeDuringMerge, sessionsDeletedInFreeze, deleted>>
 
 
 Next ==
     \/ StartMerge \/ UseCodeAgain \/ MoveBeaches \/ MoveInventory
     \/ MoveLedger \/ Crash \/ Resume \/ IncomingGift
     \/ IncomingRating \/ IncomingWebhook \/ FinishMerge \/ CreateBeach
+    \/ \E b \in Beaches : DeleteBeach(b)
 Spec == Init /\ [][Next]_vars
 FairSpec == Spec
     /\ WF_vars(Resume)
@@ -155,14 +179,16 @@ NoWriteDuringMerge == ~writeDuringMerge
 CodeOnce == codeUses <= 1
 \* Every accepted asset ends on the survivor; none is deleted with the
 \* absorbed account -- including beaches over the allowance.
-NoLostAsset == phase = "done" => accepted \subseteq sAssets
+NoLostAsset == phase = "done" => (accepted \ deleted) \subseteq sAssets
 \* Absorbed sessions are invalidated by generation bump, never by
 \* deleting session rows inside the (bounded) freeze transaction.
 SessionsByGeneration ==
     phase # "idle" => (tokenGen # sessGen /\ ~sessionsDeletedInFreeze)
-\* Over-allowance after merge is legal; creating another beach is not.
+\* Over-allowance after merge is legal; creating another beach while
+\* at/over it is not. Creation is reachable (delete under the
+\* allowance first), so this is checked in states where a beach WAS
+\* created: the survivor then holds at most Allowance beaches.
 NoCreateOverAllowance ==
-    Cardinality(sAssets \cap {"b1","b2","b3","b4"}) >= Allowance
-        => beachesCreated = 0
+    beachesCreated > 0 => Cardinality(sAssets \cap Beaches) <= Allowance
 EventuallyDone == phase = "frozen" ~> phase = "done"
 =============================================================================
