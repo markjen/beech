@@ -17,21 +17,42 @@
 (*           before ack) -> read (client retries the same request)        *)
 (*        -> aborted (contention: read set changed under us) -> read      *)
 (*                                                                         *)
-(* Fixed = FALSE: the naive port. The callback writes back readVal + 1    *)
-(* with no read-set validation (lost update), performs its side effect   *)
-(* inside the callback (so a retry repeats it), and keeps no receipt     *)
-(* (so a lost-ack retry applies the request twice).                       *)
+(* Concurrency abstraction: abort-on-version-change is the OPTIMISTIC    *)
+(* model. Firestore Standard's server libraries default to pessimistic   *)
+(* concurrency (locks block instead of aborting), which admits fewer     *)
+(* interleavings and preserves the same invariants; modeling optimistic  *)
+(* is the conservative superset, and the design must be correct either   *)
+(* way.                                                                  *)
+(*                                                                         *)
+(* Fixed = FALSE: the naive port -- and note what it is naive ABOUT.     *)
+(* Real Firestore transaction validation/locking already prevents a     *)
+(* lost update or double-take when the guard document is read INSIDE    *)
+(* the transaction. The counterexamples below therefore require the     *)
+(* guard read to happen OUTSIDE the transaction (blind write-back of    *)
+(* readVal + 1), plus an impure callback and no receipt. The naive form *)
+(* can still abort on contention (Abort below), so EffectOnce breaks    *)
+(* two ways: impure callback rerun after an abort, and lost-ack retry.  *)
 (*                                                                         *)
 (* Fixed = TRUE: the design rules. (1) Every document guarding the        *)
-(* invariant is in the read set, and commit aborts if its version        *)
-(* changed since the read (Firestore serializable isolation does this    *)
-(* for documents read inside the transaction; the model makes the        *)
-(* requirement explicit so a future handler cannot read the guard        *)
-(* outside the transaction). (2) The callback is pure: the side effect   *)
-(* is recorded in the transaction (outbox/receipt), never performed      *)
-(* inside it. (3) A deterministic receipt ID per logical request is      *)
-(* checked and written in the same transaction, so a lost-ack retry      *)
-(* sees the receipt and acknowledges without re-applying.                *)
+(* invariant is read inside the transaction, so validation/locking      *)
+(* covers it; the model makes the requirement explicit so a future      *)
+(* handler cannot read the guard outside the transaction. (2) The        *)
+(* callback is pure: the side effect is RECORDED in the transaction     *)
+(* (outbox/receipt), never performed inside it -- EffectOnce below      *)
+(* proves recorded-at-most-once at commit, not performed-once;          *)
+(* dispatch exactly-once is the later outbox model's job. (3) A          *)
+(* deterministic receipt ID per logical request is checked and written  *)
+(* in the same transaction, so a lost-ack retry sees the receipt and    *)
+(* acknowledges without re-applying.                                    *)
+(*                                                                         *)
+(* Receipt-check assumption: the receipt read itself is not version-    *)
+(* tracked here (one client per request ID, so concurrent duplicate     *)
+(* submissions of the same ID are not modeled). They stay safe only     *)
+(* because every committing request also bumps the guard document's     *)
+(* version: of two concurrent duplicates that both saw no receipt, the  *)
+(* second aborts on the guard version and its retry finds the receipt.  *)
+(* A handler whose commit touched no guard document would need the      *)
+(* receipt document itself in the validated read set instead.           *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -47,7 +68,8 @@ VARIABLES
     attempts,  \* [Clients -> Nat]: callback executions started
     \* ghosts
     applies,   \* [Clients -> Nat]: times the request's write was applied
-    effects    \* [Clients -> Nat]: times the side effect happened
+    effects    \* [Clients -> Nat]: naive: times performed in callback;
+               \* fixed: times recorded at commit (dispatch is outbox's job)
 
 vars == <<val, ver, receipts, pc, readVal, readVer, attempts, applies, effects>>
 
@@ -83,9 +105,23 @@ Callback(c) ==
                   ELSE [effects EXCEPT ![c] = @ + 1]
     /\ UNCHANGED <<val, ver, receipts, readVal, readVer, attempts, applies>>
 
+(* Contention abort, naive form only (Fixed folds it into Commit): the
+   guard was read outside the transaction, but the transaction can still
+   abort and the SDK reruns the callback -- repeating any side effect the
+   callback performed. This is the impure-callback path to EffectOnce,
+   distinct from the lost-ack path. *)
+Abort(c) ==
+    /\ ~Fixed
+    /\ pc[c] = "computed"
+    /\ ver # readVer[c]
+    /\ pc' = [pc EXCEPT ![c] = "aborted"]
+    /\ UNCHANGED <<val, ver, receipts, readVal, readVer, attempts, applies, effects>>
+
 (* Commit. Fixed: abort if the read set changed (contention), otherwise
    apply + write the receipt + record the effect, atomically. Naive:
-   blindly write back readVal + 1. Either way the ack may be lost. *)
+   blindly write back readVal + 1 (guard read outside the transaction;
+   had it been read inside, Firestore validation/locking would have
+   prevented the lost update). Either way the ack may be lost. *)
 Commit(c, ackLost) ==
     /\ pc[c] = "computed"
     /\ IF Fixed /\ ver # readVer[c]
@@ -101,7 +137,7 @@ Commit(c, ackLost) ==
     /\ UNCHANGED <<readVal, readVer, attempts>>
 
 Next ==
-    \/ \E c \in Clients : Begin(c) \/ Callback(c)
+    \/ \E c \in Clients : Begin(c) \/ Callback(c) \/ Abort(c)
     \/ \E c \in Clients, ackLost \in BOOLEAN : Commit(c, ackLost)
 
 Spec == Init /\ [][Next]_vars
@@ -126,7 +162,8 @@ SumApplies == LET RECURSIVE S(_) S(T) == IF T = {} THEN 0
               IN S(Clients)
 NoLostUpdate == val = SumApplies
 
-\* The side effect happens at most once per logical request, however many
-\* times the callback runs.
+\* The side effect is recorded at most once per logical request (fixed),
+\* however many times the callback runs. Recorded once at commit is not
+\* performed once: exactly-once dispatch belongs to the outbox model.
 EffectOnce == \A c \in Clients : effects[c] <= 1
 =============================================================================

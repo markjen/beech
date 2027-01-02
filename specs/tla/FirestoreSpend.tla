@@ -8,16 +8,25 @@
 (* reads ("read"), before commit ("computed"), after commit before      *)
 (* ack ("unknown"). Other clients act freely in every gap.               *)
 (*                                                                         *)
-(* Fixed = FALSE: naive port -- balance checked from the callback's      *)
-(* read, then decremented with no read-set validation and no receipt.    *)
-(* Both clients can pass the check against the same credit, and a        *)
-(* lost-ack retry spends again.                                          *)
+(* Abort-on-version-change is the optimistic abstraction (see            *)
+(* FirestoreTx): Standard server libraries default to pessimistic       *)
+(* locking, fewer interleavings, same invariants.                        *)
+(*                                                                         *)
+(* Fixed = FALSE: naive port. Real Firestore validation/locking would   *)
+(* prevent the double-take if the balance were read inside the          *)
+(* transaction; the counterexamples require the balance check to read   *)
+(* OUTSIDE it, then decrement with no receipt. Both clients can pass    *)
+(* the check against the same credit, and a lost-ack retry spends       *)
+(* again. The naive transaction can still abort on contention (Abort).  *)
 (*                                                                         *)
 (* Fixed = TRUE: balance doc and deterministic receipt doc are read      *)
 (* inside the transaction; commit aborts if the balance version          *)
 (* changed since the read; receipt + ledger entry (deterministic ID     *)
 (* per request) + new balance commit atomically; a retry that finds      *)
-(* the receipt acknowledges without spending again.                      *)
+(* the receipt acknowledges without spending again. Concurrent          *)
+(* duplicate submissions of one request ID (not modeled: one client     *)
+(* per ID) stay safe via the balance version, not via receipt-          *)
+(* nonexistence validation -- see FirestoreTx header.                    *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -68,9 +77,18 @@ Callback(c) ==
     /\ pc' = [pc EXCEPT ![c] = IF readBal[c] >= 1 THEN "computed" ELSE "refused"]
     /\ UNCHANGED <<bal, ver, receipts, ledger, topups, readBal, readVer, attempts, applies>>
 
+(* Contention abort, naive form only (Fixed folds it into Commit). *)
+Abort(c) ==
+    /\ ~Fixed
+    /\ pc[c] = "computed"
+    /\ ver # readVer[c]
+    /\ pc' = [pc EXCEPT ![c] = "aborted"]
+    /\ UNCHANGED <<bal, ver, receipts, ledger, topups, readBal, readVer, attempts, applies>>
+
 (* Commit: Fixed aborts on a changed read set; otherwise balance, ledger
-   entry and receipt land atomically. Naive debits on the stale check.
-   Either way the ack may be lost. *)
+   entry and receipt land atomically. Naive debits on the stale check
+   (balance read outside the transaction). Either way the ack may be
+   lost. *)
 Commit(c, ackLost) ==
     /\ pc[c] = "computed"
     /\ IF Fixed /\ ver # readVer[c]
@@ -96,12 +114,14 @@ TopUp ==
 
 Next ==
     \/ TopUp
-    \/ \E c \in Clients : Begin(c) \/ Callback(c)
+    \/ \E c \in Clients : Begin(c) \/ Callback(c) \/ Abort(c)
     \/ \E c \in Clients, ackLost \in BOOLEAN : Commit(c, ackLost)
 
 Spec == Init /\ [][Next]_vars
 
-Bound == \A c \in Clients : attempts[c] <= 3
+\* 4 attempts covers the maximal path: abort, abort, lost-ack commit,
+\* receipt retry.
+Bound == \A c \in Clients : attempts[c] <= 4
 
 -----------------------------------------------------------------------------
 TypeOK ==

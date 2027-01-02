@@ -2,7 +2,12 @@
 # Model-check the game's state machines with TLC (docs/STATE_MACHINES.md).
 #
 #   specs/tla/check.sh            every spec, in its fixed form (should pass)
-#   specs/tla/check.sh --bugs     the pre-fix forms too (each should find its bug)
+#   specs/tla/check.sh --bugs     the pre-fix forms too (each should find its bug);
+#                                 a naive cfg marked EXPECTED-VIOLATIONS must
+#                                 break every invariant it lists (except
+#                                 TypeOK) or the run fails. Unmarked cfgs
+#                                 (the original 19, which list invariants
+#                                 that also hold pre-fix) are report-only.
 #   specs/tla/check.sh Snacks     one spec
 #
 # Needs Java 11+. Downloads a pinned, checksum-verified tla2tools.jar once.
@@ -40,14 +45,24 @@ for spec in "${specs[@]}"; do
   echo "$out"
   case "$out" in *"No error has been found"*) ;; *) status=1 ;; esac
   if $bugs; then
+    enforce=false
+    grep -q 'EXPECTED-VIOLATIONS' "$spec.cfg" && enforce=true
     # each invariant on its own: TLC stops at the first one it breaks
     for inv in $(sed -n 's/^INVARIANTS //p' "$spec.cfg"); do
       [ "$inv" = TypeOK ] && continue
       sed "s/^INVARIANTS .*/INVARIANTS TypeOK $inv/" "$spec.cfg" > "$meta/one.cfg"
       cp "$meta/one.cfg" "_$spec.$inv.cfg"
       printf '%-22s ' "$spec $inv"
-      run "$spec" "_$spec.$inv"
+      out="$(run "$spec" "_$spec.$inv")"
+      echo "$out"
       rm -f "_$spec.$inv.cfg"
+      if $enforce; then
+        case "$out" in
+          *"Invariant $inv is violated"*) ;;
+          *) echo "  ^^ $spec.cfg is marked EXPECTED-VIOLATIONS but $inv was not violated"
+             status=1 ;;
+        esac
+      fi
     done
   fi
 done
