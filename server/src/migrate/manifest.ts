@@ -62,8 +62,7 @@ function topCollection(path: string): string {
 }
 
 export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifest> {
-  const schema = opts.schema ?? 'public';
-  const catalog = await readCatalog(db, schema);
+  const catalog = await readCatalog(db, opts.schema);
   assertExpectedCatalog(catalog);
 
   const live = catalog.tables.filter((t) => !t.flagged);
@@ -79,10 +78,11 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
     const mapper = MAPPER_BY_TABLE.get(table.name)!;
     // Skeleton reads whole tables ordered by PK. At ~110 MB total that is
     // fine for rehearsal; the write path will stream in PK order from the
-    // pinned snapshot. Table/column names come from the catalog, never input.
+    // pinned snapshot. Table/column names come from the catalog, never
+    // input; unqualified so the connection search_path selects the schema.
     const orderBy = table.primaryKey.map((c) => `"${c}"`).join(', ');
     const rows = await db.query<Row>(
-      `SELECT * FROM "${schema}"."${table.name}" ORDER BY ${orderBy}`,
+      `SELECT * FROM "${table.name}" ORDER BY ${orderBy}`,
       [],
       'migrate.dryRun',
     );

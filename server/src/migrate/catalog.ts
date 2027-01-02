@@ -61,7 +61,10 @@ export interface Catalog {
  * flagged tables, matching EXPECTED_CATALOG. Not-null constraints
  * (contype 'n' on newer Postgres) are not CHECKs and are not counted.
  */
-export async function readCatalog(db: Db, schema = 'public'): Promise<Catalog> {
+export async function readCatalog(db: Db, schema?: string): Promise<Catalog> {
+  // Default to the connection's current_schema (search_path): production is
+  // public, parallel test workers use per-worker schemas.
+  schema ??= (await db.query<{ s: string }>('SELECT current_schema() AS s', [], 'migrate.catalog'))[0].s;
   const tableRows = await db.query<{ tablename: string }>(
     'SELECT tablename FROM pg_tables WHERE schemaname = $1 ORDER BY tablename',
     [schema],

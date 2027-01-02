@@ -64,13 +64,14 @@ function targetLedger(target: TargetDocs, userId: string): Map<string, Record<st
 export async function verifyMoneyAndSentinels(
   db: Db,
   target: TargetDocs,
-  schema = 'public',
 ): Promise<VerifyReport> {
+  // Unqualified table names: the connection search_path selects the schema
+  // (public in production, per-worker schema in parallel tests).
   const mismatches: Mismatch[] = [];
 
   // --- per-account credit / debt / ledger entries / references ---
   const users = await db.query<{ id: string; credit_cents: number; creator_credit_debt_cents: number }>(
-    `SELECT id, credit_cents, creator_credit_debt_cents FROM "${schema}".users ORDER BY id`,
+    `SELECT id, credit_cents, creator_credit_debt_cents FROM users ORDER BY id`,
     [],
     'migrate.verify',
   );
@@ -82,7 +83,7 @@ export async function verifyMoneyAndSentinels(
     ref: string | null;
     created_at: string;
   }>(
-    `SELECT id, user_id, kind, amount_cents, ref, created_at FROM "${schema}".credit_ledger ORDER BY user_id, id`,
+    `SELECT id, user_id, kind, amount_cents, ref, created_at FROM credit_ledger ORDER BY user_id, id`,
     [],
     'migrate.verify',
   );
@@ -154,8 +155,8 @@ export async function verifyMoneyAndSentinels(
   // --- promo lifetime counter vs surviving uses: two separate facts ---
   const promos = await db.query<{ code: string; uses: number; surviving: number }>(
     `SELECT p.code, p.uses,
-            (SELECT count(*)::int FROM "${schema}".promo_uses u WHERE u.code = p.code) AS surviving
-       FROM "${schema}".promo_codes p ORDER BY p.code`,
+            (SELECT count(*)::int FROM promo_uses u WHERE u.code = p.code) AS surviving
+       FROM promo_codes p ORDER BY p.code`,
     [],
     'migrate.verify',
   );
@@ -184,31 +185,31 @@ export async function verifyMoneyAndSentinels(
   // --- sentinels by actual owner (independent derivation, not the registry) ---
   const expected = new Map<string, string>();
   const neighborCodes = await db.query<{ neighbor_code: string; id: string }>(
-    `SELECT neighbor_code, id FROM "${schema}".users`,
+    `SELECT neighbor_code, id FROM users`,
     [],
     'migrate.verify',
   );
   for (const r of neighborCodes) expected.set(`neighborCodes/${r.neighbor_code}`, r.id);
   const beachCodes = await db.query<{ code: string; id: string }>(
-    `SELECT code, id FROM "${schema}".beach`,
+    `SELECT code, id FROM beach`,
     [],
     'migrate.verify',
   );
   for (const r of beachCodes) expected.set(`beachCodes/${r.code}`, r.id);
   const giftCards = await db.query<{ code_hash: string; id: string }>(
-    `SELECT code_hash, id FROM "${schema}".gift_cards`,
+    `SELECT code_hash, id FROM gift_cards`,
     [],
     'migrate.verify',
   );
   for (const r of giftCards) expected.set(`giftCardHashes/${r.code_hash}`, r.id);
   const promoClaims = await db.query<{ code: string; user_id: string; id: string }>(
-    `SELECT code, user_id, id FROM "${schema}".promo_uses`,
+    `SELECT code, user_id, id FROM promo_uses`,
     [],
     'migrate.verify',
   );
   for (const r of promoClaims) expected.set(`promoUseClaims/${r.code}_${r.user_id}`, String(r.id));
   const royaltyPurchases = await db.query<{ store_purchase_id: string; id: string }>(
-    `SELECT store_purchase_id, id FROM "${schema}".creator_royalties WHERE store_purchase_id IS NOT NULL`,
+    `SELECT store_purchase_id, id FROM creator_royalties WHERE store_purchase_id IS NOT NULL`,
     [],
     'migrate.verify',
   );
