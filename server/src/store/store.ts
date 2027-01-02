@@ -271,8 +271,11 @@ export interface Beaches {
   /** Saved sand + metadata, or null for no such beach (sand null =
       never saved). 0 writes; Firestore reads beach doc + sand/current
       subdoc in one snapshot so version/epoch/items never pair with
-      another save's bytes. */
-  loadSand(ctx: CommandContext, a: { beachId: BeachId }): Promise<SandSave | null>;
+      another save's bytes. includeSand: false is the light probe form
+      (epoch/grid checks on the save path): the blob is not fetched
+      (PG omits the sand column, Firestore skips sand/current) and
+      sand reads null even for a saved beach — metadata only. */
+  loadSand(ctx: CommandContext, a: { beachId: BeachId; includeSand?: boolean }): Promise<SandSave | null>;
   /** The save write itself, one transaction holding the player's lock:
       fencing first (lease claim/renew when leaseHolder is set, else
       the edit-session token must still be current — read inside the
@@ -283,15 +286,16 @@ export interface Beaches {
       and validated the blob/grid; snapshots and stale-app probes stay
       in the handler, before this. A lease claim/renewal commits even
       on 'over-bag'/'restored', as today (the claim precedes the
-      checks inside the tx). ctx.now is updated_at; simulatedUntil is
-      the caller's live clock. Write-set bound: 1 beach row/doc +
+      checks inside the tx). ctx.now is updated_at; simulated_until is
+      sampled inside the tx via ctx.nowAfterLock (as lease expiry is),
+      so a lock wait cannot stale it. Write-set bound: 1 beach row/doc +
       <=1 sand subdoc + <=1 lease row/doc. */
   saveSand(ctx: CommandContext, a: {
     beachId: BeachId; userId: UserId;
     editToken: string | null; leaseHolder: string | null; leaseTtlMs: number;
     location: string; nx: number; ny: number;
     sand: Uint8Array; items: Record<string, number>;
-    epoch: number | null; simulatedUntil: number;
+    epoch: number | null;
   }): Promise<SaveSandResult>;
   /** Replace the inland-sections layout made from revision `rev`, one
       transaction holding the player's lock: edit-session fencing read

@@ -1138,8 +1138,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // Apps from before sand rows inland send no X-Beach-Deep. Loading a beach
     // saved deeper, they squeezed it into the square: refuse their save.
     if (!c.req.header('X-Beach-Deep')) {
-      const cur = await store.beaches.loadSand(sctx(), { beachId });
-      if (cur?.sand && cur.ny > cur.nx) outdated(c, 'no X-Beach-Deep');
+      const cur = await store.beaches.loadSand(sctx(), { beachId, includeSand: false });
+      // Light probe carries no sand; updatedAt is the saved-beach signal.
+      if (cur?.updatedAt != null && cur.ny > cur.nx) outdated(c, 'no X-Beach-Deep');
     }
     const epochHeader = c.req.header('X-Beach-Epoch');
     const epoch = epochHeader === undefined || epochHeader === '' ? null : Number(epochHeader);
@@ -1151,7 +1152,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // below stays as the race backstop (a restore landing between this
     // check and the UPDATE).
     if (epoch !== null) {
-      const cur = await store.beaches.loadSand(sctx(), { beachId });
+      const cur = await store.beaches.loadSand(sctx(), { beachId, includeSand: false });
       if (cur && cur.epoch > epoch) fail(409, 'restored');
     }
     // within the bag: a save can't put more of a thing on this beach than
@@ -1189,7 +1190,6 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         sand: bytes,
         items: placed,
         epoch,
-        simulatedUntil: liveClock(),
       },
     );
     // Payload size + DB time, so a slow PUT /sand can be correlated with

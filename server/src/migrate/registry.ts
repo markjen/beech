@@ -206,7 +206,11 @@ export const MAPPERS: TableMapper[] = [
     notes:
       'shape commitment (wave 5 counts): placed-pier counts read the beach-doc ' +
       'pier_attached denorm, so pier land/lift/delete writers must maintain it ' +
-      'in-tx and the migrator must populate it',
+      'in-tx and the migrator must populate it; the beaches/{id}/pier/current ' +
+      'doc (the beach_piers row itself: owner/placed_at) must be maintained ' +
+      'in the same tx alongside the denorm — land sets both, lift/delete ' +
+      'removes both — never left as a migrator-only copy, or it silently ' +
+      'goes stale (a lifted pier still on record) once a writer lands',
   }),
   M({
     table: 'beach_snacks',

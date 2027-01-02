@@ -1141,11 +1141,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       },
       // Beach doc + sand/current in one snapshot (read-only tx or the
       // ambient tx): metadata and bytes from the same save.
-      loadSand: async (_ctx, { beachId }) => {
+      loadSand: async (_ctx, { beachId, includeSand }) => {
         if (!validId(beachId)) return null;
         const readBoth = async (txGet: typeof get) => {
           const beach = await txGet(beachRef(beachId));
-          const sand = beach.exists ? await txGet(sandRef(beachId)) : null;
+          // Light probe: metadata only, skip the sand/current blob read.
+          const sand = beach.exists && includeSand !== false ? await txGet(sandRef(beachId)) : null;
           return { beach, sand };
         };
         const { beach, sand } = ambientTx
@@ -1212,7 +1213,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             version,
             updated_at: ctx.now,
             items: a.items,
-            simulated_until: a.simulatedUntil,
+            simulated_until: insideNow,
             saved: true,
             // ENDS/public eligibility flip on saved (wave 4 obligation):
             // after a save, saved is true, so both reduce to on_shore

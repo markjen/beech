@@ -1173,7 +1173,7 @@ describe('BeechStore wave 5 save/editor + inventory reads (Postgres)', () => {
   const saveArgs = (beachId: string, userId: string, over: Record<string, unknown> = {}) => ({
     beachId, userId, editToken: 'tok-1', leaseHolder: null, leaseTtlMs: 60_000,
     location: 'cove', nx: 32, ny: 32, sand: new Uint8Array([1, 2, 3]),
-    items: {}, epoch: null, simulatedUntil: ctx.now, ...over,
+    items: {}, epoch: null, ...over,
   });
 
   it('saveSand: fencing, epoch CAS, over-bag, loadSand round-trip', async () => {
@@ -1193,7 +1193,10 @@ describe('BeechStore wave 5 save/editor + inventory reads (Postgres)', () => {
     const saved = await store.beaches.saveSand(ctx, saveArgs(beach, owner, { items: { chair: 2 }, epoch: 0 }));
     expect(saved).toEqual({ status: 'saved', version: 1, epoch: 0 });
     const loaded = await store.beaches.loadSand(ctx, { beachId: beach });
-    expect(loaded).toMatchObject({ location: 'cove', nx: 32, ny: 32, version: 1, epoch: 0, items: { chair: 2 } });
+    expect(loaded).toMatchObject({ location: 'cove', nx: 32, ny: 32, version: 1, epoch: 0, simulatedUntil: ctx.now, items: { chair: 2 } });
+    // Light probe: metadata without the blob.
+    const probe = await store.beaches.loadSand(ctx, { beachId: beach, includeSand: false });
+    expect(probe).toMatchObject({ epoch: 0, nx: 32, sand: null });
     expect([...loaded!.sand!]).toEqual([1, 2, 3]);
     // A takeover fences the old token; the new editor saves.
     await store.accounts.claimEditSession(ctx, { userId: owner, token: 'tok-2' });

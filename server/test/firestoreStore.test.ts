@@ -1078,7 +1078,7 @@ describe('Firestore wave 5 save/editor + inventory reads', () => {
   const saveArgs = (over: Record<string, unknown> = {}) => ({
     beachId: 'b1', userId: 'u1', editToken: 'tok-1', leaseHolder: null, leaseTtlMs: 60_000,
     location: 'cove', nx: 32, ny: 32, sand: new Uint8Array([1, 2, 3]),
-    items: { chair: 1 }, epoch: 1, simulatedUntil: ctx.now, ...over,
+    items: { chair: 1 }, epoch: 1, ...over,
   });
 
   it('loadSand pairs metadata with sand/current; missing/unsaved read honestly', async () => {
@@ -1086,6 +1086,9 @@ describe('Firestore wave 5 save/editor + inventory reads', () => {
     const loaded = await store.beaches.loadSand(ctx, { beachId: 'b1' });
     expect(loaded).toMatchObject({ version: 3, epoch: 1, items: { chair: 1 }, nx: 32 });
     expect([...loaded!.sand!]).toEqual([9, 8, 7]);
+    // Light probe: metadata without fetching sand/current.
+    expect(await store.beaches.loadSand(ctx, { beachId: 'b1', includeSand: false }))
+      .toMatchObject({ version: 3, epoch: 1, sand: null });
     expect((await store.beaches.loadSand(ctx, { beachId: 'b2' }))?.sand).toBeNull();
     expect(await store.beaches.loadSand(ctx, { beachId: 'nope' })).toBeNull();
   });
@@ -1099,7 +1102,7 @@ describe('Firestore wave 5 save/editor + inventory reads', () => {
       .toEqual({ status: 'over-bag', short: [{ item: 'chair', need: 2, have: 1 }] });
     expect(await store.beaches.saveSand(ctx, saveArgs({ epoch: 0 }))).toEqual({ status: 'restored' });
     expect(await store.beaches.saveSand(ctx, saveArgs())).toEqual({ status: 'saved', version: 4, epoch: 1 });
-    expect(fake.docs.get('beaches/b1')).toMatchObject({ version: 4, location: 'cove', saved: true });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({ version: 4, location: 'cove', saved: true, simulated_until: ctx.now });
     expect([...(fake.docs.get('beaches/b1/sand/current')!.sand as Buffer)]).toEqual([1, 2, 3]);
     // A claim after the save fences the old token on the next save.
     await store.accounts.claimEditSession(ctx, { userId: 'u1', token: 'tok-2' });

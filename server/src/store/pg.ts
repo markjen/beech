@@ -224,7 +224,7 @@ export function createPgStore(db: Db): BeechStore {
       resolveMine: (_ctx, a) => pgResolveMine(db, a),
       linkedNeighbor: (_ctx, { beachId, side }) => pgLinkedNeighbor(db, beachId, side),
       // Wave 5 save/editor: verbatim SQL in pgSave.ts.
-      loadSand: (_ctx, { beachId }) => pgLoadSand(db, beachId),
+      loadSand: (_ctx, { beachId, includeSand }) => pgLoadSand(db, beachId, includeSand),
       saveSand: (ctx, a) => pgSaveSand(db, ctx, a),
       saveSections: (ctx, a) => pgSaveSections(db, ctx, a),
       sectionCounts: (ctx, a) => pgSectionCounts(db, ctx, a),

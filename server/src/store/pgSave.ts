@@ -21,7 +21,7 @@ const jsonMap = (v: Record<string, number> | string | null | undefined): Record<
 // a never-saved beach now returns sand: null instead of no row, and the
 // handler 404s on either — the save probes (epoch/grid) need the row
 // either way, exactly as their own selects read it today.
-export async function pgLoadSand(db: Db, beachId: string): Promise<SandSave | null> {
+export async function pgLoadSand(db: Db, beachId: string, includeSand = true): Promise<SandSave | null> {
   const row = (
     await db.query<{
       location: string | null;
@@ -34,7 +34,8 @@ export async function pgLoadSand(db: Db, beachId: string): Promise<SandSave | nu
       items: Record<string, number> | string | null;
       sand: unknown;
     }>(
-      'SELECT location, nx, ny, version, updated_at, epoch, simulated_until, items, sand FROM beach WHERE id = $1',
+      // Light probe (includeSand false): epoch/grid only, no blob read.
+      `SELECT location, nx, ny, version, updated_at, epoch, simulated_until, items${includeSand ? ', sand' : ''} FROM beach WHERE id = $1`,
       [beachId],
       'beach.load',
     )
@@ -274,8 +275,8 @@ async function editActiveDb(db: Db, userId: string, token: string | null): Promi
  * (asEditor), then writeSave's overBag re-check and epoch-CAS UPDATE.
  * The lease claim commits even when the save then refuses (over-bag /
  * restored), as today. ctx.now is updated_at (the handler's save
- * timestamp); lease/expiry readings sample ctx.nowAfterLock inside
- * the lock, as liveClock()/clock() did there.
+ * timestamp); lease/expiry readings and simulated_until sample
+ * ctx.nowAfterLock inside the lock, as liveClock()/clock() did there.
  */
 export async function pgSaveSand(
   db: Db,
@@ -285,7 +286,7 @@ export async function pgSaveSand(
     editToken: string | null; leaseHolder: string | null; leaseTtlMs: number;
     location: string; nx: number; ny: number;
     sand: Uint8Array; items: Record<string, number>;
-    epoch: number | null; simulatedUntil: number;
+    epoch: number | null;
   },
 ): Promise<SaveSandResult> {
   return db.withTransaction(async (tx) => {
@@ -302,7 +303,7 @@ export async function pgSaveSand(
     const rows = await tx.query<{ version: number; epoch: number }>(
       `UPDATE beach SET location = $2, nx = $3, ny = $4, version = version + 1, updated_at = $5, sand = $6, items = $7, simulated_until = $9
         WHERE id = $1 AND ($8::int IS NULL OR epoch <= $8::int) RETURNING version, epoch`,
-      [a.beachId, a.location, a.nx, a.ny, ctx.now, a.sand, JSON.stringify(a.items), a.epoch, a.simulatedUntil],
+      [a.beachId, a.location, a.nx, a.ny, ctx.now, a.sand, JSON.stringify(a.items), a.epoch, insideNow],
       'beach.save',
     );
     if (rows[0]) return { status: 'saved', version: Number(rows[0].version), epoch: Number(rows[0].epoch) } as const;
