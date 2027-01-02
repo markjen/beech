@@ -148,7 +148,13 @@ Bound == \A c \in Components : applied[c] <= 2
 -----------------------------------------------------------------------------
 TypeOK ==
     /\ purchase \in {"none","granted"} /\ tombstone \in BOOLEAN
-    /\ \A c \in Components : oblig[c] \in {"none","pending","applied"}
+    /\ deliveries \in Nat /\ crashes \in Nat
+    /\ oblig \in [Components -> {"none","pending","applied"}]
+    /\ applied \in [Components -> Nat]
+    /\ held \in [Components -> BOOLEAN]
+    /\ userMarker \in BOOLEAN /\ spentHeld \in BOOLEAN
+    /\ merged \in BOOLEAN /\ refundDone \in BOOLEAN
+    /\ workerUp \in BOOLEAN
 \* Done means EVERY component was clawed -- pack and promo alike.
 AllComponentsClawed ==
     refundDone => \A c \in Components : applied[c] >= 1

@@ -111,20 +111,19 @@ Resume ==
     /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, crashes, writeDuringMerge, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 IncomingGift ==
-    /\ phase \in {"frozen","moving"}
-    /\ Fixed => fenced  \* fixed: fence rejects/queues it; action disabled while fenced
+    /\ phase = "frozen"  \* fixed: fenced, so this cannot fire; naive: no fence
     /\ ~fenced
     /\ aAssets' = aAssets \cup {"g1"} /\ accepted' = accepted \cup {"g1"}
     /\ writeDuringMerge' = TRUE
     /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 IncomingRating ==
-    /\ phase \in {"frozen","moving"} /\ ~fenced
+    /\ phase = "frozen" /\ ~fenced
     /\ writeDuringMerge' = TRUE
     /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
 IncomingWebhook ==
-    /\ phase \in {"frozen","moving"} /\ ~fenced
+    /\ phase = "frozen" /\ ~fenced
     /\ writeDuringMerge' = TRUE
     /\ UNCHANGED <<phase, code, codeUses, fenced, sessGen, tokenGen, sAssets, aAssets, accepted, moved, workerUp, crashes, sessionsDeletedInFreeze, beachesCreated, deleted>>
 
@@ -170,7 +169,14 @@ Bound == codeUses <= 2 /\ beachesCreated <= 1
 -----------------------------------------------------------------------------
 TypeOK ==
     /\ phase \in {"idle","frozen","done"} /\ code \in {"unused","consumed"}
+    /\ codeUses \in Nat /\ sessGen \in Nat /\ tokenGen \in Nat
     /\ fenced \in BOOLEAN /\ workerUp \in BOOLEAN
+    /\ writeDuringMerge \in BOOLEAN /\ sessionsDeletedInFreeze \in BOOLEAN
+    /\ sAssets \subseteq Beaches \cup {"i1","l1","g1"}
+    /\ aAssets \subseteq Beaches \cup {"i1","l1","g1"}
+    /\ accepted \subseteq Beaches \cup {"i1","l1","g1"}
+    /\ deleted \subseteq Beaches /\ beachesCreated \in Nat
+    /\ crashes \in Nat
     /\ moved \subseteq {"beaches","inventory","ledger"}
 \* No write (own or incoming gift/rating/webhook) lands on either
 \* account between freeze and finish.

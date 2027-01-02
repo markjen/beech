@@ -151,6 +151,15 @@ The single list of what's left to do, for the owner and for agents.
   `terraform import` commands in that file, then **confirm a clean
   `terraform plan` before the next staging apply**; until then an apply
   would try to recreate the database/indexes.
+- [ ] **Stage 2 gate remainder: unmodeled §6 saga invariants**
+  (2027-01-02, PR #354 review): `AccountMergeSaga.tla` /
+  `RefundSaga.tla` descope these explicitly in their headers and the
+  STATE_MACHINES rows, so neither model alone discharges the Stage 2
+  gate. Still to model (or otherwise evidence) before that gate:
+  merge — MoneyConserved, IdentityResolves, HomeCodeResolves,
+  NoRollbackAfterMoney, money-move atomicity, crash during a move
+  step; refund — TombstoneWins atomicity, ValueConserved,
+  fast-path-as-degenerate-schedule, crash during Apply.
 
 ## Up next (engineering)
 
