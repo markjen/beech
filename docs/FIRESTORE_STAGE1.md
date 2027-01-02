@@ -136,8 +136,10 @@ and was abandoned). Query then succeeds (5 docs). A second index,
 
 - Terraform state import for the database + indexes pending (no
   terraform binary on the agent VM); import commands with live index
-  ids are in `infra/staging/firestore.tf`, and edition/PITR are pinned
-  to the live values for a clean import plan. Until imported and a
+  ids are in `infra/staging/firestore.tf`, and PITR is pinned to the
+  live value for a clean import plan (edition STANDARD is live but
+  can't be declared on google provider ~> 5.0, which has no
+  edition/database_edition argument). Until imported and a
   clean plan confirmed, do not run a staging `terraform apply` — it
   would try to recreate them. Tracked in docs/BACKLOG.md.
 - Same-region latency/contention unmeasured (needs staging Cloud Run).
