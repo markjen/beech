@@ -39,7 +39,9 @@
 (*      bare sequence or sampled WAL position does NOT provide it.        *)
 (*      Deletions are journaled into the same stream as tombstones.       *)
 (*  (2) Snapshot boundary by writer pause + drain: Pause stops new        *)
-(*      commands, in-flight ones commit, only then Snapshot backfills     *)
+(*      commands and source deletions (the writer fence covers both; a   *)
+(*      real backfill copy is not atomic), in-flight ones commit, only   *)
+(*      then Snapshot backfills                                           *)
 (*      and records watermark = stream head. Nothing can commit later     *)
 (*      with seq <= watermark.                                            *)
 (*  (3) Replay applies exactly seq = shadowVersion + 1 (stop at a         *)
@@ -53,9 +55,10 @@
 (*                                                                         *)
 (* Liveness (Fixed cfg, FairSpec): if all commands commit, the shadow     *)
 (* eventually catches up to the stream head. Fairness assumptions,        *)
-(* explicit: writers eventually pause for the snapshot (WF Pause/         *)
-(* Snapshot), the worker eventually restarts (WF Restart) and stays up    *)
-(* long enough to make progress infinitely often (SF ApplyFixedNext --    *)
+(* explicit: writers eventually pause for the snapshot and resume after   *)
+(* it (WF Pause/Snapshot/Resume), the worker eventually restarts          *)
+(* (WF Restart) and stays up long enough to make progress infinitely      *)
+(* often (SF ApplyFixedNext --                                            *)
 (* a worker that crashes before every apply makes no progress in any      *)
 (* design).                                                               *)
 (***************************************************************************)
@@ -182,10 +185,16 @@ Snapshot ==
 
 (* Source entity deleted in the primary (e.g. inbox prune, account
    deletion cascade). Fixed: journaled as a tombstone in the same stream.
-   Naive: nothing journals it; the worker may notice by polling. *)
+   Naive: nothing journals it; the worker may notice by polling.
+   The writer fence covers deletions too (~paused): a real backfill copy
+   is not atomic, so a delete landing during pause/drain could be
+   journaled before the watermark is recorded yet missed by the copy and
+   skipped by replay. Deletes are finite and proceed after Resume, so
+   liveness is unaffected. (Naive never pauses, so it is unchanged.) *)
 DeleteSource(c) ==
     /\ phase[c] = "committed"
     /\ ~sourceDeleted[c]
+    /\ ~paused
     /\ sourceDeleted' = [sourceDeleted EXCEPT ![c] = TRUE]
     /\ IF Fixed
          THEN /\ delSeq' = [delSeq EXCEPT ![c] = nextSeq]
@@ -284,6 +293,7 @@ Spec == Init /\ [][Next]_vars
 FairSpec == Spec
     /\ WF_vars(Pause)
     /\ WF_vars(Snapshot)
+    /\ WF_vars(Resume)
     /\ WF_vars(Restart)
     /\ SF_vars(ApplyFixedNext)
 
@@ -293,10 +303,21 @@ Bound == \A c \in Commands : effect[c] <= 2
 -----------------------------------------------------------------------------
 TypeOK ==
     /\ \A c \in Commands : phase[c] \in {"idle", "inflight", "committed"}
+    /\ seq \in [Commands -> Nat]
+    /\ delSeq \in [Commands -> Nat]
+    /\ effect \in [Commands -> Nat]
+    /\ nextSeq \in Nat
+    /\ watermark \in Nat
+    /\ shadowVersion \in Nat
+    /\ paused \in BOOLEAN
+    /\ snapshotTaken \in BOOLEAN
+    /\ workerUp \in BOOLEAN
+    /\ sourceDeleted \in [Commands -> BOOLEAN]
+    /\ removed \in [Commands -> BOOLEAN]
+    /\ progress \in [Users -> SUBSET Commands]
     /\ shadowApplied \subseteq Commands
     /\ shadowEnt \subseteq Commands
     /\ receipts \subseteq Commands
-    /\ shadowVersion \in Nat
 
 \* No committed command at or below the snapshot watermark is missing from
 \* the shadow: the 41/42 hole strands exactly such a command forever.
@@ -304,13 +325,20 @@ NoSkippedCommand ==
     snapshotTaken =>
         \A c \in Committed : seq[c] <= watermark => c \in shadowApplied
 
-\* The shadow is exactly the primary history as of shadowVersion -- the
-\* precondition for comparing read-shadow results at matching versions.
-\* Per-aggregate queues applying out of commit order break it, as does a
-\* skipped command below the watermark.
+\* The shadow is exactly the primary state as of shadowVersion -- both
+\* the applied-command history and the entity/tombstone state. This is
+\* the precondition for comparing read-shadow results at matching
+\* versions. Per-aggregate queues applying out of commit order break it,
+\* as do a skipped command below the watermark and (naive) polling
+\* deletes that remove entities without journaling a tombstone: in the
+\* naive form delSeq stays 0, so any polled removal or snapshot-time
+\* deletion makes shadowEnt differ from the entity set at shadowVersion.
 SameHistoryAtVersion ==
     snapshotTaken =>
-        shadowApplied = {c \in Committed : seq[c] <= shadowVersion}
+        /\ shadowApplied = {c \in Committed : seq[c] <= shadowVersion}
+        /\ shadowEnt = {c \in Committed :
+                            /\ seq[c] <= shadowVersion
+                            /\ (delSeq[c] = 0 \/ delSeq[c] > shadowVersion)}
 
 \* One applied effect per command, however many queues it belongs to and
 \* however often the worker crashes.
