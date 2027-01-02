@@ -35,18 +35,29 @@
 //   an old client's ack never covers a fold that landed after its page.
 //   List order is seq desc (index inbox(seq desc), Appendix C); blocked
 //   actors are filtered before the page limit (§2.7) by paging past
-//   them. Trim (read+180d / newest 500) is a prune job, not list-time.
-// - users/{userId}/blocks/{blockedId}: { createdAt }; block also reads
-//   users/{userId}/private/pushState in-tx so it serializes against a
-//   push claim/recheck (the PG push lock), and deletes the blocked
-//   owner's pending neighborRequests (fromOwnerId/toOwnerId fields).
+//   them. Trim (read+180d / newest 500) is a prune job, not list-time;
+//   the prune job must drop unreadInboxCount by the visible
+//   (non-blocked) share of any unread entries it deletes, in the same
+//   step, or the summary overstates unread after the first prune.
+// - users/{userId}/blocks/{blockedId}: { createdAt } (sampled after the
+//   serializing read-set, ctx.nowAfterLock — listBlocks orders by it);
+//   block also reads users/{userId}/private/pushState in-tx so it
+//   serializes against a push claim/recheck (the PG push lock), and
+//   deletes the blocked owner's pending neighborRequests.
+// - neighborRequests/{fromBeach}_{side}: shape commitment — each doc
+//   carries fromOwnerId/toOwnerId, the denormalized owner ids of the
+//   from/to beaches. Request creation must write them and the migrator
+//   must populate them (registry.ts neighbor_requests note), else
+//   block's cleanup query matches nothing and silently no-ops.
 // - notes/{noteId}: { fromId, toId, beachId, body, quick, createdAt,
 //   hiddenAt, legacyId }; reports/{hash(reporterId_noteId)}.
 // Composite indexes these queries need (Appendix C, generated from the
 // query inventory): inbox(readAt, seq) for markRead, inbox(actorId,
-// readAt) for block/unblock counter adjustment; inbox(seq desc) and
-// notes(legacyId) are single-field. Emulator/fake tests do not enforce
-// indexes — fresh indexed staging DB proves them (plan §10).
+// readAt) for block/unblock counter adjustment,
+// neighborRequests(toOwnerId, fromOwnerId) for block cleanup;
+// inbox(seq desc) and notes(legacyId) are single-field. Emulator/fake
+// tests do not enforce indexes — fresh indexed staging DB proves them
+// (plan §10).
 // - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
 //   written in the same transaction as the balance/ledger mutation when
 //   the caller supplies ctx.requestId, bound to actor + operation +
@@ -114,13 +125,28 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     rating_avg: (d.rating_avg as string | number | null) ?? null,
   });
 
-
   // --- comms helpers (wave 3) ---
   type Doc = Record<string, unknown>;
   const inboxCol = (userId: string) => userRef(userId).collection('inbox');
   const blocksCol = (userId: string) => userRef(userId).collection('blocks');
   const foldId = (kind: string, beachId: string, day: string) => `fold_${kind}_${beachId}_${day}`;
   const validId = (id: string) => !!id && !id.includes('/');
+
+  /** Drop undefined fields (recursively) from a payload: JSON.stringify
+      drops them on Postgres, but the Firestore client rejects undefined
+      values (no ignoreUndefinedProperties) — e.g. neighbor_linked's
+      { code: undefined } when the actor's beach is gone. */
+  const stripUndefined = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map((el) => (el === undefined ? null : stripUndefined(el))); // JSON parity
+    if (v !== null && typeof v === 'object') {
+      const out: Doc = {};
+      for (const [k, val] of Object.entries(v as Doc)) {
+        if (val !== undefined) out[k] = stripUndefined(val);
+      }
+      return out;
+    }
+    return v;
+  };
 
   /** Blocked actor ids for a recipient, read through tx when composing. */
   const blockedSet = async (userId: string, tx?: Transaction): Promise<Set<string>> => {
@@ -249,7 +275,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         if (!doc.exists) return null;
         return beachRow(doc.id, doc.data() as Record<string, unknown>);
       },
-// Star: favorite + starFirst + beach stars counter + folded owner
+      // Star: favorite + starFirst + beach stars counter + folded owner
       // inbox row, one tx (PG: one statement). Fold only on first-ever
       // star, suppressed when the owner blocked the starrer; re-star
       // after unstar restores favorite/counter/active but never
@@ -425,7 +451,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } as BeechStore['money'],
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],
-comms: {
+    comms: {
       ...stubArea('comms'),
       // Seq-desc page, blocked filtered before the limit by paging past
       // them (§2.7); actor/beach/note names batch-read (plan §4.3: names
@@ -493,11 +519,14 @@ comms: {
             beachId,
             item: (v.itemId as string | null) ?? null,
             shells: v.shells === null || v.shells === undefined ? null : Number(v.shells),
-            note: noteId
-              ? noteData?.hiddenAt
-                ? { id: Number(noteData.legacyId ?? 0), removed: true as const }
-                : { id: Number(noteData?.legacyId ?? 0), text: (noteData?.body as string | null) ?? null }
-              : null,
+            // A deleted note doc reads as note: null, matching PG's
+            // ON DELETE SET NULL (the entry's noteId dangles here).
+            note:
+              noteId && noteData && noteData.legacyId !== undefined && noteData.legacyId !== null
+                ? noteData.hiddenAt
+                  ? { id: Number(noteData.legacyId), removed: true as const }
+                  : { id: Number(noteData.legacyId), text: (noteData.body as string | null) ?? null }
+                : null,
             count: Number(v.count ?? 1),
             payload: (v.payload as Record<string, unknown>) ?? {},
             at: Number(v.createdAt),
@@ -508,33 +537,81 @@ comms: {
       },
       inboxSummary: async (_ctx, { userId }) => summaryOf(userId),
       // Mark every unread entry with seq <= upToSeq read and drop the
-      // counter by the visible (non-blocked) share, one tx. A fold that
-      // landed after the client's page has a higher seq and is not
-      // touched. Write set: <=500 marks (keep-500) + counter.
+      // counter by the visible (non-blocked) share. A fold that landed
+      // after the client's page has a higher seq and is not touched.
+      // Batches of <=499 marks + counter (<=500 writes per tx), looping
+      // until done: keep-500 bounds the inbox only once the prune job
+      // has run, so >500 unread is reachable and a single capped batch
+      // would silently leave the remainder unread (PG marks all). The
+      // loop is capped at the inboxSeq observed at start, so a
+      // future-dated ack cannot swallow arrivals after the call began
+      // (they take seqs above the cap; a fold of an acked entry also
+      // moves above it). Block/unblock between batches stays exact:
+      // each batch recomputes the visible share against the current
+      // blocked set, and the counter write serializes on the user doc.
+      // Composed into an ambient transact, batches cannot commit
+      // separately, so all pages are read before any write in the one
+      // tx (write set then bounded by the caller's composition).
       markRead: async (ctx, { userId, upToSeq }) => {
         if (!validId(userId)) return { unread: 0, latest: null };
-        return runTx('comms.markRead', async (tx) => {
-          const [userDoc, blocked, unreadSnap] = await Promise.all([
-            tx.get(userRef(userId)),
-            blockedSet(userId, tx),
-            tx.get(inboxCol(userId).where('readAt', '==', null).where('seq', '<=', upToSeq).orderBy('seq', 'asc').limit(500)),
-          ]);
-          const latest = await latestVisible(userId, blocked, tx);
-          let name: string | null = null;
-          if (latest?.actorId && validId(latest.actorId)) {
-            const actor = await tx.get(userRef(latest.actorId));
-            name = actor.exists ? String((actor.data() as Doc).name ?? '').trim() || null : null;
-          }
-          let visible = 0;
-          for (const d of unreadSnap.docs) {
-            const actorId = (d.data() as Doc).actorId as string | null;
-            if (!(actorId && blocked.has(actorId))) visible++;
-            tx.update(d.ref, { readAt: ctx.now });
-          }
-          const unread = Number((userDoc.data() as Doc | undefined)?.unreadInboxCount ?? 0) - visible;
-          if (userDoc.exists && visible > 0) tx.update(userRef(userId), { unreadInboxCount: unread });
-          return { unread, latest: latest ? { id: latest.id, kind: latest.kind, name } : null };
-        });
+        const MARK_BATCH = 499;
+        const unreadQuery = (cap: number) =>
+          inboxCol(userId).where('readAt', '==', null).where('seq', '<=', cap).orderBy('seq', 'asc');
+        if (ambientTx) {
+          return runTx('comms.markRead', async (tx) => {
+            const [userDoc, blocked] = await Promise.all([tx.get(userRef(userId)), blockedSet(userId, tx)]);
+            const seqAtStart = (userDoc.data() as Doc | undefined)?.inboxSeq;
+            const cap = seqAtStart === undefined ? upToSeq : Math.min(upToSeq, Number(seqAtStart));
+            const docs: { ref: DocumentReference; data: Doc }[] = [];
+            let q = unreadQuery(cap).limit(MARK_BATCH);
+            for (;;) {
+              const snap = await tx.get(q);
+              for (const d of snap.docs) docs.push({ ref: d.ref, data: d.data() as Doc });
+              if (snap.docs.length < MARK_BATCH) break;
+              q = unreadQuery(cap).startAfter(snap.docs[snap.docs.length - 1]).limit(MARK_BATCH);
+            }
+            const latest = await latestVisible(userId, blocked, tx);
+            let name: string | null = null;
+            if (latest?.actorId && validId(latest.actorId)) {
+              const actor = await tx.get(userRef(latest.actorId));
+              name = actor.exists ? String((actor.data() as Doc).name ?? '').trim() || null : null;
+            }
+            let visible = 0;
+            for (const d of docs) {
+              const actorId = d.data.actorId as string | null;
+              if (!(actorId && blocked.has(actorId))) visible++;
+              tx.update(d.ref, { readAt: ctx.now });
+            }
+            const unread = Number((userDoc.data() as Doc | undefined)?.unreadInboxCount ?? 0) - visible;
+            if (userDoc.exists && visible > 0) tx.update(userRef(userId), { unreadInboxCount: unread });
+            return { unread, latest: latest ? { id: latest.id, kind: latest.kind, name } : null };
+          });
+        }
+        const userAtStart = await get(userRef(userId));
+        const seqAtStart = (userAtStart.data() as Doc | undefined)?.inboxSeq;
+        const cap = seqAtStart === undefined ? upToSeq : Math.min(upToSeq, Number(seqAtStart));
+        for (;;) {
+          const marked = await runTx('comms.markRead', async (tx) => {
+            const [userDoc, blocked, unreadSnap] = await Promise.all([
+              tx.get(userRef(userId)),
+              blockedSet(userId, tx),
+              tx.get(unreadQuery(cap).limit(MARK_BATCH)),
+            ]);
+            let visible = 0;
+            for (const d of unreadSnap.docs) {
+              const actorId = (d.data() as Doc).actorId as string | null;
+              if (!(actorId && blocked.has(actorId))) visible++;
+              tx.update(d.ref, { readAt: ctx.now });
+            }
+            if (userDoc.exists && visible > 0) {
+              const unread = Number((userDoc.data() as Doc).unreadInboxCount ?? 0) - visible;
+              tx.update(userRef(userId), { unreadInboxCount: unread });
+            }
+            return unreadSnap.docs.length;
+          });
+          if (marked < MARK_BATCH) break;
+        }
+        return summaryOf(userId);
       },
       appendInbox: async (ctx, { userId, kind, actorId, beachId, payload = {} }) => {
         if (!validId(userId)) throw new StoreError('conflict', 'comms.appendInbox recipient id is not a document id');
@@ -548,7 +625,7 @@ comms: {
             userData,
             existing: null,
             ref: inboxCol(userId).doc(`seq_${String(seq).padStart(12, '0')}`),
-            fields: { kind, beachId, day: null, itemId: null, shells: null, noteId: null, payload },
+            fields: { kind, beachId, day: null, itemId: null, shells: null, noteId: null, payload: stripUndefined(payload) },
             actorId,
             blocked,
             now: ctx.now,
@@ -613,7 +690,10 @@ comms: {
           ]);
           for (const r of requests.docs) tx.delete(r.ref);
           if (existing.exists) return;
-          tx.set(ref, { createdAt: ctx.now });
+          // Sampled after the serializing read-set (pushState), as PG
+          // sampled clock() after the push lock: listBlocks orders by
+          // createdAt, so it reflects lock acquisition, not call time.
+          tx.set(ref, { createdAt: ctx.nowAfterLock?.() ?? ctx.now });
           if (userDoc.exists && unreadSnap.docs.length) {
             const unread = Number((userDoc.data() as Doc).unreadInboxCount ?? 0) - unreadSnap.docs.length;
             tx.update(userRef(userId), { unreadInboxCount: unread });
@@ -646,13 +726,18 @@ comms: {
         if (!ids.length) return [];
         const refs = ids.flatMap((id) => [userRef(id), db.collection('beaches').doc(id)]);
         const docs = ambientTx ? await ambientTx.getAll(...refs) : await db.getAll(...refs);
-        return ids.map((id, i) => {
+        // A deleted blocked user drops out, matching PG's JOIN (and the
+        // FK cascade that removes the block row there).
+        return ids.flatMap((id, i) => {
           const user = docs[i * 2];
+          if (!user.exists) return [];
           const home = docs[i * 2 + 1];
-          return {
-            name: user.exists ? String((user.data() as Doc).name ?? '').trim() || 'Someone' : 'Someone',
-            code: home.exists ? String((home.data() as Doc).code ?? '') || null : null,
-          };
+          return [
+            {
+              name: String((user.data() as Doc).name ?? '').trim() || 'Someone',
+              code: home.exists ? String((home.data() as Doc).code ?? '') || null : null,
+            },
+          ];
         });
       },
       isBlocked: async (_ctx, { userId, actorId }) => {

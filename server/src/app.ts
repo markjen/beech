@@ -339,7 +339,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // BeechStore boundary (Firestore migration #330): extracted reads go
   // through here; Postgres-served until cutover (plan §2.7, §12 Stage 3).
   const store = createPgStore(db);
-  const sctx = () => ({ now: liveClock() });
+  const sctx = () => ({ now: liveClock(), nowAfterLock: liveClock });
   const live = createLiveBeaches(db, liveClock, cfg.live ?? liveConfig(), (e) => logEvent(String(e.event), e));
 
   // Request logging (httpLogger) is mounted once, on the root app in

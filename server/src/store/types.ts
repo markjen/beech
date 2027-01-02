@@ -11,6 +11,15 @@ export type BeachId = string;
     callbacks may retry; see store.ts unit-of-work contract). */
 export interface CommandContext {
   now: number;
+  /** Clock sampled by the implementation AFTER it takes the command's
+      serializing lock / read-set, for timestamps whose ordering must
+      reflect lock acquisition rather than call time (comms.block
+      created_at, which listBlocks orders by — Postgres sampled clock()
+      inside the push lock). The one sanctioned exception to "decisions
+      arrive as arguments": the value is ordering-only, and a Firestore
+      transaction retry simply re-samples it for the attempt that
+      commits. Defaults to `now` when absent. */
+  nowAfterLock?: () => number;
   /** Client-persisted idempotency key where the flow has one; bound by the
       implementation to actor + operation + payload digest (plan §3.1).
       Optional in the skeleton; extraction of gift/trade/buy commands must

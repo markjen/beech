@@ -394,7 +394,6 @@ describe('Firestore BeechStore exemplars', () => {
     expect(await store.readModels.myVote(ctx, { itemId: 'shell/extra', userId: 'u1' })).toBe(false);
   });
 
-
   it('comms: old-client ack does not cover a fold that lands after its page', async () => {
     const { fake, store } = seeded();
     fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 0, unreadInboxCount: 0 });
@@ -499,6 +498,93 @@ describe('Firestore BeechStore exemplars', () => {
     await store.beaches.star(ctx, { userId: 'bad-actor', beachId: 'b9', ownerId: 'owner', day: '2027-01-01' });
     expect(fake.docs.get('users/owner')).toMatchObject({ inboxSeq: 1 });
     expect(fake.docs.has('users/bad-actor/favorites/b9')).toBe(true);
+  });
+
+  it('comms: markRead loops past 500 unread, capped at inboxSeq at start', async () => {
+    const { fake, store } = seeded();
+    // 620 unread before any prune: 610 visible + 10 from a blocked actor.
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 620, unreadInboxCount: 610 });
+    fake.docs.set('users/owner/blocks/blocked-actor', { createdAt: ctx.now });
+    for (let seq = 1; seq <= 620; seq++) {
+      fake.docs.set(`users/owner/inbox/seq_${String(seq).padStart(12, '0')}`, {
+        seq, kind: 'visit', actorId: seq > 610 ? 'blocked-actor' : 'actor', beachId: null,
+        day: null, itemId: null, shells: null, noteId: null, count: 1, payload: {},
+        createdAt: ctx.now + seq, readAt: null, pushedAt: null,
+      });
+    }
+    const txBefore = fake.txCount;
+    // Future-dated ack: capped at the inboxSeq observed at start.
+    const after = await store.comms.markRead(ctx, { userId: 'owner', upToSeq: 999999 });
+    expect(after.unread).toBe(0);
+    expect(fake.txCount - txBefore).toBe(2); // 499 + 121, not one capped batch
+    expect(fake.docs.get('users/owner')).toMatchObject({ unreadInboxCount: 0 });
+    for (let seq = 1; seq <= 620; seq++) {
+      expect(fake.docs.get(`users/owner/inbox/seq_${String(seq).padStart(12, '0')}`)?.readAt).toBe(ctx.now);
+    }
+    // An arrival after the ack takes a seq above the cap and stays unread.
+    await store.comms.appendInbox(ctx, { userId: 'owner', kind: 'visit', actorId: 'actor', beachId: null });
+    expect((await store.comms.inboxSummary(ctx, { userId: 'owner' })).unread).toBe(1);
+  });
+
+  it('comms: inbox and summary page past >60 newest blocked entries', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 70, unreadInboxCount: 1 });
+    fake.docs.set('users/actor', { name: 'Actor' });
+    fake.docs.set('users/blocked-actor', { name: 'Blocked' });
+    fake.docs.set('users/owner/blocks/blocked-actor', { createdAt: ctx.now });
+    for (let seq = 1; seq <= 70; seq++) {
+      fake.docs.set(`users/owner/inbox/seq_${String(seq).padStart(12, '0')}`, {
+        seq, kind: 'visit', actorId: seq === 1 ? 'actor' : 'blocked-actor', beachId: null,
+        day: null, itemId: null, shells: null, noteId: null, count: 1, payload: {},
+        createdAt: ctx.now + seq, readAt: null, pushedAt: null,
+      });
+    }
+    // 69 newest blocked: the 60/page inbox loop and the 30/page
+    // latestVisible loop must both startAfter past them to seq 1.
+    const page = await store.comms.inbox(ctx, { userId: 'owner' });
+    expect(page.entries.map((e) => e.id)).toEqual([1]);
+    expect(page.unread).toBe(1);
+    expect(page.latest).toEqual({ id: 1, kind: 'visit', name: 'Actor' });
+    const summary = await store.comms.inboxSummary(ctx, { userId: 'owner' });
+    expect(summary).toEqual({ unread: 1, latest: { id: 1, kind: 'visit', name: 'Actor' } });
+  });
+
+  it('comms: deleted note reads null, deleted blocked user drops, undefined payload stripped', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 0, unreadInboxCount: 0 });
+    fake.docs.set('users/actor', { name: 'Actor' });
+    // Entry referencing a note doc that no longer exists (PG: SET NULL).
+    fake.docs.set('users/owner/inbox/seq_000000000001', {
+      seq: 1, kind: 'note', actorId: 'actor', beachId: null, day: null, itemId: null,
+      shells: null, noteId: 'gone-note', count: 1, payload: {}, createdAt: ctx.now,
+      readAt: null, pushedAt: null,
+    });
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 1, unreadInboxCount: 1 });
+    const page = await store.comms.inbox(ctx, { userId: 'owner' });
+    expect(page.entries[0].note).toBeNull();
+
+    // Block doc for a deleted user: PG's JOIN drops the row.
+    fake.docs.set('users/owner/blocks/ghost', { createdAt: ctx.now + 1000 });
+    fake.docs.set('users/owner/blocks/actor', { createdAt: ctx.now });
+    expect(await store.comms.listBlocks(ctx, { userId: 'owner' })).toEqual([{ name: 'Actor', code: null }]);
+
+    // Undefined payload fields are dropped, not rejected (PG JSON parity).
+    await store.comms.appendInbox(ctx, {
+      userId: 'owner', kind: 'neighbor_linked', actorId: 'actor', beachId: null,
+      payload: { code: undefined, keep: 1, nested: { gone: undefined, stays: 2 } },
+    });
+    const appended = [...fake.docs.entries()].find(([k]) => k.startsWith('users/owner/inbox/seq_') && k !== 'users/owner/inbox/seq_000000000001');
+    expect(appended?.[1].payload).toEqual({ keep: 1, nested: { stays: 2 } });
+  });
+
+  it('comms: block createdAt sampled after the serializing read-set', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/owner', { name: 'Owner', inboxSeq: 0, unreadInboxCount: 0 });
+    await store.comms.block(
+      { now: ctx.now, nowAfterLock: () => ctx.now + 5000 },
+      { userId: 'owner', blockedId: 'actor' },
+    );
+    expect(fake.docs.get('users/owner/blocks/actor')).toEqual({ createdAt: ctx.now + 5000 });
   });
 
   it('comms: reportNote is recipient-only and idempotent', async () => {

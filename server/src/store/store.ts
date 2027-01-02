@@ -95,8 +95,10 @@ export interface Beaches {
   /** Star incl. star_first + folded owner inbox row, one statement;
       re-star is a no-op and never re-notifies (fold only on first-ever
       star, suppressed when the owner blocked the starrer). `day` is the
-      caller's UTC day string for the fold key. Write-set bound: ≤3 writes
-      (favorite + star_first + ≤1 inbox fold). */
+      caller's UTC day string for the fold key. Write-set bound: ≤3 rows
+      on Postgres (favorite + star_first + ≤1 inbox fold); ≤5 docs on
+      Firestore (favorite + starFirst + beach stars counter + owner
+      seq/unread counter + ≤1 inbox fold). */
   star(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; ownerId: UserId; day: string }): Promise<void>;
   /** Remove the favorite; star_first stays (re-star is not new).
       Write-set bound: ≤1 favorite delete (+ Firestore starFirst active
@@ -205,15 +207,24 @@ export interface Comms {
   /** Newest-first page, blocked actors filtered BEFORE the page limit
       (§2.7), plus the summary. Postgres also trims (read+180d / newest
       500) verbatim as today; Firestore trim is a scheduled prune job
-      (plan §4.6), so its list is read-only. Write-set bound (PG): the
-      trim delete; reads ≤ limit entries + summary. */
+      (plan §4.6), so its list is read-only. The prune job carries the
+      counter obligation: deleting unread entries beyond the newest 500
+      must drop unreadInboxCount by their visible (non-blocked) share in
+      the same step, or the summary overstates unread after the first
+      prune. Write-set bound (PG): the trim delete; reads ≤ limit
+      entries + summary. */
   inbox(ctx: CommandContext, a: { userId: UserId; beforeSeq?: number; limit?: number }): Promise<InboxSummary & { entries: InboxEntry[] }>;
   /** The 30 s poll: unread count + newest visible entry. 0 writes. */
   inboxSummary(ctx: CommandContext, a: { userId: UserId }): Promise<InboxSummary>;
   /** Acknowledge everything with seq <= upToSeq; returns the summary
       after. Entries folded in after the client's page carry higher
-      seqs and stay unread. Write-set bound: ≤500 read marks (inbox
-      keep-500) + the unread counter. */
+      seqs and stay unread. Write-set bound: read marks in batches of
+      ≤499 + the unread counter per batch (≤500 writes per transaction),
+      looping until every unread entry at/below the ack is marked — the
+      keep-500 trim bounds the inbox only once the prune job has run, so
+      a single batch cannot assume ≤500 unread. The loop is capped at
+      the recipient's inboxSeq observed at start, so a future-dated ack
+      cannot swallow arrivals after the call began. */
   markRead(ctx: CommandContext, a: { userId: UserId; upToSeq: number }): Promise<InboxSummary>;
   /** One standalone inbox row (actions with no statement to join).
       Write-set bound: 1 entry + seq/unread counter. */
@@ -232,11 +243,19 @@ export interface Comms {
       Write-set bound: ≤1 report. */
   reportNote(ctx: CommandContext, a: { userId: UserId; noteId: number; reason: string }): Promise<'reported' | 'not-found'>;
   /** Block + drop their pending neighbor requests, serialized against
-      push claim/recheck (push lock). Unread count drops by their
-      unread entries in the same step (§2.7). */
+      push claim/recheck (push lock); created_at is sampled after the
+      lock (ctx.nowAfterLock) since listBlocks orders by it. Unread
+      count drops by their unread entries in the same step (§2.7).
+      Write-set bound: ≤1 block row/doc + ≤1 unread counter + pending
+      neighbor-request deletions between the pair; reads include the
+      blocked actor's unread entries (counter adjustment scan). */
   block(ctx: CommandContext, a: { userId: UserId; blockedId: UserId }): Promise<void>;
-  /** Unblock; their still-unread entries count again immediately. */
+  /** Unblock; their still-unread entries count again immediately.
+      Write-set bound: ≤1 block delete + ≤1 unread counter; reads
+      include the actor's unread entries (counter adjustment scan). */
   unblock(ctx: CommandContext, a: { userId: UserId; blockedId: UserId }): Promise<void>;
+  /** Blocked users, newest block first; a deleted blocked user drops
+      out (Postgres JOIN / FK cascade). 0 writes. */
   listBlocks(ctx: CommandContext, a: { userId: UserId }): Promise<{ name: string; code: string | null }[]>;
   /** Privacy-authoritative point check (§2.7). 0 writes. */
   isBlocked(ctx: CommandContext, a: { userId: UserId; actorId: UserId }): Promise<boolean>;

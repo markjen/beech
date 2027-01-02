@@ -328,7 +328,6 @@ describe('BeechStore wave 2 beaches/social (Postgres)', () => {
   });
 });
 
-
 describe('BeechStore wave 3 comms (Postgres)', () => {
   async function seedBeach(owner: string, code: string): Promise<string> {
     const id = randomUUID();
@@ -378,8 +377,18 @@ describe('BeechStore wave 3 comms (Postgres)', () => {
     await store.comms.appendInbox(ctx, { userId: owner, kind: 'visit', actorId: other, beachId: null });
     expect((await store.comms.inboxSummary(ctx, { userId: owner })).unread).toBe(2);
 
-    await store.comms.block(ctx, { userId: owner, blockedId: actor });
+    // created_at is sampled after the push lock (nowAfterLock), not at
+    // call time — listBlocks orders by it.
+    await store.comms.block(
+      { now: ctx.now, nowAfterLock: () => ctx.now + 5000 },
+      { userId: owner, blockedId: actor },
+    );
     expect(await store.comms.isBlocked(ctx, { userId: owner, actorId: actor })).toBe(true);
+    const [blockRow] = await db.query<{ created_at: string }>(
+      'SELECT created_at FROM blocks WHERE blocker_id = $1 AND blocked_id = $2',
+      [owner, actor],
+    );
+    expect(Number(blockRow.created_at)).toBe(ctx.now + 5000);
     const blockedPage = await store.comms.inbox(ctx, { userId: owner });
     expect(blockedPage.unread).toBe(1);
     expect(blockedPage.entries.map((e) => e.from?.name)).toEqual(['Store Tester']);

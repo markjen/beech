@@ -21,7 +21,6 @@ import { stubArea } from './stubs.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
-
 // Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
 // latest is the newest visible row — filter before limit (§2.7).
 async function inboxSummaryPg(db: Db, userId: string): Promise<InboxSummary> {
@@ -204,7 +203,7 @@ export function createPgStore(db: Db): BeechStore {
     } as BeechStore['money'],
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],
-comms: {
+    comms: {
       ...stubArea('comms'),
       // Verbatim from GET /inbox (app.ts): trim, then newest-first page
       // with blocked actors filtered before LIMIT, then the summary.
@@ -305,14 +304,17 @@ comms: {
       // resolution: under the push lock, so this serializes against a
       // push claim and its pre-dispatch recheck; their pending neighbor
       // requests go too. Unread excludes blocked actors in the summary
-      // query, so the count drops in the same step.
+      // query, so the count drops in the same step. created_at is
+      // sampled after the lock (ctx.nowAfterLock), as clock() was inside
+      // the transaction before extraction — listBlocks orders by it, so
+      // it must reflect lock acquisition, not call time.
       block: async (ctx, { userId, blockedId }) => {
         await db.withTransaction(async (tx) => {
           await lockPush(tx, userId);
           await tx.query('INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [
             userId,
             blockedId,
-            ctx.now,
+            ctx.nowAfterLock?.() ?? ctx.now,
           ], 'comms.block');
         });
         await db.query(
