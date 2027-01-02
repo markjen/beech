@@ -1,6 +1,6 @@
 //@ backend dafny
 import type { Db } from './db.js';
-import type { BeechStore, CreatorOffer } from './store/store.js';
+import type { BeechStore } from './store/store.js';
 import type { Product } from './products.js';
 import {
   awardCreatorCredit as awardRoyalty, lockCreditUsers as lockUsers,
@@ -11,7 +11,17 @@ export { royaltyCentsForUnit } from './store/pgEconomy.js';
 
 // Offer reads live behind BeechStore (catalog.offers/offerForProduct/
 // offerById/priceAt, #330 wave 4); pricing/matching logic stays here.
-type Offer = CreatorOffer;
+// Structurally the store's CreatorOffer row; declared here because the
+// Dafny generator (creatorCredit.dfy.gen) reads this file's types.
+interface Offer {
+  id: string;
+  submitter_user_id: string;
+  product_id: string;
+  item_id: string;
+  approved_price_cents: number | null;
+  for_sale: boolean;
+  status: 'approved' | 'pending' | 'rejected';
+}
 
 /** A binding is for one catalog item, even when a SKU grants several copies of it. */
 function matches(offer: Offer, product: Product) {
