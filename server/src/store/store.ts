@@ -48,23 +48,21 @@
 // (save/editor + inventory reads) adds beaches.loadSand/saveSand/
 // saveSections/takeLease/giveUpLease/leaseState/sectionCounts/pierCounts
 // and economy.inventory/tradeBag/ownedCounts/itemsElsewhere/placedShort on both
-// backends. The rest throw
-// (catalog) adds comments/submissions/offers/price-history below; wave 5
-// (merch + admin) adds the merch order queue (claim/complete/fail + tick
-// sweep) and bounded admin reads/actions (user search/detail incl.
-// ledger, audit append, note suspension toggle — privacy-authoritative,
-// PG-served until cutover); wave 6 (gameplay) adds the pets aggregate
-// (beach pet/bond/feed/adopt/stow/place/bag/visitor-feed/snack toss +
-// return, treat consume/grant — pgPets.ts + firestorePets.ts) and
-// readModels.leaderboard on Postgres (its Firestore form waits on the
-// event-driven velocity writers + expiry job, stubs.ts). The rest throw
-// PG-served until cutover); wave 7 (push + live + shore) adds
-// subscribe/unsubscribe, notify prefs, and the claim/recheck/complete
-// claim-token steps + tick candidates on both backends (dispatch itself
-// stays in push.ts, outside any transaction); wave 7 (live + shore)
-// adds live-sim catch-up/here/viewed/status, shore lists/search/counts/
-// images/random/sitemap, copy provenance, share meta, and unique
-// finders on both backends. The rest throw
+// backends; wave 5 (merch + admin) adds the merch order queue
+// (claim/complete/fail + tick sweep) and bounded admin reads/actions
+// (user search/detail incl. ledger, audit append, note suspension
+// toggle — privacy-authoritative, PG-served until cutover); wave 6
+// (gameplay) adds the pets aggregate (beach pet/bond/feed/adopt/
+// stow/place/bag/visitor-feed/snack toss + return, treat
+// consume/grant — pgPets.ts + firestorePets.ts) and
+// readModels.leaderboard on Postgres (its Firestore form waits on
+// the event-driven velocity writers + expiry job, stubs.ts); wave 7
+// (push + live + shore) adds subscribe/unsubscribe, notify prefs,
+// the claim/recheck/complete claim-token steps + tick candidates,
+// live-sim catch-up/here/viewed/status, and shore lists/search/
+// counts/images/random/sitemap, copy provenance, share meta, and
+// unique finders on both backends (dispatch itself stays in
+// push.ts, outside any transaction). The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -362,7 +360,11 @@ export interface Beaches {
       written. Events older than `pruneEventsBefore` go after a
       landed catch-up. Write-set bound: 1 beach + ≤1 sand subdoc +
       ≤1 checkpoint (+slot sentinel) + 1 event + ≤1 inbox fold +
-      owner seq/unread counter + pruned events. */
+      owner seq/unread counter + pruned events (Firestore: the prune
+      set is pre-read in the apply tx and capped at 490 deletes so
+      the tx stays ≤500 writes; non-ambient calls loop ≤499-batch
+      prune txs for the rest, ambient composition prunes that one
+      bounded batch only). */
   applyCatchUp(ctx: CommandContext, a: {
     beachId: BeachId; version: number;
     sand: Uint8Array; nx: number; ny: number; items: Record<string, number>;
@@ -1019,9 +1021,11 @@ export interface NotifyPrefs {
 
 /** One subscribed device as dispatch sees it. `id` is the subscription
     row id on Postgres, the endpoint-hash doc id on Firestore; with
-    `generation` + `endpoint` it names the exact subscription generation
-    a claim dispatched to, so a stale 410 can never delete a rebound
-    endpoint (migration 58). Endpoint/keys are secrets: never logged. */
+    `generation` + `createdAt` + `endpoint` it names the exact
+    subscription incarnation a claim dispatched to, so a stale 410
+    can never delete a rebound — or deleted-and-recreated at
+    generation 0 — endpoint (migration 58). Endpoint/keys are
+    secrets: never logged. */
 export interface PushTarget {
   id: string;
   platform: 'web' | 'ios' | 'android';
@@ -1029,6 +1033,8 @@ export interface PushTarget {
   p256dh: string | null;
   auth: string | null;
   generation: number;
+  /** Subscription incarnation stamp (rebind/recreate restamps it). */
+  createdAt: number;
 }
 
 /** A committed push claim: due rows are marked done, `ids` are the
@@ -1170,9 +1176,13 @@ export interface Comms {
       the clock was sampled inside the lock before extraction.
       Write-set bound: due-row marks (inbox keep-500 bounds the set
       once pruned) + ≤1 claim + pushState. Firestore marks in the
-      claim tx, so a backlog past ~498 due rows must first drain-mark
-      in batches (loss-policy leak, firestore.ts) — Postgres is
-      atomic at any size. */
+      claim tx, so a backlog past 498 due rows (497 when a prior
+      claim may also transition to lost) must first drain-mark in
+      batches (loss-policy leak, firestore.ts) — Postgres is atomic
+      at any size. Ambient transact composition cannot drain, so a
+      Firestore claim past that bound inside transact fails
+      retryable instead of blowing the 500-write cap; run claimPush
+      outside transact. */
   claimPush(ctx: CommandContext, a: { userId: UserId; claimId: string }): Promise<ClaimPushResult>;
   /** Claim-token step 2, immediately before dispatch: retake the push
       lock, verify claim currency, re-read subscriptions/prefs/
@@ -1189,7 +1199,8 @@ export interface Comms {
       (submitted = provider accepted, not device delivery; unknown =
       ambiguous, claim lost, never resubmitted), clear the claim
       pointer only if it still names this claim, and delete gone
-      subscriptions only at the exact generation dispatched to.
+      subscriptions only at the exact generation+incarnation
+      dispatched to.
       Terminal claims clear their endpoint snapshots. A user deleted
       mid-dispatch completes as a no-op for the pointer (gone cleanup
       still runs, generation-bound). Write-set bound: 1 claim +
@@ -1197,7 +1208,7 @@ export interface Comms {
   completePush(ctx: CommandContext, a: {
     userId: UserId; claimId: string;
     counts: { submitted: number; gone: number; failed: number; unknown: number };
-    goneTargets: { id: string; generation: number; endpoint: string }[];
+    goneTargets: { id: string; generation: number; createdAt: number; endpoint: string }[];
   }): Promise<void>;
   /** Tick candidates, stale-claim players first so the limit cannot
       starve recovery, then players with a live-session subscription,
@@ -1400,16 +1411,18 @@ export interface ReadModels {
       PG-served until cutover): top = stars, rising = decayed recent
       velocity (recent > 0 only), new = recently updated; optional
       place filter. Caller passes the rising window/half-life.
-      0 writes; Firestore scans publicEligible beaches + active
-      starFirst (bounded by the public set, plan §4.6). */
+      0 writes; Firestore read cost is the publicEligible beaches
+      plus every active starFirst doc (including stars on
+      non-public beaches), plan §4.6. */
   shoreList(ctx: CommandContext, a: {
     sort: 'top' | 'rising' | 'new'; limit: number; offset: number;
     place?: string; risingWindowMs: number; risingHalfLifeMs: number;
   }): Promise<ShoreListRow[]>;
   /** Public beaches whose beach or owner name contains the query
       (case-insensitive substring), most-starred first. 0 writes;
-      Firestore scans the public set (search parity for substring
-      has no index form — bounded scan, plan §4.6). */
+      Firestore scans the publicEligible beaches plus every active
+      starFirst doc for scores (search parity for substring has no
+      index form — bounded scan, plan §4.6). */
   searchBeaches(ctx: CommandContext, a: {
     query: string; limit: number; risingWindowMs: number; risingHalfLifeMs: number;
   }): Promise<ShoreListRow[]>;

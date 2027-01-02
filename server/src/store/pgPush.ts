@@ -74,13 +74,15 @@ type SubRow = PushTarget & { tz: string; expires_at: string };
 
 function pushSubscriptions(tx: Db, user: string, now: number) {
   return tx.query<SubRow & { generation: string }>(
-    `SELECT p.id::text AS id, p.platform, p.endpoint, p.p256dh, p.auth, p.tz, p.generation, s.expires_at
+    `SELECT p.id::text AS id, p.platform, p.endpoint, p.p256dh, p.auth, p.tz, p.generation, p.created_at AS "createdAt", s.expires_at
        FROM push_subscriptions p JOIN sessions s ON s.token_hash = p.session_hash AND s.user_id = p.user_id
       WHERE p.user_id = $1 AND s.expires_at > $2
       ORDER BY p.id FOR NO KEY UPDATE OF p`,
     [user, now],
     'comms.pushSubscriptions',
-  ).then((rows) => rows.map((r) => ({ ...r, generation: Number(r.generation) })));
+  ).then((rows) => rows.map((r) => ({
+    ...r, generation: Number(r.generation), createdAt: Number(r.createdAt),
+  })));
 }
 
 function pushRows(tx: Db, user: string, ids?: string[]): Promise<InboxPushRow[]> {
@@ -320,7 +322,10 @@ export function pgPush(db: Db): PgPush {
             claimId,
             !!eligible,
             now,
-            JSON.stringify(eligible ? active.map((sub) => ({ id: sub.id, generation: Number(sub.generation), endpoint: sub.endpoint })) : []),
+            JSON.stringify(eligible ? active.map((sub) => ({
+              id: sub.id, generation: Number(sub.generation),
+              createdAt: Number(sub.createdAt), endpoint: sub.endpoint,
+            })) : []),
             user,
           ],
           'comms.recheckPush',
@@ -337,14 +342,15 @@ export function pgPush(db: Db): PgPush {
       await db.withTransaction(async (tx) => {
         const state = await lockPush(tx, user, false);
         const now = ctx.nowAfterLock?.() ?? ctx.now;
-        // Gone cleanup is generation-bound even if this claim was
-        // superseded: it may only delete the exact subscription
-        // generation dispatched to.
+        // Gone cleanup is generation+incarnation-bound even if this
+        // claim was superseded: it may only delete the exact
+        // subscription generation dispatched to.
         await tx.query(
           `WITH gone AS (
              DELETE FROM push_subscriptions p
-              USING jsonb_to_recordset($5::jsonb) AS g(id bigint, generation bigint, endpoint text)
-              WHERE p.id = g.id AND p.generation = g.generation AND p.endpoint = g.endpoint
+              USING jsonb_to_recordset($5::jsonb) AS g(id bigint, generation bigint, "createdAt" bigint, endpoint text)
+              WHERE p.id = g.id AND p.generation = g.generation
+                AND p.created_at = g."createdAt" AND p.endpoint = g.endpoint
              RETURNING p.id
            ), done AS (
              UPDATE push_claims
@@ -360,7 +366,10 @@ export function pgPush(db: Db): PgPush {
             now,
             user,
             state?.claim_id === claimId ? claimId : null,
-            JSON.stringify(goneTargets.map((sub) => ({ id: Number(sub.id), generation: Number(sub.generation), endpoint: sub.endpoint }))),
+            JSON.stringify(goneTargets.map((sub) => ({
+              id: Number(sub.id), generation: Number(sub.generation),
+              createdAt: Number(sub.createdAt), endpoint: sub.endpoint,
+            }))),
             counts.unknown,
             counts.submitted,
             counts.gone,

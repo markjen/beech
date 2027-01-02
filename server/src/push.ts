@@ -399,7 +399,9 @@ export async function pushPlayer(db: Db, user: string, send: PushSender, clock: 
   if (counts.unknown) out.lost++;
   const goneTargets = dispatch.targets
     .filter((_, i) => results[i] === 'gone')
-    .map((sub) => ({ id: sub.id, generation: sub.generation, endpoint: sub.endpoint }));
+    .map((sub) => ({
+      id: sub.id, generation: sub.generation, createdAt: sub.createdAt, endpoint: sub.endpoint,
+    }));
 
   await store.comms.completePush(ctx(), { userId: user, claimId: claim.id, counts, goneTargets });
   logEvent('push_dispatch', { claim: claim.id, ...counts });

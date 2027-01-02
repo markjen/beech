@@ -484,7 +484,8 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
   // --- live + shore helpers (wave 7) ---
   /** Public beaches (publicEligible denorm = on_shore AND saved).
       Privacy-authoritative: PG-served until cutover; this scan is the
-      shape proof, bounded by the public set (plan §4.6). */
+      shape proof; read cost is this public set plus every active
+      starFirst doc in starScores below (plan §4.6). */
   const publicBeaches = async (): Promise<{ id: string; data: Doc }[]> => {
     const snap = await queryGet(db.collection('beaches').where('publicEligible', '==', true));
     return snap.docs.map((d) => ({ id: d.id, data: d.data() as Doc }));
@@ -1539,13 +1540,23 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // one kept after ownerSeenAt), the beach event
       // (beaches/{id}/events/{logId}), and the owner's day-folded
       // tide inbox row (accumulated payload, pushedAt preserved by
-      // planInboxWrite). Prune runs after, in <=499 batches.
+      // planInboxWrite). The expired-event prune set is pre-read
+      // (<=490) in the same tx; non-ambient remainder loops <=499.
       applyCatchUp: async (_ctx, a) => {
         if (!validId(a.beachId) || !validId(a.checkpoint.ownerId)) return null;
         const cp = a.checkpoint;
         const slotRef = db.collection('checkpointSlots').doc(`${a.beachId}_tide`);
+        const eventsCol = beachRef(a.beachId).collection('events');
         const applied = await runTx('beaches.applyCatchUp', async (tx) => {
-          const [beach, slot, owner] = await tx.getAll(beachRef(a.beachId), slotRef, userRef(cp.ownerId));
+          // Prune set pre-read in the read phase (real Firestore:
+          // reads before writes), capped so prune deletes + the
+          // apply writes stay within the 500-write tx bound.
+          const [beach, slot, owner, expired] = await Promise.all([
+            tx.get(beachRef(a.beachId)),
+            tx.get(slotRef),
+            tx.get(userRef(cp.ownerId)),
+            tx.get(eventsCol.where('createdAt', '<', a.pruneEventsBefore).limit(490)),
+          ]);
           if (!beach.exists) return null;
           const d = beach.data() as Doc;
           if (!d.saved || Number(d.version ?? 0) !== a.version) return null;
@@ -1606,15 +1617,14 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             blocked,
             now: a.until,
           }).apply(tx);
-          return { version };
+          for (const doc of expired.docs) tx.delete(doc.ref);
+          return { version, pruned: expired.docs.length };
         });
         if (!applied) return null;
-        // Event prune (30d; registry TTL is the backstop).
-        const eventsCol = beachRef(a.beachId).collection('events');
-        if (ambientTx) {
-          const snap = await ambientTx.get(eventsCol.where('createdAt', '<', a.pruneEventsBefore));
-          for (const doc of snap.docs) ambientTx.delete(doc.ref);
-        } else {
+        // Event prune remainder (30d; registry TTL is the backstop).
+        // Ambient composition already pruned its one bounded batch
+        // inside the apply tx; only non-ambient calls loop.
+        if (!ambientTx && applied.pruned >= 490) {
           for (;;) {
             const n = await runTx('beaches.applyCatchUp', async (tx) => {
               const snap = await tx.get(eventsCol.where('createdAt', '<', a.pruneEventsBefore).limit(499));
@@ -1624,7 +1634,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             if (n < 499) break;
           }
         }
-        return applied;
+        return { version: applied.version };
       },
       // here_until stamp + lease renew-or-take in one tx.
       here: async (ctx, { beachId, holder, hereMs, leaseTtlMs }) => {

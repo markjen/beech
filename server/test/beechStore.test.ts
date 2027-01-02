@@ -1594,6 +1594,9 @@ describe('BeechStore wave 6 gameplay: pets + leaderboard (Postgres)', () => {
     const risingMine = rising.filter((e) => [fresh, stale, hidden].includes(e.node.id));
     expect(risingMine.map((e) => e.node.id)).toEqual([fresh]);
     expect(risingMine[0]).toMatchObject({ stars: 2, recent: 2, velocity: 1.5, starred: true });
+  });
+});
+
 describe('BeechStore wave 7 push + live + shore (Postgres)', () => {
   const HOUR = 3_600_000;
   // Midday UTC: outside quiet hours for the UTC subscriptions below

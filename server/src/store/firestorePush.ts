@@ -1,4 +1,4 @@
-// Firestore push shapes (plan §4/§5.3, #330 wave 6): subscriptions,
+// Firestore push shapes (plan §4/§5.3, #330 wave 7): subscriptions,
 // notify prefs, and the claim/recheck/complete claim-token steps +
 // tick candidates. Dispatch stays in push.ts, outside any
 // transaction; D1 semantics match Postgres: no dispatch is initiated
@@ -43,6 +43,7 @@ import {
 import type {
   ClaimPushResult, Comms, NotifyPrefs, PushTarget, RecheckPushResult,
 } from './store.js';
+import { StoreError } from './types.js';
 
 export interface FirestorePushDeps {
   ambientTx?: Transaction;
@@ -98,6 +99,7 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
       p256dh: (d.p256dh as string | null) ?? null,
       auth: (d.auth as string | null) ?? null,
       generation: Number(d.generation ?? 0),
+      createdAt: Number(d.createdAt ?? 0),
       tz: String(d.tz ?? 'UTC'),
     },
   });
@@ -225,11 +227,13 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
       // if the gates close before the claim tx commits, that loss is
       // the named leak vs PG's atomic mark+claim. Inbox keep-500
       // pruning makes this reachable only before the first prune.
-      const MARK_LIMIT = 498;
       if (!ambientTx) {
         const peekAt = ctx.nowAfterLock?.() ?? ctx.now;
         const [userDoc, stateDoc] = await Promise.all([get(userRef(userId)), get(pushStateRef(userId))]);
         const state = stateDoc.data() as Doc | undefined;
+        // Claim doc + pushState take 2 of the 500 writes; a prior
+        // claim that may transition to lost takes a third.
+        const MARK_LIMIT = state?.claimId ? 497 : 498;
         if (userDoc.exists && peekAt - Number(state?.lastPushAt ?? 0) >= PUSH_EVERY_MS) {
           const subs = await liveSubs(userId, peekAt);
           const newest = subs.at(-1);
@@ -280,6 +284,15 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
           }
         }
         if (!staleClaim && !mark.length) return { claim: null, recoveredClaimId: null, lost: 0 };
+        // Ambient composition cannot drain in separate transactions;
+        // fail explicitly instead of blowing the 500-write cap.
+        const markLimit = priorClaimId ? 497 : 498;
+        if (ambientTx && mark.length > markLimit) {
+          throw new StoreError(
+            'retryable',
+            `comms.claimPush ambient composition cannot mark ${mark.length} due rows (limit ${markLimit}); run claimPush outside transact so it can drain`,
+          );
+        }
         let lost = 0;
         let recoveredClaimId: string | null = null;
         if (staleClaim && staleDoc?.exists) {
@@ -349,6 +362,10 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
           })
           .filter((r) => wanted.has(r.seq));
         const shown = visiblePushRows(rows, prefs, blocked, now);
+        // Actor names are part of the read phase: real Firestore
+        // transactions require every read before the first write.
+        const actorIds = [...new Set(shown.map((r) => r.actorId).filter((x): x is string => !!x && validId(x)))];
+        const actors = actorIds.length ? await tx.getAll(...actorIds.map((id) => userRef(id))) : [];
         const newest = subs.at(-1);
         const eligible =
           state?.claimId === claimId && shown.length > 0 && !!newest &&
@@ -362,7 +379,8 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
                 state: 'dispatching',
                 dispatchStartedAt: now,
                 targets: subs.map((s) => ({
-                  id: s.id, generation: s.target.generation, endpoint: s.target.endpoint,
+                  id: s.id, generation: s.target.generation,
+                  createdAt: s.target.createdAt, endpoint: s.target.endpoint,
                 })),
               }
             : { state: 'abandoned', completedAt: now, targets: [] });
@@ -375,8 +393,6 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
           });
         }
         if (!eligible) return { status: 'abandoned' as const, transitioned };
-        const actorIds = [...new Set(shown.map((r) => r.actorId).filter((x): x is string => !!x && validId(x)))];
-        const actors = actorIds.length ? await tx.getAll(...actorIds.map((id) => userRef(id))) : [];
         const names = new Map(actorIds.map((id, i) =>
           [id, actors[i].exists ? String((actors[i].data() as Doc).name ?? '') : null]));
         return {
@@ -400,12 +416,19 @@ export function firestorePush(db: Firestore, deps: FirestorePushDeps): PushComma
             : Promise.resolve([]),
         ]);
         const now = ctx.nowAfterLock?.() ?? ctx.now;
-        // Generation-bound gone cleanup even if superseded/deleted.
+        // Generation+incarnation-bound gone cleanup even if
+        // superseded/deleted: createdAt distinguishes a subscription
+        // deleted and recreated at generation 0 (same doc id) from
+        // the one dispatched to.
         goneTargets.forEach((g, i) => {
           const doc = goneDocs[i];
           if (!doc?.exists) return;
           const d = doc.data() as Doc;
-          if (Number(d.generation ?? 0) === g.generation && d.endpoint === g.endpoint) {
+          if (
+            Number(d.generation ?? 0) === g.generation &&
+            Number(d.createdAt ?? 0) === g.createdAt &&
+            d.endpoint === g.endpoint
+          ) {
             tx.delete(doc.ref);
           }
         });
