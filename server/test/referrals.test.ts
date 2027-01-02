@@ -37,8 +37,12 @@ async function owned(token: string, item: string): Promise<number> {
   return items.filter((i) => i.item === item).reduce((s, i) => s + i.quantity, 0);
 }
 async function rewards(userId: string): Promise<string[]> {
-  const rows = await db.query<{ item_id: string }>(`SELECT item_id FROM inventory WHERE user_id = $1 AND source = 'reward' ORDER BY id`, [userId]);
-  return rows.map((r) => r.item_id);
+  // reward grants consolidate into lots (migration 56): expand quantities
+  const rows = await db.query<{ item_id: string; quantity: number }>(
+    `SELECT item_id, quantity FROM inventory WHERE user_id = $1 AND source = 'reward' ORDER BY id`,
+    [userId],
+  );
+  return rows.flatMap((r) => Array.from({ length: Number(r.quantity) }, () => r.item_id));
 }
 const step = (token: string, id: string) => req(`/guide/${id}`, { method: 'POST' }, token);
 const claim = (token: string, code: string) => req('/referrals/claim', json('POST', { code }), token);

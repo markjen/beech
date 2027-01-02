@@ -1259,6 +1259,58 @@ const MIGRATIONS: string[] = [
   CREATE INDEX merch_orders_unconfirmed ON merch_orders (sent_at) WHERE status = 'sent' AND confirmed_at IS NULL;
   CREATE INDEX merch_orders_paid_queue ON merch_orders (paid_at) WHERE status = 'paid';
   `,
+  // 56: inventory lots (docs/FIRESTORE_MIGRATION.md §3.4, #330). Grant rows
+  // identical in every provenance field (user, item, source, expiry,
+  // purchase, unit value, royalty ref) fold into one lot row, so trade-in
+  // writes scale with lots, not units. Only rows that provably carry no
+  // royalty fold: pull/reward/event grants and non-creator credit-shop rows
+  // (royalty_ref NULL). Creator credit rows first get their implicit
+  // 'credit:<id>' royalty ref stamped explicitly, which excludes them.
+  // Gift rows (explicit royalty ref), store-purchase rows (purchase_id set;
+  // refund expiry/clawback key off it), unique items, and shop rows with
+  // neither purchase nor unit value never fold. The survivor keeps the
+  // earliest acquired_at; trade_ins/beach_snacks references repoint to it
+  // before the folded rows go, so refund clawback joins stay exact.
+  `
+  UPDATE inventory i SET royalty_ref = 'credit:' || i.id
+   WHERE i.royalty_ref IS NULL AND i.purchase_id IS NULL
+     AND EXISTS (SELECT 1 FROM creator_royalties cr WHERE cr.purchase_ref = 'credit:' || i.id);
+  WITH lots AS (
+    SELECT id, user_id, item_id, source, expires_at, purchase_id, unit_cents, royalty_ref,
+           quantity, acquired_at,
+           FIRST_VALUE(id) OVER w AS survivor_id,
+           SUM(quantity) OVER (PARTITION BY user_id, item_id, source,
+             COALESCE(expires_at, -1), COALESCE(purchase_id, -1),
+             COALESCE(unit_cents, -1), COALESCE(royalty_ref, '')) AS total
+      FROM inventory
+     WHERE item_id <> 'nautilus' AND royalty_ref IS NULL
+       AND (source IN ('pull', 'reward', 'event')
+            OR (source = 'shop' AND purchase_id IS NULL AND unit_cents IS NOT NULL))
+    WINDOW w AS (PARTITION BY user_id, item_id, source,
+             COALESCE(expires_at, -1), COALESCE(purchase_id, -1),
+             COALESCE(unit_cents, -1), COALESCE(royalty_ref, '')
+             ORDER BY acquired_at ASC, id ASC)
+  ), folded AS (
+    SELECT id, survivor_id FROM lots WHERE id <> survivor_id
+  ), repointed AS (
+    UPDATE trade_ins t SET inventory_id = f.survivor_id
+      FROM folded f WHERE t.inventory_id = f.id RETURNING t.id
+  ), snacks AS (
+    UPDATE beach_snacks b SET inventory_id = f.survivor_id
+      FROM folded f WHERE b.inventory_id = f.id RETURNING b.beach_id
+  ), summed AS (
+    UPDATE inventory i SET quantity = l.total
+      FROM (SELECT DISTINCT survivor_id, total FROM lots) l
+     WHERE i.id = l.survivor_id AND i.quantity <> l.total RETURNING i.id
+  )
+  DELETE FROM inventory i USING folded f WHERE i.id = f.id;
+  CREATE UNIQUE INDEX inventory_lot ON inventory
+    (user_id, item_id, source, (COALESCE(expires_at, -1)), (COALESCE(purchase_id, -1)),
+     (COALESCE(unit_cents, -1)), (COALESCE(royalty_ref, '')))
+    WHERE item_id <> 'nautilus' AND royalty_ref IS NULL
+      AND (source IN ('pull', 'reward', 'event')
+           OR (source = 'shop' AND purchase_id IS NULL AND unit_cents IS NOT NULL));
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

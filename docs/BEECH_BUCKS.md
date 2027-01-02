@@ -88,6 +88,11 @@ Existing balances round up to the next whole buck in the migration.
   traded in alone.
 - `inventory.unit_cents` NULL means "its list value" (everything granted for
   free, and everything from before this change).
+- Bag rows are **lots** (migration 56): grants identical in item, source,
+  expiry, purchase, unit value, and royalty ref consolidate into one row
+  whose quantity sums (`server/src/inventoryLots.ts`), so a trade-in writes
+  per lot, not per unit. Creator units, gifts, and store-purchase rows keep
+  their own rows — their royalty/refund provenance is per row.
 
 ## Old app versions
 

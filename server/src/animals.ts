@@ -2,6 +2,7 @@
 // (docs/ANIMALS.md, Phases 2 & 3).
 
 import type { Db } from './db.js';
+import { LOT_UPSERT } from './inventoryLots.js';
 import { petSpec, PETS, type PetSpecies } from './petCatalog.js';
 import { parseAppearance, sanitizeAppearance, stringifyAppearance, type PetAppearance } from './petAppearance.js';
 
@@ -168,7 +169,7 @@ export async function maybeGrantBonusTreat(
   if (rand() >= FREE_TREAT_CHANCE) return false;
   await db.query(
     `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
-     VALUES ($1, $2, 1, 'pull', $3, NULL)`,
+     VALUES ($1, $2, 1, 'pull', $3, NULL) ${LOT_UPSERT}`,
     [userId, TREAT_ITEM_ID, now],
   );
   return true;

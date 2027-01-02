@@ -53,6 +53,7 @@ import { ledgerOf } from './ledger.js';
 import { displayName, itemRarity } from './prizeNames.js';
 import { createWeather } from './weather.js';
 import { creditBalance, grantPurchase } from './bucksDb.js';
+import { LOT_UPSERT } from './inventoryLots.js';
 import { autoSlotFits, BEACH_CAP, beachAllowance, checkpointLimit, checkpointRoom } from './limits.js';
 import { SECTION_IDS, SECTION_ROWS, isSection } from './sections.js';
 import { BUCK, bucksToCents, centsToBucks, listBucks, roundToBuck, shareOut, tradeable, unitsOf } from './bucks.js';
@@ -1996,7 +1997,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
              SELECT user_id, $2, $3, $4, $5, $6 FROM claim RETURNING user_id
            )
            INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
-           SELECT user_id, $4, 1, 'pull', $6, NULL FROM logged RETURNING item_id`,
+           SELECT user_id, $4, 1, 'pull', $6, NULL FROM logged ${LOT_UPSERT} RETURNING item_id`,
           [me, poolId, pullDay(now), got.item, got.rarity, now, wait, count],
         )
     ).catch(async (e) => {
@@ -2213,7 +2214,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
          FROM s RETURNING user_id
        )
        INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
-       SELECT user_id, $4, 1, 'pull', $6, NULL FROM logged RETURNING item_id`,
+       SELECT user_id, $4, 1, 'pull', $6, NULL FROM logged ${LOT_UPSERT} RETURNING item_id`,
       [me, today, DIG_METER_PER_FIND_M, item, rarity, now],
     ).catch(async (e) => {
       await unique.release();
@@ -4177,11 +4178,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       const units = perLine.flat();
       const values = perLine.flatMap((u, i) => shareOut(lineShares[i], u.map((item) => listBucks(item) ?? 1)));
       const creatorItems = new Set(priced.filter((l) => l.offer).map((l) => l.product.grants[0].item));
-      const rows = new Map<string, { item: string; qty: number; unit: number }>();
+      const rows = new Map<string, { item: string; qty: number; unit: number; mergeable: boolean }>();
       units.forEach((item, i) => {
-        // a community item's units each get their own row: each carries its own royalty
+        // a community item's units each get their own row: each carries its own royalty;
+        // other units consolidate into an identical inventory lot (inventoryLots.ts)
         const key = creatorItems.has(item) ? `${item}|#${i}` : `${item}|${values[i]}`;
-        const r = rows.get(key) ?? { item, qty: 0, unit: values[i] };
+        const r = rows.get(key) ?? { item, qty: 0, unit: values[i], mergeable: !creatorItems.has(item) };
         r.qty++;
         rows.set(key, r);
       });
@@ -4193,6 +4195,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         items: grant.map((g) => g.item),
         quantities: grant.map((g) => g.qty),
         unitCents: grant.map((g) => g.unit),
+        mergeable: grant.map((g) => g.mergeable),
         now,
       });
       if (!granted.length) fail(409, 'that did not go through: try again');
@@ -4522,7 +4525,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
               WHERE invitee_id = $1 AND qualified_at IS NULL AND bonus_bucks IS NULL
              RETURNING inviter_id
            ), g AS (
-             ${REWARD_ROW} SELECT inviter_id, $4, 1, 'reward', $2 FROM q WHERE $4::text IS NOT NULL RETURNING 1
+             ${REWARD_ROW} SELECT inviter_id, $4, 1, 'reward', $2 FROM q WHERE $4::text IS NOT NULL ${LOT_UPSERT} RETURNING 1
            ), told AS (
              INSERT INTO inbox (user_id, kind, actor_id, item_id, created_at) SELECT inviter_id, 'invite_settled', $1, $4, $2 FROM q RETURNING 1
            )
@@ -4554,7 +4557,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       `WITH s AS (
          INSERT INTO guide_steps (user_id, step, done_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING step
        ), g AS (
-         ${REWARD_ROW} SELECT $1, $4, 1, 'reward', $3 FROM s WHERE $4::text IS NOT NULL RETURNING 1
+         ${REWARD_ROW} SELECT $1, $4, 1, 'reward', $3 FROM s WHERE $4::text IS NOT NULL ${LOT_UPSERT} RETURNING 1
        )
        SELECT (SELECT COUNT(*) FROM s) AS n`,
       [me, step!.id, now, step!.gift],
@@ -4570,7 +4573,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
            INSERT INTO guide_steps (user_id, step, done_at) SELECT $1, 'bonus', $2 FROM have WHERE n >= $3
            ON CONFLICT DO NOTHING RETURNING 1
          ), g AS (
-           ${REWARD_ROW} SELECT $1, $4, 1, 'reward', $2 FROM b RETURNING 1
+           ${REWARD_ROW} SELECT $1, $4, 1, 'reward', $2 FROM b ${LOT_UPSERT} RETURNING 1
          )
          SELECT (SELECT COUNT(*) FROM b) AS n`,
         [me, now, BONUS_STEPS.length, GUIDE_BONUS],

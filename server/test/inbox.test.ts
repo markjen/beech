@@ -35,7 +35,7 @@ async function save(w: Who) {
 }
 async function seed(w: Who, item: string, n = 1) {
   await db.query(
-    `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) SELECT $1, $2, 1, 'pull', $3 FROM generate_series(1, $4)`,
+    `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, $2, $4, 'pull', $3)`,
     [w.user.id, item, Date.now(), n],
   );
 }

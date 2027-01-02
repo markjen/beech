@@ -21,6 +21,7 @@
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Db } from './db.js';
+import { LOT_UPSERT } from './inventoryLots.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I
 export const GIFT_CODE_LENGTH = 16;
@@ -146,6 +147,12 @@ export function formatCents(cents: number): string {
  * credit changed after the handler's pre-checks; a [] return has changed
  * nothing. (Promo codes never discount a purchase: they give bonus bucks,
  * specs/tla/PromoBucks.tla.)
+ *
+ * Mergeable rows (no creator royalty) consolidate into an identical
+ * inventory lot (inventoryLots.ts); the returned id is the lot's. Creator
+ * rows stay one per unit and get royalty_ref stamped 'credit:<row id>' —
+ * the ref trade-in reversal keys off — which also keeps them out of the
+ * lot index. Creator rows return in grant order (ids ascend).
  */
 export async function claimCreditPurchase(
   db: Db,
@@ -157,6 +164,8 @@ export async function claimCreditPurchase(
     quantities: number[];
     /** each row's trade-in value per unit (docs/BEECH_BUCKS.md) */
     unitCents: number[];
+    /** each row may consolidate into an identical lot (no creator royalty) */
+    mergeable: boolean[];
     now: number;
   },
 ): Promise<{ id: string; item_id: string }[]> {
@@ -169,12 +178,28 @@ export async function claimCreditPurchase(
        INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at)
        SELECT $1, 'spend', -$4, $2, $3 FROM paid
        RETURNING 1
+     ), lots AS (
+       -- bought in the shop (with credit, not a store purchase: no purchase_id)
+       INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, purchase_id, unit_cents)
+       SELECT $1, g.item, g.qty, 'shop', $3, NULL, g.unit
+         FROM paid, unnest($5::text[], $6::int[], $7::int[], $8::bool[]) AS g(item, qty, unit, mergeable)
+        WHERE g.mergeable
+       ${LOT_UPSERT}
+       RETURNING id, item_id
+     ), creator AS (
+       -- ids preallocated so royalty_ref can be stamped in the same insert
+       -- (a CTE update cannot see rows its own statement inserted)
+       INSERT INTO inventory (id, user_id, item_id, quantity, source, acquired_at, purchase_id, unit_cents, royalty_ref)
+       SELECT g.id, $1, g.item, g.qty, 'shop', $3, NULL, g.unit, 'credit:' || g.id
+         FROM paid, (SELECT *, nextval('inventory_id_seq') AS id
+                       FROM unnest($5::text[], $6::int[], $7::int[], $8::bool[]) AS u(item, qty, unit, mergeable)) g
+        WHERE NOT g.mergeable
+       RETURNING id, item_id
      )
-     -- bought in the shop (with credit, not a store purchase: no purchase_id)
-     INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, purchase_id, unit_cents)
-     SELECT $1, g.item, g.qty, 'shop', $3, NULL, g.unit FROM paid, unnest($5::text[], $6::int[], $7::int[]) AS g(item, qty, unit)
-     RETURNING id, item_id`,
-    [args.userId, args.productId, args.now, args.finalCents, args.items, args.quantities, args.unitCents],
+     SELECT id, item_id FROM lots
+     UNION ALL
+     SELECT id, item_id FROM creator ORDER BY id`,
+    [args.userId, args.productId, args.now, args.finalCents, args.items, args.quantities, args.unitCents, args.mergeable],
   );
   return rows.map((r) => ({ id: String(r.id), item_id: r.item_id }));
 }

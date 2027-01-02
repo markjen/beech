@@ -425,6 +425,7 @@ describe('credit purchase statement', () => {
       items: ['beach'],
       quantities: [1],
       unitCents: [300],
+      mergeable: [true],
       now: Date.now(),
     };
     const [a, b] = await Promise.all([claimCreditPurchase(db, args), claimCreditPurchase(db, args)]);
@@ -446,6 +447,7 @@ describe('credit purchase statement', () => {
       items: ['beach'],
       quantities: [1],
       unitCents: [300],
+      mergeable: [true],
       now: Date.now(),
     });
     const [a, b] = await Promise.all([claimCreditPurchase(db, argsFor(aId)), claimCreditPurchase(db, argsFor(bId))]);
