@@ -2,15 +2,16 @@
 // castle designs, pull/dig state, guide reads, unique-item claim,
 // referral list, and item-submission sessions. Grant-bearing
 // commands (claimPull/claimPaidPull/claimDigFind/guideStep/
-// settleReferral/claimReferral) and checkpoint sand bytes wait in
-// stubs.ts: inventory-lot grants land with gift/trade/buy, sand
-// belongs in GCS (registry blobColumns).
+// settleReferral/claimReferral) wait in stubs.ts: inventory-lot
+// grants land with gift/trade/buy. Checkpoint sand bytes landed in
+// the blob wave (firestoreBlobs.ts).
 //
 // Shapes (migrate/registry.ts targets):
 // - users/{id}/checkpoints/{uuid}: { id, name, kind, source,
 //   fromBeachId, originBeachId, fromName, location, nx, ny, bytes,
-//   items, objects, createdAt } metadata; sand is a GCS blob, never
-//   on the doc. checkpointSlots/{beachId}_{auto|tide} sentinel:
+//   items, objects, createdAt } metadata; sand in the sand/current
+//   subdoc { sand, blobSha256, bytes } (plan §4.5: Firestore, not
+//   GCS, for atomicity with metadata). checkpointSlots sentinel:
 //   { owner: checkpointId, ownerId, createdAt } — createdAt rides
 //   the sentinel so lastAutoCheckpointAt is a point read; putCheckpoint
 //   and the tide writer must maintain all three fields in-tx.
@@ -76,7 +77,7 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
   const pullsCol = (userId: string) => userRef(userId).collection('pulls');
 
   const summaryOf = async (id: string, d: Doc): Promise<CheckpointSummary> => {
-    const fromBeachId = (d.fromBeachId as string | null) ?? null;
+    const fromBeachId = (d.fromBeachId as string | null) ?? (d.fromBeach as string | null) ?? null;
     let beachName: string | null = null;
     if (fromBeachId && validId(fromBeachId)) {
       const beach = await get(beachRef(fromBeachId));
@@ -122,6 +123,14 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
       },
       checkpointUse: async (_ctx, { userId }) => {
         if (!validId(userId)) return { named: 0, bytes: 0 };
+        // Tx-maintained counters when stamped (blob wave §4.4);
+        // absent = unmigrated, scan the metadata docs.
+        const user = await get(userRef(userId));
+        const ud = (user.data() ?? {}) as Doc;
+        if (typeof ud.checkpointNamedCount === 'number' &&
+            typeof ud.checkpointBytesUsed === 'number') {
+          return { named: ud.checkpointNamedCount, bytes: ud.checkpointBytesUsed };
+        }
         const snap = await queryGet(checkpointsCol(userId));
         let named = 0;
         let bytes = 0;
@@ -144,20 +153,56 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
         if (!validId(userId) || !validId(id)) return;
         await runTx('beaches.deleteCheckpoint', async (tx) => {
           const ref = checkpointsCol(userId).doc(id);
-          const doc = await tx.get(ref);
+          const [doc, user] = await Promise.all([tx.get(ref), tx.get(userRef(userId))]);
           if (!doc.exists) return;
           const d = doc.data() as Doc;
+          // Counter maintenance (§4.4): stamped counters decrement;
+          // absent counters derive by scanning in the read phase and
+          // stamp the post-delete absolutes.
+          const ud = (user.data() ?? {}) as Doc;
+          let counters: { named: number; bytes: number; tideBytes: number } | null = null;
+          if (user.exists) {
+            if (typeof ud.checkpointNamedCount === 'number' &&
+                typeof ud.checkpointBytesUsed === 'number' &&
+                typeof ud.checkpointTideBytes === 'number') {
+              counters = {
+                named: ud.checkpointNamedCount,
+                bytes: ud.checkpointBytesUsed,
+                tideBytes: ud.checkpointTideBytes,
+              };
+            } else {
+              const all = await tx.get(checkpointsCol(userId));
+              counters = { named: 0, bytes: 0, tideBytes: 0 };
+              for (const doc2 of all.docs) {
+                const v = doc2.data() as Doc;
+                if (v.kind === 'named') counters.named++;
+                if (v.kind === 'tide') counters.tideBytes += Number(v.bytes ?? 0);
+                else counters.bytes += Number(v.bytes ?? 0);
+              }
+            }
+            if (d.kind === 'named') counters.named--;
+            if (d.kind === 'tide') counters.tideBytes -= Number(d.bytes ?? 0);
+            else counters.bytes -= Number(d.bytes ?? 0);
+          }
           // The auto/tide slot sentinel goes with its checkpoint, or
           // lastAutoCheckpointAt would name a deleted snapshot.
-          const origin = (d.originBeachId as string | null) ?? (d.fromBeachId as string | null);
+          const origin = (d.originBeachId as string | null) ?? (d.fromBeachId as string | null) ?? (d.fromBeach as string | null);
           let slotRef: DocumentReference | null = null;
           if (origin && (d.kind === 'auto' || d.kind === 'tide') && validId(origin)) {
             slotRef = db.collection('checkpointSlots').doc(`${origin}_${String(d.kind)}`);
             const slot = await tx.get(slotRef);
             if (!slot.exists || (slot.data() as Doc).owner !== id) slotRef = null;
           }
+          tx.delete(ref.collection('sand').doc('current'));
           tx.delete(ref);
           if (slotRef) tx.delete(slotRef);
+          if (counters) {
+            tx.update(userRef(userId), {
+              checkpointNamedCount: counters.named,
+              checkpointBytesUsed: counters.bytes,
+              checkpointTideBytes: counters.tideBytes,
+            });
+          }
         });
       },
       lastAutoCheckpointAt: async (_ctx, { beachId }) => {

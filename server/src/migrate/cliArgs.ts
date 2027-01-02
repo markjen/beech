@@ -23,6 +23,9 @@ export interface MigrateCliArgs {
   forceRestart: boolean;
   /** rows per source page */
   pageSize?: number;
+  /** explicit GCS bucket for blob upload (write) / object checks
+      (verify); staging buckets only, never ambient */
+  blobBucket?: string;
 }
 
 export const MIGRATE_CLI_USAGE = [
@@ -30,7 +33,9 @@ export const MIGRATE_CLI_USAGE = [
   '  migrate-to-firestore.mjs --dry-run [--tables=table_a,table_b]',
   '  migrate-to-firestore.mjs --write --project=beech-staging --database=<named-db>',
   '      [--tables=table_a,table_b] [--wipe-first | --force-restart] [--page-size=N]',
+  '      [--blob-bucket=beech-staging-<name>]',
   '  migrate-to-firestore.mjs --verify --project=beech-staging --database=<named-db>',
+  '      [--blob-bucket=beech-staging-<name>]',
 ].join('\n');
 
 export function parseMigrateCliArgs(args: string[]): MigrateCliArgs {
@@ -41,6 +46,7 @@ export function parseMigrateCliArgs(args: string[]): MigrateCliArgs {
   let wipeFirst = false;
   let forceRestart = false;
   let pageSize: number | undefined;
+  let blobBucket: string | undefined;
 
   const setMode = (m: MigrateMode, flag: string) => {
     if (mode !== undefined) throw new Error(`duplicate mode flag ${flag} (already --${mode})\n${MIGRATE_CLI_USAGE}`);
@@ -82,6 +88,14 @@ export function parseMigrateCliArgs(args: string[]): MigrateCliArgs {
         throw new Error(`--page-size must be an integer in 1..5000\n${MIGRATE_CLI_USAGE}`);
       }
       pageSize = n;
+    } else if (arg.startsWith('--blob-bucket=')) {
+      if (blobBucket !== undefined) throw new Error(`duplicate --blob-bucket\n${MIGRATE_CLI_USAGE}`);
+      blobBucket = value(arg, '--blob-bucket');
+      if (!blobBucket.startsWith('beech-staging')) {
+        throw new Error(
+          `refusing blob bucket '${blobBucket}': rehearsals upload only to beech-staging buckets until the Stage 5 / D15 cutover decision\n${MIGRATE_CLI_USAGE}`,
+        );
+      }
     } else {
       throw new Error(`unknown argument: ${arg}\n${MIGRATE_CLI_USAGE}`);
     }
@@ -91,7 +105,7 @@ export function parseMigrateCliArgs(args: string[]): MigrateCliArgs {
     throw new Error(`refusing: an explicit mode is required (--dry-run, --write, or --verify)\n${MIGRATE_CLI_USAGE}`);
   }
   if (mode === 'dry-run') {
-    if (project !== undefined || database !== undefined || wipeFirst || forceRestart) {
+    if (project !== undefined || database !== undefined || wipeFirst || forceRestart || blobBucket !== undefined) {
       throw new Error(`--dry-run takes no target flags (it writes nothing)\n${MIGRATE_CLI_USAGE}`);
     }
   } else {
@@ -105,5 +119,5 @@ export function parseMigrateCliArgs(args: string[]): MigrateCliArgs {
   if (wipeFirst && forceRestart) {
     throw new Error(`--wipe-first and --force-restart are alternatives; pick one\n${MIGRATE_CLI_USAGE}`);
   }
-  return { mode, tables, project, database, wipeFirst, forceRestart, pageSize };
+  return { mode, tables, project, database, wipeFirst, forceRestart, pageSize, blobBucket };
 }

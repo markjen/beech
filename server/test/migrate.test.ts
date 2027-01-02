@@ -1004,3 +1004,124 @@ describe('runtime isolation (ratchet exclusion guard)', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+describe('blob wave migrator/verifier parity', () => {
+  it('uploads blobs, stamps generations/counters/rate/seqs; verifier catches attachment drift', async () => {
+    const { MemoryBlobStore } = await import('../src/store/blobStore.js');
+    const owner = await seedUser('Blob Owner');
+    const beachId = randomUUID();
+    const beachCode = `B${beachId.replace(/[^a-z0-9]/gi, '').slice(0, 5).toUpperCase()}`;
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, on_shore, location, nx, ny, version, updated_at, sand, created_at) VALUES ($1,$2,$3,$4,true,true,$5,16,16,1,$6,$7,$6)',
+      [beachId, owner.id, beachCode, 'blob beach', 'bondi', NOW, Buffer.from([1, 2, 3, 4])],
+    );
+    const cpId = randomUUID();
+    await db.query(
+      `INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, from_name, location, nx, ny, sand, bytes, items, objects, created_at, origin_beach_id)
+       VALUES ($1,$2,'named','named','beach',$3,'blob beach','bondi',16,16,$4,4,'{}',0,$5,$3)`,
+      [cpId, owner.id, beachId, Buffer.from([5, 6, 7, 8]), NOW],
+    );
+    const tideId = randomUUID();
+    await db.query(
+      `INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, from_name, location, nx, ny, sand, bytes, items, objects, created_at, origin_beach_id)
+       VALUES ($1,$2,'tide','tide','beach',$3,'blob beach','bondi',16,16,$4,3,'{}',0,$5,$3)`,
+      [tideId, owner.id, beachId, Buffer.from([9, 9, 9]), NOW],
+    );
+    const subId = randomUUID();
+    const recent = Date.now();
+    await db.query(
+      `INSERT INTO item_submissions
+         (id, submitter_user_id, submitter_beach_code, name, slug, behavior, size_min, size_max,
+          proposed_price_cents, proposed_frequency, asset_format, asset_filename, asset_mime,
+          asset_bytes, asset_size, preview_mime, preview_bytes, terms_accepted, terms_version,
+          terms_accepted_at, created_at, updated_at)
+       VALUES ($1,$2,$3,'Blob Kite',$4,'float',1,2,500,'common','glb','k.glb','model/gltf-binary',
+               $5,3,'image/png',$6,true,'v1',$7,$7,$7)`,
+      [subId, owner.id, beachCode, `blob-kite-${subId.slice(0, 8)}`,
+       Buffer.from([10, 11, 12]), Buffer.from([13, 14]), recent],
+    );
+    await db.query(
+      'INSERT INTO creator_price_history (submission_id, price_cents, changed_at) VALUES ($1, 500, $2)',
+      [subId, recent],
+    );
+    const orderId = randomUUID();
+    await db.query(
+      `INSERT INTO merch_orders (id, user_id, status, stripe_session, subtotal_cents, shipping_cents, created_at)
+       VALUES ($1,$2,'open',$3,2000,500,$4)`,
+      [orderId, owner.id, `cs-blob-${orderId.slice(0, 8)}`, NOW],
+    );
+    const lineRows = await db.query<{ id: number }>(
+      `INSERT INTO merch_lines (order_id, product, label, choice, quantity, unit_cents, beach_id, beach_name, design, print_key)
+       VALUES ($1,'tee','Tee','{}',1,2000,$2,'blob beach',$3,$4) RETURNING id`,
+      [orderId, beachId, Buffer.from([20, 21, 22]), `pk-blob-${orderId.slice(0, 8)}`],
+    );
+
+    const blobStore = new MemoryBlobStore();
+    const target = new MemoryMigrationTarget();
+    const result = await migrateCopy(db, target, {
+      runId: 'blob-1', fencingToken: 'tok-blob-1', blobStore,
+    });
+    expect(result.blobs.uploaded).toBeGreaterThanOrEqual(3);
+    const sub = target.docs.get(`itemSubmissions/${subId}`)!;
+    expect(sub.assetBytes).toMatchObject({ bytes: 3 });
+    expect((sub.assetBytes as { blobRef: string }).blobRef).toContain('submission-assets/sha256/');
+    expect((sub.assetBytes as { generation: string }).generation).toBeTruthy();
+    expect((sub.previewBytes as { generation: string }).generation).toBeTruthy();
+    const line = target.docs.get(`merchOrders/${orderId}/lines/${lineRows[0].id}`)!;
+    expect((line.design as { blobRef: string }).blobRef).toContain('merch-designs/sha256/');
+    expect((line.design as { generation: string }).generation).toBeTruthy();
+    const printSentinels = [...target.docs.entries()].filter(([p]) => p.startsWith('printKeys/'));
+    expect(printSentinels.some(([, d]) => d.orderId === orderId && d.lineId === String(lineRows[0].id))).toBe(true);
+    const userDoc = target.docs.get(`users/${owner.id}`)!;
+    expect(userDoc).toMatchObject({
+      checkpointNamedCount: 1, checkpointBytesUsed: 4, checkpointTideBytes: 3,
+    });
+    expect(target.docs.get(`users/${owner.id}/private/submissionRate`)?.timestamps).toEqual([recent]);
+    expect(target.docs.get(`users/${owner.id}/checkpoints/${cpId}`)).toMatchObject({
+      fromBeachId: beachId,
+    });
+    expect(target.docs.get(`users/${owner.id}/checkpoints/${cpId}`)?.fromBeach).toBeUndefined();
+    expect(Number(target.docs.get('meta/merchLineSeq')?.next)).toBeGreaterThan(Number(lineRows[0].id));
+    expect(Number(target.docs.get('meta/creatorPriceHistorySeq')?.next)).toBeGreaterThan(1);
+
+    const report = await verifyMigration(db, await target.scan(), { blobStore });
+    expect(report.mismatches).toEqual([]);
+    expect(report.ok).toBe(true);
+
+    // Drift: swapped asset/preview refs (multiset would pass), wrong
+    // generation, missing object, counter drift.
+    const drifted = await target.scan();
+    const dsub = drifted.get(`itemSubmissions/${subId}`)!;
+    const asset = dsub.assetBytes;
+    dsub.assetBytes = dsub.previewBytes;
+    dsub.previewBytes = asset;
+    drifted.get(`users/${owner.id}`)!.checkpointBytesUsed = 99;
+    const driftReport = await verifyMigration(db, drifted, { blobStore });
+    expect(driftReport.ok).toBe(false);
+    expect(driftReport.mismatches.some((m) => m.kind === 'blob-missing')).toBe(true);
+    expect(driftReport.mismatches.some((m) => m.kind === 'counter')).toBe(true);
+
+    const genDrift = await target.scan();
+    (genDrift.get(`itemSubmissions/${subId}`)!.assetBytes as { generation: string }).generation = '999';
+    const genReport = await verifyMigration(db, genDrift, { blobStore });
+    expect(genReport.ok).toBe(false);
+    expect(genReport.mismatches.some((m) => m.kind === 'blob-missing')).toBe(true);
+
+    blobStore.objects.clear();
+    const missingReport = await verifyMigration(db, await target.scan(), { blobStore });
+    expect(missingReport.ok).toBe(false);
+    expect(missingReport.mismatches.some((m) => m.detail.includes('absent from store'))).toBe(true);
+  });
+
+  it('cli args: --blob-bucket staging-only', () => {
+    expect(parseMigrateCliArgs([
+      '--write', '--project=beech-staging', '--database=fs-x',
+      '--blob-bucket=beech-staging-blobs',
+    ])).toMatchObject({ blobBucket: 'beech-staging-blobs' });
+    expect(() => parseMigrateCliArgs([
+      '--write', '--project=beech-staging', '--database=fs-x', '--blob-bucket=beech-prod-blobs',
+    ])).toThrow(/beech-staging buckets/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--blob-bucket=beech-staging-blobs']))
+      .toThrow(/no target flags/);
+  });
+});

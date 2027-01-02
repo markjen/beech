@@ -226,6 +226,20 @@ The single list of what's left to do, for the owner and for agents.
   Caveat: expiry caller wiring pending with shadow/cutover jobs —
   `expireRisingStars` has no tick caller yet, so recentStars does
   not self-maintain until that lands.
+- [x] **Firestore blob wave: GCS refs + checkpoint/copy shapes**
+  (2027-01-02): closed the 10 GCS-blob gaps (createSubmission/
+  applyReview/submissionFile, merch createOrder/ownBeaches/
+  printDesign, checkpoint/putCheckpoint/writeOnto/copyBeach) —
+  content-addressed blob refs with generations
+  (`server/src/store/blobStore.ts`, memory fake + GCS adapter),
+  sand in `sand/current` subdocs, checkpoint counters +
+  submission-rate window + meta legacy-id seqs maintained in-tx,
+  migrator upload (`--blob-bucket=beech-staging-*`) and verifier
+  per-doc attachment parity. Remaining 35: saga mechanism (6),
+  inventory-lot grant shape (17), search/counters/admin reads (12).
+  Caveats: no real GCS bucket yet (Terraform §11; adapter is
+  fake-fetch tested, no staging upload run), orphan-object sweep
+  still a cutover job, shadow blob/sand journaling still a gap.
 - [ ] **Shadow stream enablement** (mechanism + bounded writer
   participation landed dark, migration 62, `server/src/store/shadow.ts`):
   `SHADOW_STREAM` defaults off; gift/trade-in/credit-shop buy/star/

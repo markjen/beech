@@ -6,11 +6,13 @@
 // Real-Firestore behavior (contention, indexes, limits) is proven by
 // scripts/firestore-stage1-proof.mjs against the disposable staging
 // database, deliberately not in CI.
+import { deflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import type { FieldPath, Firestore } from '@google-cloud/firestore';
 import { createFirestoreStore, openFirestoreFromEnv } from '../src/store/firestore.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from '../src/store/stubs.js';
 import { NotImplementedError, StoreError } from '../src/store/types.js';
+import { GcsBlobStore, MemoryBlobStore, blobSha256, parseBlobRef } from '../src/store/blobStore.js';
 
 type Data = Record<string, unknown>;
 
@@ -2429,16 +2431,10 @@ describe('Firestore wave 9b final remainder', () => {
     expect(await store.beaches.copySource(fctx, { code: 'ZZZZZZ', userId: V })).toBeNull();
   });
 
-  it('writeOnto/copyBeach are tracked Firestore gaps; unlink closed', async () => {
-    const { store } = seededFinal();
-    for (const cmd of ['beaches.writeOnto', 'beaches.copyBeach']) {
-      expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).toContain(cmd);
+  it('writeOnto/copyBeach landed in the blob wave; unlink closed', async () => {
+    for (const cmd of ['beaches.writeOnto', 'beaches.copyBeach', 'beaches.unlinkNeighbor']) {
+      expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).not.toContain(cmd);
     }
-    expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).not.toContain('beaches.unlinkNeighbor');
-    await expect(store.beaches.copyBeach(fctx, {
-      userId: U, fromCode: 'EEEE55', version: 3, targetId: null, mode: 'strict',
-      newBeachId: B2, newBeachCode: 'GGGG77', checkpointId: 'cp-x', allowanceNow: fctx.now,
-    })).rejects.toBeInstanceOf(NotImplementedError);
   });
 });
 
@@ -2632,5 +2628,437 @@ describe('Firestore gaps wave: leaderboard/votes/link/allowance', () => {
     expect(await store.beaches.linkNeighbors(gctx, { a: 'b1', side: 'right', b: 'b2' })).toBe('already');
     expect((fake.docs.get('beaches/b1')?.neighbors as Data).right).toBeNull();
     expect((fake.docs.get('beaches/b2')?.neighbors as Data).left).toBeNull();
+  });
+});
+
+describe('Firestore blob wave: GCS refs, submissions, merch, checkpoints, copy', () => {
+  const bctx = { now: 1_700_000_000_000 };
+  const sandBlob = (items: { id: number; item: string }[] = [], fill = 0): Uint8Array => {
+    const n = 16;
+    const q = new Int16Array(n * n).fill(fill);
+    const sand = deflateSync(Buffer.from(q.buffer));
+    const objs = deflateSync(Buffer.from(JSON.stringify(
+      items.map((o) => ({ kind: 'rock', x: 5, y: 20, angle: 0, size: 0.3, variant: 1, ...o })),
+    )));
+    const out = new Uint8Array(12 + sand.length + objs.length);
+    out.set(Buffer.from('BCH2', 'latin1'), 0);
+    const dv = new DataView(out.buffer);
+    dv.setUint16(4, n, true);
+    dv.setUint16(6, n, true);
+    dv.setUint32(8, sand.length, true);
+    out.set(sand, 12);
+    out.set(objs, 12 + sand.length);
+    return out;
+  };
+
+  function seededBlobs() {
+    const fake = new FakeFirestore();
+    const blobStore = new MemoryBlobStore();
+    fake.docs.set('users/u1', {
+      name: 'Uma', neighborCode: 'AAAA11', beachCount: 1, inboxSeq: 0, unreadInboxCount: 0,
+    });
+    fake.docs.set('users/u2', {
+      name: 'Vic', neighborCode: 'BBBB22', beachCount: 1, inboxSeq: 0, unreadInboxCount: 0,
+    });
+    const beach = (id: string, owner: string, code: string, items: Record<string, number>, home = false) => {
+      fake.docs.set(`beaches/${id}`, {
+        name: owner === 'u1' ? 'Uma' : 'Vic', beach_name: `${id} beach`, owner_id: owner,
+        code, created_at: bctx.now, updated_at: bctx.now, location: 'bondi', version: 3,
+        epoch: 1, on_shore: true, saved: true, home, items, nx: 16, ny: 16,
+        neighbors: { left: null, right: null }, pier_attached: true, pier_site: true,
+        sections: 'deck', stars: 0,
+      });
+      fake.docs.set(`beachCodes/${code}`, { beachId: id });
+    };
+    beach('b1', 'u1', 'AAAA11', { lighthouse: 1 }, true);
+    beach('b2', 'u2', 'BBBB22', { lighthouse: 3 });
+    fake.docs.set('beaches/b1/sand/current', { sand: sandBlob([{ id: 1, item: 'lighthouse' }]) });
+    fake.docs.set('beaches/b2/sand/current', {
+      sand: sandBlob([
+        { id: 1, item: 'lighthouse' }, { id: 2, item: 'lighthouse' }, { id: 3, item: 'lighthouse' },
+      ]),
+    });
+    fake.docs.set('users/u1/inventory/lot1', {
+      itemId: 'lighthouse', quantity: 2, expiresAt: null, source: 'shop', acquiredAt: bctx.now,
+    });
+    fake.docs.set('users/u1/inventory/lot2', {
+      itemId: 'beach', quantity: 1, expiresAt: null, source: 'shop', acquiredAt: bctx.now,
+    });
+    const store = createFirestoreStore(fake as unknown as Firestore, undefined, { blobStore });
+    return { fake, blobStore, store };
+  }
+
+  const itemFields = {
+    name: 'Kite', slug: 'kite', description: '', behavior: 'float',
+    sizeMin: 1, sizeMax: 2, fixedSize: true, frequencyNote: '',
+  };
+  const submission = (id: string, userId = 'u1') => ({
+    id, userId, item: itemFields, priceCents: 500, frequency: 'common',
+    asset: {
+      format: 'glb', filename: 'kite.glb', mime: 'model/gltf-binary',
+      bytes: new Uint8Array([1, 2, 3, 4]), summary: { tris: 10 },
+    },
+    preview: { mime: 'image/png', bytes: new Uint8Array([9, 9]) },
+    termsVersion: 'v1',
+  });
+
+  it('blob store: content-addressed dedupe, generations, legacy ref parse, GCS adapter', async () => {
+    const mem = new MemoryBlobStore();
+    const a = await mem.put('submission-assets', new Uint8Array([1, 2, 3]));
+    const b = await mem.put('submission-assets', new Uint8Array([1, 2, 3]));
+    expect(a).toEqual(b);
+    expect(a.blobRef).toBe(`submission-assets/sha256/${blobSha256(new Uint8Array([1, 2, 3]))}`);
+    expect(a.generation).toBe('1');
+    expect((await mem.get(a))?.bytes).toEqual(new Uint8Array([1, 2, 3]));
+    await expect(mem.get({ ...a, generation: '99' })).rejects.toThrow(/generation/);
+    expect(parseBlobRef({
+      blobRef: `blobs/merch_lines/${a.blobSha256}`, blobSha256: a.blobSha256, bytes: 3,
+    }).blobRef).toBe(`merch-designs/sha256/${a.blobSha256}`);
+    expect(() => parseBlobRef({ blobRef: 'etc/passwd', blobSha256: a.blobSha256, bytes: 3 }))
+      .toThrow(/canonical/);
+
+    // GCS adapter over a fake fetch: create-only put, 412 dedupe via
+    // head, get with generation verification.
+    const calls: { method: string; url: string; headers: Record<string, string> }[] = [];
+    let exists = false;
+    const fakeFetch = async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET';
+      calls.push({ method, url, headers: init.headers as Record<string, string> });
+      if (method === 'PUT') {
+        if (exists) return new Response(null, { status: 412 });
+        exists = true;
+        return new Response(null, { status: 200, headers: { 'x-goog-generation': '1700000000000001' } });
+      }
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'x-goog-generation': '1700000000000001', 'content-length': '3',
+            'x-goog-meta-sha256': blobSha256(new Uint8Array([7, 7, 7])),
+          },
+        });
+      }
+      return new Response(new Uint8Array([7, 7, 7]), {
+        status: 200, headers: { 'x-goog-generation': '1700000000000001' },
+      });
+    };
+    const gcs = new GcsBlobStore('beech-staging-blobs', {
+      fetchImpl: fakeFetch as typeof fetch, tokenProvider: async () => 'tok',
+    });
+    const put1 = await gcs.put('merch-designs', new Uint8Array([7, 7, 7]));
+    const put2 = await gcs.put('merch-designs', new Uint8Array([7, 7, 7]));
+    expect(put1.generation).toBe('1700000000000001');
+    expect(put2.generation).toBe('1700000000000001');
+    expect(calls[0].headers['x-goog-if-generation-match']).toBe('0');
+    expect(calls[0].url).toContain('beech-staging-blobs/merch-designs/sha256/');
+    expect((await gcs.get(put1))?.bytes).toEqual(new Uint8Array([7, 7, 7]));
+    await expect(gcs.get({ ...put1, generation: '2' })).rejects.toThrow(/generation/);
+  });
+
+  it('createSubmission: refs + rate window; no-user/rate-limited/duplicate; submissionFile', async () => {
+    const { fake, blobStore, store } = seededBlobs();
+    expect(await store.catalog.createSubmission(bctx, submission('s1'))).toBe('created');
+    const doc = fake.docs.get('itemSubmissions/s1')!;
+    expect(doc).toMatchObject({
+      status: 'pending', submitterBeachCode: 'AAAA11', hasPreview: true, forSale: true,
+      assetSize: 4, salesCount: 0, productId: null,
+    });
+    expect(doc.assetBytes).toMatchObject({
+      blobRef: `submission-assets/sha256/${blobSha256(new Uint8Array([1, 2, 3, 4]))}`,
+      bytes: 4, generation: '1',
+    });
+    expect(fake.docs.get('users/u1/private/submissionRate')?.timestamps).toEqual([bctx.now]);
+    await expect(store.catalog.createSubmission(bctx, submission('s1')))
+      .rejects.toBeInstanceOf(StoreError);
+    expect(await store.catalog.createSubmission(bctx, submission('s2', 'ghost'))).toBe('no-user');
+    expect(fake.docs.has('itemSubmissions/s2')).toBe(false);
+
+    const original = await store.admin.submissionFile(bctx, { id: 's1', file: 'original' });
+    expect(original?.filename).toBe('kite.glb');
+    expect(new Uint8Array(original?.bytes as Uint8Array)).toEqual(new Uint8Array([1, 2, 3, 4]));
+    const preview = await store.admin.submissionFile(bctx, { id: 's1', file: 'preview' });
+    expect(preview?.filename).toBe('preview.png');
+    const replacement = await store.admin.submissionFile(bctx, { id: 's1', file: 'replacement' });
+    expect(replacement).toEqual({ filename: null, bytes: null });
+    expect(await store.admin.submissionFile(bctx, { id: 'nope', file: 'original' })).toBeNull();
+    expect(blobStore.objects.size).toBe(2);
+
+    // Rate limit: 10 stamps inside the window refuse the 11th.
+    fake.docs.set('users/u1/private/submissionRate', {
+      timestamps: Array.from({ length: 10 }, (_, i) => bctx.now - i * 1000),
+    });
+    expect(await store.catalog.createSubmission(bctx, submission('s3'))).toBe('rate-limited');
+    expect(fake.docs.has('itemSubmissions/s3')).toBe(false);
+  });
+
+  it('applyReview: approved + replacement + sentinel + price history; product-taken; rejected', async () => {
+    const { fake, store } = seededBlobs();
+    await store.catalog.createSubmission(bctx, submission('s1'));
+    await store.catalog.createSubmission(bctx, submission('s2'));
+    const approved = {
+      status: 'approved' as const, item: itemFields, priceCents: 600, forSale: true,
+      frequency: 'common', productId: 'prod-kite', itemId: 'kite',
+      replacement: { filename: 'kite2.glb', bytes: new Uint8Array([5, 5, 5]) },
+    };
+    // Ambient composition: submissionLink read precedes applyReview.
+    await store.transact(async (uow) => {
+      expect(await uow.catalog.submissionLink(bctx, { id: 's1' }))
+        .toEqual({ product_id: null, item_id: null });
+      expect(await uow.catalog.applyReview(bctx, {
+        id: 's1', actor: 'admin@x', adminNote: 'ok', decision: approved,
+      })).toBe('applied');
+    });
+    const doc = fake.docs.get('itemSubmissions/s1')!;
+    expect(doc).toMatchObject({
+      status: 'approved', productId: 'prod-kite', itemId: 'kite',
+      replacementFilename: 'kite2.glb', reviewedBy: 'admin@x',
+    });
+    expect((doc.replacementBytes as { blobRef: string }).blobRef)
+      .toContain('submission-assets/sha256/');
+    expect(fake.docs.get('submissionProductIds/prod-kite')).toEqual({ owner: 's1' });
+    const history = [...fake.docs.entries()].filter(([p]) => p.includes('/priceHistory/'));
+    expect(history).toHaveLength(1);
+    expect(history[0][1]).toMatchObject({ priceCents: 600, legacyId: 1 });
+    expect(await store.catalog.priceAt(bctx, { submissionId: 's1', purchasedAt: bctx.now })).toBe(600);
+    const file = await store.admin.submissionFile(bctx, { id: 's1', file: 'replacement' });
+    expect(new Uint8Array(file?.bytes as Uint8Array)).toEqual(new Uint8Array([5, 5, 5]));
+
+    // Same product for another submission: product-taken, no writes.
+    expect(await store.catalog.applyReview(bctx, {
+      id: 's2', actor: 'admin@x', adminNote: '', decision: { ...approved, replacement: null },
+    })).toBe('product-taken');
+    expect(fake.docs.get('itemSubmissions/s2')?.status).toBe('pending');
+
+    // Rejecting the linked submission appends a null-price revision.
+    expect(await store.catalog.applyReview(bctx, {
+      id: 's1', actor: 'admin@x', adminNote: 'no',
+      decision: { status: 'rejected', hadProduct: true },
+    })).toBe('applied');
+    expect(fake.docs.get('itemSubmissions/s1')?.status).toBe('rejected');
+    expect(await store.catalog.priceAt(bctx, { submissionId: 's1', purchasedAt: bctx.now })).toBe(0);
+    const history2 = [...fake.docs.entries()].filter(([p]) => p.includes('/priceHistory/'));
+    expect(history2).toHaveLength(2);
+  });
+
+  it('merch: ownBeaches, createOrder snapshot + sentinels, printDesign, beach-not-yours', async () => {
+    const { fake, store } = seededBlobs();
+    const own = await store.merch.ownBeaches(bctx, { userId: 'u1' });
+    expect(own).toHaveLength(1);
+    expect(own[0]).toMatchObject({ id: 'b1', name: 'b1 beach', pier: true, sections: 'deck' });
+    expect(new Uint8Array(own[0].sand as Uint8Array)).toEqual(
+      new Uint8Array(fake.docs.get('beaches/b1/sand/current')!.sand as Uint8Array),
+    );
+
+    const order = {
+      id: 'o1', userId: 'u1', stripeSession: 'cs_1', subtotalCents: 2000,
+      shippingCents: 500, email: 'u@x',
+      lines: [
+        {
+          product: 'tee', label: 'Tee', choice: { size: 'M' }, parts: null,
+          quantity: 1, unitCents: 2000, beachId: 'b1', printKey: 'pk-1',
+        },
+        {
+          product: 'mug', label: 'Mug', choice: {}, parts: null,
+          quantity: 2, unitCents: 0 + 100, beachId: null, printKey: null,
+        },
+      ],
+    };
+    expect(await store.merch.createOrder(bctx, order)).toBe('created');
+    expect(fake.docs.get('merchOrders/o1')).toMatchObject({
+      status: 'open', paidAt: null, paymentIntent: null, claim: null,
+    });
+    const lines = await store.merch.orderLines(bctx, { orderId: 'o1' });
+    expect(lines.map((l) => l.id)).toEqual(['1', '2']);
+    expect(lines[0]).toMatchObject({ beach_name: 'b1 beach', print_key: 'pk-1' });
+    const lineDoc = fake.docs.get('merchOrders/o1/lines/1')!;
+    expect((lineDoc.design as { blobRef: string }).blobRef).toContain('merch-designs/sha256/');
+    expect(fake.docs.get('meta/merchLineSeq')).toEqual({ next: 3 });
+    const print = await store.merch.printDesign(bctx, { printKey: 'pk-1' });
+    expect(print?.product).toBe('tee');
+    expect(new Uint8Array(print?.design as Uint8Array)).toEqual(
+      new Uint8Array(fake.docs.get('beaches/b1/sand/current')!.sand as Uint8Array),
+    );
+    expect(await store.merch.printDesign(bctx, { printKey: 'nope' })).toBeNull();
+    await expect(store.merch.createOrder(bctx, { ...order, id: 'o2' }))
+      .rejects.toBeInstanceOf(StoreError);
+
+    // Someone else's beach: whole order refused, nothing written.
+    expect(await store.merch.createOrder(bctx, {
+      ...order, id: 'o3', stripeSession: 'cs_3',
+      lines: [{ ...order.lines[0], beachId: 'b2', printKey: 'pk-3' }],
+    })).toBe('beach-not-yours');
+    expect(fake.docs.has('merchOrders/o3')).toBe(false);
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('merchOrders/o3'))).toHaveLength(0);
+  });
+
+  it('checkpoints: put named/auto/snapshot/copy/import, counters, read, delete, limits', async () => {
+    const { fake, store } = seededBlobs();
+    const named = await store.beaches.putCheckpoint(bctx, {
+      source: 'beach', id: 'cp1', userId: 'u1', beachId: 'b1', name: 'Named',
+      auto: false, allowanceNow: bctx.now,
+    });
+    expect(named).toEqual({ status: 'stored', id: 'cp1' });
+    const sandLen = (fake.docs.get('beaches/b1/sand/current')!.sand as Uint8Array).byteLength;
+    expect(fake.docs.get('users/u1')).toMatchObject({
+      checkpointNamedCount: 1, checkpointBytesUsed: sandLen, checkpointTideBytes: 0,
+    });
+    const read = await store.beaches.checkpoint(bctx, { userId: 'u1', id: 'cp1' });
+    expect(read).toMatchObject({ name: 'Named', kind: 'named', fromBeach: { id: 'b1', name: 'b1 beach' } });
+    expect(read?.sand.byteLength).toBe(sandLen);
+    expect(await store.beaches.checkpoint(bctx, { userId: 'u2', id: 'cp1' })).toBeNull();
+    expect(await store.beaches.checkpointUse(bctx, { userId: 'u1' }))
+      .toEqual({ named: 1, bytes: sandLen });
+
+    // Auto slot replaces in place; counters move by delta only.
+    expect(await store.beaches.putCheckpoint(bctx, {
+      source: 'beach', id: 'cp-auto', userId: 'u1', beachId: 'b1', name: 'Auto',
+      auto: true, allowanceNow: bctx.now,
+    })).toEqual({ status: 'stored', id: 'cp-auto' });
+    expect(fake.docs.get('checkpointSlots/b1_auto')).toMatchObject({
+      owner: 'cp-auto', ownerId: 'u1', createdAt: bctx.now,
+    });
+    expect(await store.beaches.putCheckpoint(bctx, {
+      source: 'auto-snapshot', id: 'cp-auto2', userId: 'u1', beachId: 'b1', name: 'Snap',
+    })).toEqual({ status: 'stored', id: 'cp-auto2' });
+    expect(fake.docs.has('users/u1/checkpoints/cp-auto')).toBe(false);
+    expect(fake.docs.has('users/u1/checkpoints/cp-auto/sand/current')).toBe(false);
+    expect(fake.docs.get('users/u1')?.checkpointBytesUsed).toBe(sandLen * 2);
+
+    const copySand = sandBlob([], 7);
+    expect(await store.beaches.putCheckpoint(bctx, {
+      source: 'copy', id: 'cp-copy', userId: 'u1', name: 'Copy', fromName: 'Elsewhere',
+      location: null, nx: 16, ny: 16, sand: copySand, items: {}, objects: 0,
+      allowanceNow: bctx.now,
+    })).toEqual({ status: 'stored', id: 'cp-copy' });
+    expect(await store.beaches.putCheckpoint(bctx, {
+      source: 'import', id: 'cp-imp', userId: 'u1', name: 'Imp', location: '',
+      nx: 16, ny: 16, sand: copySand, items: {}, objects: 0, allowanceNow: bctx.now,
+    })).toEqual({ status: 'stored', id: 'cp-imp' });
+    expect(fake.docs.get('users/u1/checkpoints/cp-imp')).toMatchObject({
+      source: 'import', fromName: '', location: null,
+    });
+    expect(fake.docs.get('users/u1')?.checkpointNamedCount).toBe(3);
+
+    await store.beaches.deleteCheckpoint(bctx, { userId: 'u1', id: 'cp-copy' });
+    expect(fake.docs.has('users/u1/checkpoints/cp-copy')).toBe(false);
+    expect(fake.docs.has('users/u1/checkpoints/cp-copy/sand/current')).toBe(false);
+    expect(fake.docs.get('users/u1')?.checkpointNamedCount).toBe(2);
+
+    // Limits: named cap from allowance (2 beaches -> 10), bytes cap.
+    fake.docs.set('users/u1', {
+      ...fake.docs.get('users/u1'), checkpointNamedCount: 10,
+    });
+    expect(await store.beaches.putCheckpoint(bctx, {
+      source: 'copy', id: 'cp-x', userId: 'u1', name: 'X', fromName: '', location: null,
+      nx: 16, ny: 16, sand: copySand, items: {}, objects: 0, allowanceNow: bctx.now,
+    })).toEqual({ status: 'full-count', limit: 10 });
+    fake.docs.set('users/u1', {
+      ...fake.docs.get('users/u1'),
+      checkpointNamedCount: 0, checkpointBytesUsed: 16 * 1024 * 1024,
+    });
+    expect(await store.beaches.putCheckpoint(bctx, {
+      source: 'copy', id: 'cp-y', userId: 'u1', name: 'Y', fromName: '', location: null,
+      nx: 16, ny: 16, sand: copySand, items: {}, objects: 0, allowanceNow: bctx.now,
+    })).toEqual({ status: 'full-bytes' });
+    expect(await store.beaches.putCheckpoint(bctx, {
+      source: 'beach', id: 'cp-z', userId: 'u1', beachId: 'gone', name: 'Z',
+      auto: false, allowanceNow: bctx.now,
+    })).toEqual({ status: 'no-sand' });
+  });
+
+  it('writeOnto: auto undo + epoch/version + copied provenance; missing target throws', async () => {
+    const { fake, store } = seededBlobs();
+    const incoming = sandBlob([], 3);
+    const done = await store.beaches.writeOnto(bctx, {
+      targetId: 'b1', checkpointId: 'cp-undo', bytes: incoming, nx: 16, ny: 16,
+      placed: {}, beforeName: 'Before restore',
+      copied: { from: 'b2', code: 'BBBB22', version: 3 },
+    });
+    expect(done).toEqual({ version: 4, epoch: 2, updatedAt: bctx.now, undo: 'cp-undo' });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({
+      version: 4, epoch: 2, copied_from: 'b2', copied_from_code: 'BBBB22', copied_version: 3,
+    });
+    const undo = await store.beaches.checkpoint(bctx, { userId: 'u1', id: 'cp-undo' });
+    expect(undo?.items).toEqual({ lighthouse: 1 });
+    expect((fake.docs.get('beaches/b1/sand/current') as { blobSha256: string }).blobSha256)
+      .toBe(blobSha256(incoming));
+    await expect(store.beaches.writeOnto(bctx, {
+      targetId: 'gone', checkpointId: 'cp-2', bytes: incoming, nx: 16, ny: 16,
+      placed: {}, beforeName: 'x',
+    })).rejects.toBeInstanceOf(StoreError);
+    expect(fake.docs.has('beaches/gone')).toBe(false);
+  });
+
+  it('copyBeach: existing target + first-copy inbox, new beach, short strict/drop, refusals', async () => {
+    const { fake, store } = seededBlobs();
+    // Source needs 3 lighthouses; u1 owns 2, 1 placed on b1 (elsewhere
+    // for a new beach) — strict short, and no new beach is created.
+    const short = await store.beaches.copyBeach(bctx, {
+      userId: 'u1', fromCode: 'BBBB22', version: 3, targetId: null, mode: 'strict',
+      newBeachId: 'b-new', newBeachCode: 'CCCC33', checkpointId: 'cp-c',
+      allowanceNow: bctx.now,
+    });
+    expect(short.status).toBe('short');
+    expect(fake.docs.has('beaches/b-new')).toBe(false);
+    expect(fake.docs.has('beachCodes/CCCC33')).toBe(false);
+
+    const dropped = await store.beaches.copyBeach(bctx, {
+      userId: 'u1', fromCode: 'BBBB22', version: 3, targetId: null, mode: 'drop-missing',
+      newBeachId: 'b-new', newBeachCode: 'CCCC33', checkpointId: 'cp-c',
+      allowanceNow: bctx.now,
+    });
+    expect(dropped).toMatchObject({
+      status: 'copied', beach: 'b-new', code: 'CCCC33', version: 1, dropped: 2, own: false,
+    });
+    expect(fake.docs.get('beaches/b-new')).toMatchObject({
+      owner_id: 'u1', saved: true, copied_from: 'b2', items: { lighthouse: 1 },
+    });
+    expect(fake.docs.get('users/u1')?.beachCount).toBe(2);
+    expect(fake.docs.has('beaches/b2/copies/u1')).toBe(true);
+    const inbox = [...fake.docs.entries()].filter(([p]) => p.startsWith('users/u2/inbox/'));
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0][1]).toMatchObject({ kind: 'copied', actorId: 'u1', beachId: 'b2' });
+    expect(fake.docs.get('users/u2')?.unreadInboxCount).toBe(1);
+
+    // Second copy onto existing b1: no second inbox; auto undo lands.
+    fake.docs.set('users/u1/inventory/lot1', {
+      itemId: 'lighthouse', quantity: 10, expiresAt: null, source: 'shop', acquiredAt: bctx.now,
+    });
+    const onto = await store.beaches.copyBeach(bctx, {
+      userId: 'u1', fromCode: 'BBBB22', version: 3, targetId: 'b1', mode: 'strict',
+      newBeachId: 'b-x', newBeachCode: 'DDDD44', checkpointId: 'cp-c2',
+      allowanceNow: bctx.now,
+    });
+    expect(onto).toMatchObject({ status: 'copied', beach: 'b1', version: 4, undo: 'cp-c2' });
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('users/u2/inbox/'))).toHaveLength(1);
+    expect(fake.docs.get('checkpointSlots/b1_auto')).toMatchObject({ owner: 'cp-c2' });
+
+    expect(await store.beaches.copyBeach(bctx, {
+      userId: 'u1', fromCode: 'ZZZZZZ', version: 3, targetId: 'b1', mode: 'strict',
+      newBeachId: 'b-x', newBeachCode: 'DDDD44', checkpointId: 'cp-c3',
+      allowanceNow: bctx.now,
+    })).toEqual({ status: 'no-source' });
+    expect(await store.beaches.copyBeach(bctx, {
+      userId: 'u1', fromCode: 'BBBB22', version: 99, targetId: 'b1', mode: 'strict',
+      newBeachId: 'b-x', newBeachCode: 'DDDD44', checkpointId: 'cp-c3',
+      allowanceNow: bctx.now,
+    })).toEqual({ status: 'changed', version: 3 });
+    expect(await store.beaches.copyBeach(bctx, {
+      userId: 'u2', fromCode: 'BBBB22', version: 3, targetId: 'b2', mode: 'strict',
+      newBeachId: 'b-x', newBeachCode: 'DDDD44', checkpointId: 'cp-c3',
+      allowanceNow: bctx.now,
+    })).toEqual({ status: 'same' });
+  });
+
+  it('blob wave closes its 10 gaps; 35 remain', () => {
+    for (const cmd of [
+      'catalog.createSubmission', 'catalog.applyReview', 'merch.createOrder',
+      'merch.ownBeaches', 'merch.printDesign', 'admin.submissionFile',
+      'beaches.checkpoint', 'beaches.putCheckpoint', 'beaches.writeOnto',
+      'beaches.copyBeach',
+    ]) {
+      expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).not.toContain(cmd);
+    }
+    expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).toHaveLength(35);
   });
 });

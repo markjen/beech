@@ -68,8 +68,8 @@
 //   `id`, salesCount/totalCreditEarnedCents creator counters (§4.4 —
 //   maintained by royalty award/reverse, whose Firestore form is still
 //   tracked), approvedItem/assetSummary objects, hasPreview; asset/
-//   preview/replacement bytes are GCS blobs, never on the doc (registry
-//   blobColumns), which is why create/applyReview wait (stubs.ts).
+//   preview/replacement bytes are content-addressed GCS blobs, the doc
+//   carries BlobRefs (blob wave, firestoreBlobs.ts header).
 //   submissionProductIds/{productId} -> { owner: submissionId } sentinel
 //   is the offer lookup (product uniqueness is a doc ID); offers reads
 //   scan the sentinel collection (bounded by linked products) and
@@ -257,7 +257,11 @@
 // - Wave 9b final remainder (firestoreFinal.ts header has the full
 //   shapes): neighborRequests docs, pier/current + pier_attached,
 //   away events aggregate, code sentinel rotation, dev grant lots.
-//   writeOnto/copyBeach wait in stubs.ts.
+// - Blob wave (firestoreBlobs.ts header has the full shapes):
+//   content-addressed GCS BlobRefs for submission/merch bytes, sand in
+//   sand/current { sand, blobSha256, bytes }, checkpoint counters on
+//   the user doc, submissionRate window doc, meta legacy-id seqs.
+//   writeOnto/copyBeach/checkpoint/putCheckpoint landed there.
 // - Wave 9a gameplay part 1 (firestoreGameplay.ts header has the
 //   full shapes): checkpoint metadata + checkpointSlots sentinel
 //   { owner, ownerId, createdAt }, castleDesigns/{hash(name)},
@@ -293,6 +297,8 @@ import { firestorePets } from './firestorePets.js';
 import { firestoreGameplay } from './firestoreGameplay.js';
 import { firestoreFinal } from './firestoreFinal.js';
 import { firestorePush } from './firestorePush.js';
+import { firestoreBlobs } from './firestoreBlobs.js';
+import { blobSha256, type BlobStore } from './blobStore.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
 import { SECTION_ROWS } from '../sections.js';
@@ -319,7 +325,9 @@ function mapAborted(e: unknown, what: string): unknown {
   return e;
 }
 
-export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): BeechStore {
+export function createFirestoreStore(
+  db: Firestore, ambientTx?: Transaction, opts: { blobStore?: BlobStore } = {},
+): BeechStore {
   const userRef = (userId: string): DocumentReference => db.collection('users').doc(userId);
 
   const get = async (ref: DocumentReference) => (ambientTx ? ambientTx.get(ref) : ref.get());
@@ -497,6 +505,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     actorId: string | null;
     blocked: Set<string>;
     now: number;
+    /** Extra fields for the recipient user doc, merged into the same
+        update (one write to the doc per tx). */
+    userPatch?: Doc;
   }): { seq: number; apply: (tx: Transaction) => void } => {
     const seq = Number(a.userData.inboxSeq ?? 0) + 1;
     const wasVisibleUnread =
@@ -508,7 +519,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     return {
       seq,
       apply: (tx) => {
-        tx.update(userRef(a.userId), { inboxSeq: seq, unreadInboxCount: unread });
+        tx.update(userRef(a.userId), { inboxSeq: seq, unreadInboxCount: unread, ...(a.userPatch ?? {}) });
         tx.set(a.ref, {
           payload: {},
           ...(a.existing ?? {}),
@@ -729,6 +740,13 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
 
   // --- save/editor + inventory helpers (wave 5) ---
   const sandRef = (beachId: string) => beachRef(beachId).collection('sand').doc('current');
+  /** sand/current doc: bytes + hash/size so the migrator/verifier
+      blob reconciliation sees runtime writes too (plan §4.5). */
+  const sandDoc = (bytes: Uint8Array): Doc => ({
+    sand: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    blobSha256: blobSha256(bytes),
+    bytes: bytes.byteLength,
+  });
   const leaseRef = (beachId: string) => beachRef(beachId).collection('lease').doc('sim');
   const editSessionRef = (userId: string) => userRef(userId).collection('private').doc('editSession');
   const inventoryCol = (userId: string) => userRef(userId).collection('inventory');
@@ -877,6 +895,11 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
   };
 
   const gameplay = firestoreGameplay(db, { runTx, get, queryGet, userRef, beachRef, validId, sha256, ambientTx });
+  const blobs = firestoreBlobs(db, {
+    blobStore: opts.blobStore, ambientTx, runTx, get, userRef, beachRef,
+    validId, sha256, sandBytes, ownerBeachesTx, lotsOf, liveLots, ownedCountsOf,
+    itemsElsewhereOf, blockedSet, planInboxWrite, stretchKeyOf,
+  });
   const final = firestoreFinal(db, {
     runTx, get, queryGet, userRef, beachRef, validId, sha256, beachRow,
     planInboxWrite, blockedSet, inboxCol, ownerBeachesTx, lotsOf, pierCountsOf,
@@ -1238,6 +1261,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       ...stubArea('beaches', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       ...gameplay.beaches,
       ...final.beaches,
+      ...blobs.beaches,
       // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads
       // in ONE read-only transaction (or the ambient tx), so a rename/
       // re-code between the reads cannot pair a stale sentinel with a
@@ -1658,9 +1682,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             publicEligible: Boolean(d.on_shore),
             stretchEndEligible: Boolean(d.on_shore) && !neighbors.right,
           });
-          tx.set(sandRef(a.beachId), {
-            sand: Buffer.from(a.sand.buffer, a.sand.byteOffset, a.sand.byteLength),
-          });
+          tx.set(sandRef(a.beachId), sandDoc(a.sand));
           return { status: 'saved' as const, version, epoch: Number(d.epoch ?? 0) };
         });
       },
@@ -1819,6 +1841,29 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             : null;
           const foldRef = inboxCol(cp.ownerId).doc(foldId('tide', a.beachId, a.day));
           const [fold, blocked] = await Promise.all([tx.get(foldRef), blockedSet(cp.ownerId, tx)]);
+          // Checkpoint counters (§4.4): tide bytes move on the owner
+          // doc with the checkpoint write; absent counters derive by
+          // scanning the checkpoints collection in the read phase.
+          const ownerData = (owner.data() ?? {}) as Doc;
+          let cpCounters: { named: number; bytes: number; tideBytes: number } | null = null;
+          if (typeof ownerData.checkpointNamedCount === 'number' &&
+              typeof ownerData.checkpointBytesUsed === 'number' &&
+              typeof ownerData.checkpointTideBytes === 'number') {
+            cpCounters = {
+              named: ownerData.checkpointNamedCount,
+              bytes: ownerData.checkpointBytesUsed,
+              tideBytes: ownerData.checkpointTideBytes,
+            };
+          } else if (owner.exists) {
+            const all = await tx.get(userRef(cp.ownerId).collection('checkpoints'));
+            cpCounters = { named: 0, bytes: 0, tideBytes: 0 };
+            for (const doc of all.docs) {
+              const v = doc.data() as Doc;
+              if (v.kind === 'named') cpCounters.named++;
+              if (v.kind === 'tide') cpCounters.tideBytes += Number(v.bytes ?? 0);
+              else cpCounters.bytes += Number(v.bytes ?? 0);
+            }
+          }
           const keepCheckpoint =
             a.keepBefore &&
             !(existingCp?.exists && Number((existingCp.data() as Doc).createdAt ?? 0) > a.ownerSeenAt);
@@ -1828,22 +1873,18 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             nx: a.nx, ny: a.ny, items: a.items, version,
             epoch: Number(d.epoch ?? 0) + 1, simulated_until: a.until,
           });
-          tx.set(sandRef(a.beachId), {
-            sand: Buffer.from(a.sand.buffer, a.sand.byteOffset, a.sand.byteLength),
-          });
+          tx.set(sandRef(a.beachId), sandDoc(a.sand));
           if (keepCheckpoint) {
             const cpRef = userRef(cp.ownerId).collection('checkpoints').doc(cp.id);
             tx.set(cpRef, {
-              name: cp.name, kind: 'tide', source: 'beach',
-              fromBeach: a.beachId, fromName: cp.beachName, location: cp.location,
+              id: cp.id, name: cp.name, kind: 'tide', source: 'beach',
+              fromBeachId: a.beachId, fromName: cp.beachName, location: cp.location,
               nx: cp.nx, ny: cp.ny, bytes: cp.sand.byteLength,
               items: cp.items, objects: cp.objects, createdAt: a.until,
               originBeachId: a.beachId,
             });
-            tx.set(cpRef.collection('sand').doc('current'), {
-              sand: Buffer.from(cp.sand.buffer, cp.sand.byteOffset, cp.sand.byteLength),
-            });
-            tx.set(slotRef, { owner: cp.id });
+            tx.set(cpRef.collection('sand').doc('current'), sandDoc(cp.sand));
+            tx.set(slotRef, { owner: cp.id, ownerId: cp.ownerId, createdAt: a.until });
             // Delete the superseded checkpoint doc + sand in the same
             // tx (PG updates its single tide row in place; leaving the
             // old doc orphans a "Before the tide" + sand bytes per
@@ -1881,6 +1922,15 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             actorId: null,
             blocked,
             now: a.until,
+            userPatch: keepCheckpoint && cpCounters
+              ? {
+                  checkpointNamedCount: cpCounters.named,
+                  checkpointBytesUsed: cpCounters.bytes,
+                  checkpointTideBytes: cpCounters.tideBytes +
+                    cp.sand.byteLength -
+                    (existingCp?.exists ? Number((existingCp.data() as Doc).bytes ?? 0) : 0),
+                }
+              : undefined,
           }).apply(tx);
           for (const doc of expired.docs) tx.delete(doc.ref);
           return { version, pruned: expired.docs.length };
@@ -2196,6 +2246,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } as BeechStore['money'],
     merch: {
       ...stubArea('merch', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...blobs.merch,
       // Shore token -> item-submission session -> account session ->
       // user, both unexpired; a dangling link reads as null (PG JOIN).
       shoreUser: async (ctx: CommandContext, { tokenHash }: Parameters<BeechStore['merch']['shoreUser']>[1]) => {
@@ -2630,6 +2681,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     catalog: {
       ...stubArea('catalog', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       ...gameplay.catalog,
+      ...blobs.catalog,
       listComments: async (_ctx: CommandContext, { itemId }: { itemId: string }) => {
         if (!validId(itemId)) return [];
         // PG's JOIN drops deleted-author comments before LIMIT 100, so
@@ -3067,6 +3119,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } as unknown as BeechStore['readModels'],
     admin: {
       ...stubArea('admin', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...blobs.admin,
       // Append log. Non-ambient there is no tx (a plain set); ambient
       // callback re-runs are safe because uncommitted writes are
       // discarded, so only the final attempt's line lands.
@@ -3519,7 +3572,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     transact: async <T>(fn: (uow: UnitOfWork) => Promise<T>): Promise<T> => {
       if (ambientTx) return fn(store);
       try {
-        return await db.runTransaction((tx) => fn(createFirestoreStore(db, tx)));
+        return await db.runTransaction((tx) => fn(createFirestoreStore(db, tx, opts)));
       } catch (e) {
         throw mapAborted(e, 'transact');
       }

@@ -637,15 +637,13 @@ export interface Beaches {
       from-beach name point-gets. */
   checkpoints(ctx: CommandContext, a: { userId: UserId }): Promise<CheckpointSummary[]>;
   /** One of my checkpoints with its sand bytes, or null (not mine /
-      no such id — the handler 404s either way). 0 writes. The
-      Firestore form waits on the sand-blob shape (registry
-      blobColumns: checkpoints sand belongs in GCS beside the
-      metadata doc + sand subdoc the tide slot already uses). */
+      no such id — the handler 404s either way). 0 writes. Firestore:
+      metadata + sand/current subdoc in one snapshot (blob wave). */
   checkpoint(ctx: CommandContext, a: { userId: UserId; id: string }): Promise<(CheckpointSummary & { sand: Uint8Array }) | null>;
   /** Named count + non-tide bytes toward the checkpoint limits
-      (docs/CHECKPOINTS.md). 0 writes. Firestore sums the metadata
-      docs (allowance-bounded); a maintained counter can replace the
-      scan when putCheckpoint's Firestore form lands. */
+      (docs/CHECKPOINTS.md). 0 writes. Firestore reads the
+      tx-maintained checkpoint counters (blob wave), scanning the
+      metadata docs only when they are unstamped (unmigrated). */
   checkpointUse(ctx: CommandContext, a: { userId: UserId }): Promise<{ named: number; bytes: number }>;
   /** Store a checkpoint under the player lock, room check and write
       together (Checkpoints.tla): from-beach (named, or the beach's
@@ -656,9 +654,8 @@ export interface Beaches {
       the caller's Date.now() reading the allowance helper used
       (item-expiry clock, distinct from ctx.now in tests). The command
       inspects from-beach/auto sand itself, as today. Write-set
-      bound: 1 checkpoint (+ checkpointSlots sentinel on
-      Firestore). Firestore form waits on the sand-blob shape and
-      the byte-accounting counter (stubs.ts). */
+      bound: 1 checkpoint (+ sand subdoc, checkpointSlots sentinel,
+      and checkpoint counters on Firestore, blob wave). */
   putCheckpoint(ctx: CommandContext, a: PutCheckpointArgs): Promise<PutCheckpointResult>;
   /** Rename one of my checkpoints (caller resolved ownership via
       beaches.checkpoint first, so 404 precedes name validation, as
@@ -667,7 +664,7 @@ export interface Beaches {
   renameCheckpoint(ctx: CommandContext, a: { userId: UserId; id: string; name: string }): Promise<void>;
   /** Delete a checkpoint by id (caller resolved ownership first,
       as renameCheckpoint). Write-set bound: <=1 checkpoint
-      (+ its sand blob/slot sentinel on Firestore). */
+      (+ sand subdoc/slot sentinel/counters on Firestore). */
   deleteCheckpoint(ctx: CommandContext, a: { userId: UserId; id: string }): Promise<void>;
   /** When the beach's auto checkpoint was last written, or null
       (the daily auto-save clock). 0 writes; Firestore reads the
@@ -775,9 +772,9 @@ export interface Beaches {
       sand becomes the auto "Before ..." checkpoint (skipped when
       unsaved/unreadable-uncounted, as today), epoch bumps so other
       devices reload. Caller validated the incoming blob and the bag
-      fit; checkpointId is caller-minted. Firestore form waits on
-      the sand-blob + auto-checkpoint slot shape with putCheckpoint
-      (stubs.ts). Write-set bound: 1 beach + <=1 auto checkpoint. */
+      fit; checkpointId is caller-minted. Firestore: sand/current +
+      auto-checkpoint slot + counters in the ambient tx (blob wave).
+      Write-set bound: 1 beach + <=1 auto checkpoint. */
   writeOnto(ctx: CommandContext, a: {
     targetId: BeachId; checkpointId: string; bytes: Uint8Array;
     nx: number; ny: number; placed: Record<string, number>;
@@ -792,8 +789,9 @@ export interface Beaches {
       target, and minted newBeachId/newBeachCode/checkpointId.
       'short' in strict mode may have created the new beach: the
       caller must throw inside the composition so it rolls back, as
-      today. allowanceNow is the allowance helper's Date.now()
-      reading. Firestore form waits with writeOnto (stubs.ts).
+      today (Firestore decides short before writes and creates
+      nothing). allowanceNow is the allowance helper's Date.now()
+      reading. Firestore form landed in the blob wave.
       Write-set bound: <=1 beach + writeOnto + <=1 copy row +
       <=1 inbox. */
   copyBeach(ctx: CommandContext, a: {
@@ -1184,13 +1182,13 @@ export interface MerchStore {
       privacy-authoritative, PG-served until cutover. */
   shoreUser(ctx: CommandContext, a: { tokenHash: string }): Promise<{ id: UserId; name: string } | null>;
   /** My saved beaches, home first, with sand for print previews.
-      0 writes. Firestore form waits on sand blobs in GCS (stubs.ts). */
+      0 writes. Firestore: owner beaches + sand/current subdocs. */
   ownBeaches(ctx: CommandContext, a: { userId: UserId }): Promise<MerchOwnBeach[]>;
   /** Checkout, one transaction: the order, its lines, and each beach
       print's snapshot read from a beach the shopper still owns.
       'beach-not-yours' rolls the whole order back. Write-set bound:
-      1 order + 1 line per cart line. Firestore form waits on the
-      design snapshot blob in GCS (registry blobColumns, stubs.ts). */
+      1 order + 1 line per cart line (+ Firestore sentinels; design
+      snapshots are content-addressed GCS refs, blob wave). */
   createOrder(ctx: CommandContext, a: { id: string; userId: UserId | null; stripeSession: string; lines: MerchCheckoutLine[]; subtotalCents: number; shippingCents: number; email: string | null }): Promise<'created' | 'beach-not-yours'>;
   /** Stripe Completed, one conditional update: open/expired -> paid.
       True only for the handler that got the row — it kicks the send
@@ -1210,7 +1208,7 @@ export interface MerchStore {
   /** One order + its lines in line order (the order page). 0 writes. */
   order(ctx: CommandContext, a: { orderId: string }): Promise<{ order: MerchOrderRow; lines: MerchLineRow[] } | null>;
   /** The print snapshot behind a print key, or null. 0 writes.
-      Firestore form waits on the design blob in GCS (stubs.ts). */
+      Firestore: printKeys sentinel -> line doc -> GCS design blob. */
   printDesign(ctx: CommandContext, a: { printKey: string }): Promise<{ product: string; design: unknown; design_location: string | null; design_pier: boolean | null; design_sections: string | null } | null>;
   /** Claim a paid order for sending: paid -> sending stamping the
       caller-minted claim lease token + claimed_at, returning the order;
@@ -1726,8 +1724,9 @@ export interface Catalog {
   /** Community creator behind a catalog item, latest approval wins. */
   creatorForItem(ctx: CommandContext, a: { itemId: string }): Promise<{ name: string; priceCents: number | null } | null>;
   /** Submit an item: submitter row locked, 10/day limit, one insert.
-      Asset/preview bytes arrive parsed; on Firestore they belong in GCS
-      (registry blobColumns), so that form waits (stubs.ts).
+      Asset/preview bytes arrive parsed; on Firestore they upload to
+      GCS first and the doc carries content-addressed refs (blob wave;
+      the rate window is users/{id}/private/submissionRate).
       Write-set bound: 1 submission. */
   createSubmission(ctx: CommandContext, a: {
     id: string; userId: UserId; item: SubmissionItemFields; priceCents: number;
@@ -1747,8 +1746,7 @@ export interface Catalog {
       the form against submissionLink in the same transaction.
       'product-taken' = unique product link lost a race (409 today).
       Write-set bound: 1 submission + <=1 price-history row (+ Firestore
-      submissionProductIds sentinel, whose maintenance shape lands with
-      this command's Firestore form, stubs.ts). */
+      submissionProductIds sentinel maintained in-tx, blob wave). */
   applyReview(ctx: CommandContext, a: {
     id: string; actor: string; adminNote: string;
     decision:
@@ -2049,8 +2047,7 @@ export interface AdminQueries {
   /** End a console session (logout). Write-set bound: <=1 delete. */
   endSession(ctx: CommandContext, a: { tokenHash: string }): Promise<void>;
   /** One submission upload's bytes (original/preview/replacement).
-      Bytes belong in GCS on Firestore (registry blobColumns), so
-      that form waits (stubs.ts). 0 writes. */
+      Firestore: submission doc ref -> GCS blob (blob wave). 0 writes. */
   submissionFile(ctx: CommandContext, a: { id: string; file: string }): Promise<{ filename: string | null; bytes: unknown } | null>;
   /** Console counts. 0 writes; Firestore form waits on maintained
       counters — counting users/beaches/links by scan would bill

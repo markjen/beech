@@ -16,7 +16,9 @@ manifest, streaming write path, and the independent verifier.
 - `transform.ts` — row → document data in the runtime shapes the
   Firestore BeechStore reads (camelCase, money as creditCents/debtCents,
   inbox fold/seq identity with seq = legacy PG id, sand split to its
-  subdoc, other BYTEA as content-addressed blob references). Secrets are
+  subdoc, other BYTEA as content-addressed blob references in the
+  runtime namespaces, `generation: null` until upload stamps it).
+  Secrets are
   written raw into their docs (live credentials) and redacted from every
   manifest/report/log.
 - `manifest.ts` — dry-run: plans every doc, writes nothing, emits a
@@ -32,15 +34,17 @@ manifest, streaming write path, and the independent verifier.
   and recovery is a `--wipe-first` restart from a pinned snapshot).
   Shadow counter/journal tables (`copy:false`) are counted/hashed,
   never copied over the applier's progress/receipts; applier-owned docs
-  (`shadowMeta/stream`, `shadowReceipts/*`, `meta/steamOrderSeq`) are
+  (`shadowMeta/stream`, `shadowReceipts/*`, `meta/*` seq counters) are
   exempt from the sweep and from wipe-first alike — a wipe restarts the
-  copy, not the applier. A derived counter/denorm pass (beachCount,
-  inboxSeq/unreadInboxCount, bagTotals, petBagNextId, beach stars /
+  copy, not the applier. With a blob store (`--blob-bucket`), non-sand
+  BYTEA uploads content-addressed during the write pass and observed
+  generations stamp into doc refs. A derived counter/denorm pass
+  (beachCount, inboxSeq/unreadInboxCount, bagTotals, petBagNextId,
+  checkpoint counters, submission-rate window, beach stars /
   eligibility / rating denorms, starFirst.active, neighbor-request owner
-  denorms, trade-in purchaseId, `meta/steamOrderSeq` seeded past the
-  largest migrated `steam_orders.order_id`), then a fencing-checked
-  sweep on full runs. Returns the redacted manifest plus
-  written/deleted/blob counts.
+  denorms, trade-in purchaseId, `meta/*Seq` seeded past the largest
+  migrated legacy ids), then a fencing-checked sweep on full runs.
+  Returns the redacted manifest plus written/deleted/blob counts.
 - `target.ts` — the target interface, the in-memory fake used by CI
   rehearsals, and the real Firestore target (BulkWriter). Construction
   is the prod guard: only allowlisted staging projects (`beech-staging`)
@@ -55,12 +59,13 @@ manifest, streaming write path, and the independent verifier.
   uses by identity, all 15 Appendix B sentinel collections by actual
   owner, per-collection doc counts (applier-owned `shadowMeta` /
   `shadowReceipts` / `meta` excluded), derived counters/denorms, named
-  runtime-shape fields (`commentId`, `hasPreview`, steam sequence seed),
+  runtime-shape fields (`commentId`, `hasPreview`, meta seq seeds),
   FK-reference orphan scan (named subset — see verify.ts header; not
-  full referential proof), and blob count/bytes/sha256 vs source BYTEA.
-  Not yet checked: canonical per-doc hash → per-collection rollup /
-  field-level comparison, per-doc blob attachment (multiset only), and
-  FK references outside the orphan subset (BACKLOG follow-up).
+  full referential proof), and per-doc blob attachment (path+field →
+  sha/bytes/canonical ref; object existence/generation when a blob
+  store is supplied). Not yet checked: canonical per-doc hash →
+  per-collection rollup / field-level comparison and FK references
+  outside the orphan subset (BACKLOG follow-up).
   `redactedReport` is the shareable artifact (counts by kind + hashed
   sample subjects, no values).
 
@@ -116,12 +121,12 @@ carrying the legacy row id, so preserved rows never crash the copy.
 ## Not yet
 
 The §8.3 verifier remainder (canonical per-doc hash → per-collection
-rollup / field-level comparison, per-doc blob attachment, full FK
-orphan scan — see verify.ts header; until then a green report is not a
-§8.3 pass), GCS upload of non-sand BYTEA (submission assets, merch
-design — docs carry content-addressed blob references and the verifier
-checks count/bytes/sha256, but the objects themselves are not
-uploaded), index/TTL application (Terraform), the staging rehearsal
-loop against Cloud Run, shadow/cutover, and any production target.
+rollup / field-level comparison, full FK orphan scan — see verify.ts
+header; until then a green report is not a §8.3 pass), a real GCS
+bucket + first staging blob upload (Terraform §11; the upload path
+and generation verification landed in the blob wave, fake-tested),
+orphan-object sweep, index/TTL application (Terraform), the staging
+rehearsal loop against Cloud Run, shadow/cutover, and any production
+target.
 Those land only after the Stage 1/2 evidence gates (plan §12);
 production cutover is its own decision (D15).

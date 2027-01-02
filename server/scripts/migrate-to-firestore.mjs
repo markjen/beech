@@ -41,6 +41,7 @@ import { parseMigrateCliArgs } from '../build/migrate/cliArgs.js';
 import { dryRun } from '../build/migrate/manifest.js';
 import { FirestoreMigrationTarget } from '../build/migrate/target.js';
 import { migrateCopy } from '../build/migrate/write.js';
+import { GcsBlobStore } from '../build/store/blobStore.js';
 import { redactedReport, verifyMigration } from '../build/migrate/verify.js';
 
 let args;
@@ -92,7 +93,14 @@ try {
             'push endpoints/keys, edit-session tokens) into the staging target; treat it as credential-bearing (plan D13)',
         );
       }
+      const blobStore = args.blobBucket ? new GcsBlobStore(args.blobBucket) : undefined;
+      if (!blobStore) {
+        console.error(
+          'warning: no --blob-bucket: blob refs land with generation null and objects are not uploaded',
+        );
+      }
       const result = await migrateCopy(db, target, {
+        blobStore,
         runId: randomUUID(),
         fencingToken: randomUUID(),
         sourceSnapshot: process.env.SOURCE_SNAPSHOT ?? undefined,
@@ -104,15 +112,16 @@ try {
       console.log(JSON.stringify(result.manifest, null, 2));
       console.error(
         `wrote ${result.docsWritten} docs (${result.derivedDocs} derived merges), ` +
-          `swept ${result.docsDeleted}, blobs ${result.blobs.count} (${result.blobs.bytes} bytes)`,
+          `swept ${result.docsDeleted}, blobs ${result.blobs.count} (${result.blobs.bytes} bytes, ${result.blobs.uploaded} uploaded)`,
       );
       if (!args.tables) {
-        const report = await verifyMigration(db, await target.scan());
+        const report = await verifyMigration(db, await target.scan(), { blobStore });
         console.log(JSON.stringify(redactedReport(report), null, 2));
         if (!report.ok) process.exitCode = 3;
       }
     } else {
-      const report = await verifyMigration(db, await target.scan());
+      const blobStore = args.blobBucket ? new GcsBlobStore(args.blobBucket) : undefined;
+      const report = await verifyMigration(db, await target.scan(), { blobStore });
       console.log(JSON.stringify(redactedReport(report), null, 2));
       if (!report.ok) process.exitCode = 3;
     }

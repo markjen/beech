@@ -178,6 +178,9 @@ from whatever the rehearsal happened to take.
 Optionally delete the rehearsal database when evidence is recorded
 (delete protection is off by design). Keep the manifest, redacted
 report, and timing record on #330 regardless. Orphan sweeps respect
-backups and immutable blob versions (§9); non-sand BYTEA upload to
-GCS is still a named gap (migrator README) — rehearsals verify blob
-count/bytes/sha256, not object generations, until that lands.
+backups and immutable blob versions (§9). Non-sand BYTEA upload
+lands with `--blob-bucket=beech-staging-<name>` (blob wave; bucket
+must exist first — Terraform §11, not yet created): pass it on both
+`--write` and `--verify` so generations are stamped and object
+existence/generation verified per doc. Without it refs land with
+`generation: null` and verify checks attachment/shape only.

@@ -31,15 +31,17 @@
 // per-top-level-collection doc counts vs source row/sentinel/subdoc
 // counts, derived counters (beachCount, inboxSeq, unreadInboxCount,
 // bagTotals, petBagNextId, beach stars / eligibility / rating denorms,
-// submission sales counters), named runtime-shape fields (commentId,
-// hasPreview, steamOrderSeq seed), FK-turned-reference orphan scan
-// (subset, above), and blob count/bytes/sha256 vs source BYTEA.
+// submission sales counters, checkpoint counters, submission-rate
+// window), named runtime-shape fields (commentId, hasPreview,
+// meta seq seeds), FK-turned-reference orphan scan (subset, above),
+// and per-doc blob attachment (path+field -> sha256/bytes/canonical
+// ref; with a blob store supplied, object existence and generation
+// too — blob wave).
 // NOT yet checked (BACKLOG follow-up): the §8.3 canonical per-doc
 // hash -> per-collection rollup / field-level comparison against
 // target docs (field corruption or a wrong field name outside the
-// enumerated checks passes), per-doc blob attachment (the blob check
-// is a sha256:bytes multiset, so a blob reference on the wrong doc
-// passes), and FK references outside the orphan subset. Applier-owned
+// enumerated checks passes) and FK references outside the orphan
+// subset. Applier-owned
 // collections (shadowMeta, shadowReceipts, meta) are excluded from
 // count reconciliation: the migrator never copies over them, and
 // their contents are the applier's/runtime's to verify.
@@ -47,6 +49,7 @@
 // sample subjects only — no row values, no secrets.
 import { createHash } from 'node:crypto';
 import type { Db } from '../db.js';
+import type { BlobStore } from '../store/blobStore.js';
 
 export type TargetDocs = Map<string, Record<string, unknown>>;
 
@@ -508,8 +511,12 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
 
   const users = await db.query<{
     id: string; beach_count: number; inbox_seq: number; unread: number; pet_bag_next: number;
+    cp_named: number; cp_bytes: number; cp_tide_bytes: number;
   }>(
     `SELECT u.id,
+            (SELECT count(*)::int FROM checkpoints c WHERE c.owner_id = u.id AND c.kind = 'named') AS cp_named,
+            (SELECT coalesce(sum(c.bytes), 0)::bigint FROM checkpoints c WHERE c.owner_id = u.id AND c.kind <> 'tide') AS cp_bytes,
+            (SELECT coalesce(sum(c.bytes), 0)::bigint FROM checkpoints c WHERE c.owner_id = u.id AND c.kind = 'tide') AS cp_tide_bytes,
             (SELECT count(*)::int FROM beach b WHERE b.owner_id = u.id) AS beach_count,
             (SELECT coalesce(max(i.id), 0)::bigint FROM inbox i WHERE i.user_id = u.id) AS inbox_seq,
             (SELECT count(*)::int FROM inbox i WHERE i.user_id = u.id AND i.read_at IS NULL
@@ -539,6 +546,9 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
     expect(`users/${u.id}`, 'inboxSeq', Number(u.inbox_seq), num(doc.inboxSeq));
     expect(`users/${u.id}`, 'unreadInboxCount', Number(u.unread), num(doc.unreadInboxCount));
     expect(`users/${u.id}`, 'petBagNextId', Number(u.pet_bag_next), num(doc.petBagNextId));
+    expect(`users/${u.id}`, 'checkpointNamedCount', Number(u.cp_named), num(doc.checkpointNamedCount));
+    expect(`users/${u.id}`, 'checkpointBytesUsed', Number(u.cp_bytes), num(doc.checkpointBytesUsed));
+    expect(`users/${u.id}`, 'checkpointTideBytes', Number(u.cp_tide_bytes), num(doc.checkpointTideBytes));
     const expectedBag = bagTotals.get(u.id) ?? {};
     const actualBag = (doc.bagTotals ?? {}) as Record<string, number>;
     const bagKeys = new Set([...Object.keys(expectedBag), ...Object.keys(actualBag)]);
@@ -745,6 +755,64 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
       detail: `next must exceed largest migrated order_id ${steamMax}, target ${seqDoc ? num(seqDoc.next) : 'missing'}`,
     });
   }
+  // Same seed rule for the blob-wave legacy-id counters (merch line
+  // order, price-history tie-break): next past the largest migrated id.
+  for (const [path, table] of [
+    ['meta/merchLineSeq', 'merch_lines'],
+    ['meta/creatorPriceHistorySeq', 'creator_price_history'],
+  ] as const) {
+    const max = num(
+      (await db.query<{ n: number }>(
+        `SELECT coalesce(max(id), 0)::bigint AS n FROM ${table}`, [], 'migrate.verify',
+      ))[0].n,
+    );
+    checked++;
+    const doc = target.get(path);
+    if (!doc || num(doc.next) <= max) {
+      sink.push({
+        kind: 'runtime-shape',
+        subject: path,
+        detail: `next must exceed largest migrated id ${max}, target ${doc ? num(doc.next) : 'missing'}`,
+      });
+    }
+  }
+  // Submission-rate window: target timestamps inside the rolling 24h
+  // window must equal the source's latest 10 in-window stamps. Older
+  // stamps still on the doc are tolerated (runtime prunes on write;
+  // the derived pass may have run earlier than this verify).
+  const rateRows = await db.query<{ submitter_user_id: string; stamps: number[] }>(
+    `SELECT submitter_user_id, array_agg(created_at ORDER BY created_at) AS stamps
+       FROM item_submissions WHERE created_at > $1::bigint - 86400000
+      GROUP BY submitter_user_id`,
+    [verifyNow],
+    'migrate.verify',
+  );
+  const rateExpected = new Map<string, number[]>();
+  for (const r of rateRows) {
+    rateExpected.set(r.submitter_user_id, (r.stamps as unknown[]).map(Number).slice(-10));
+  }
+  const rateUsers = new Set<string>(rateExpected.keys());
+  for (const path of target.keys()) {
+    const m = /^users\/([^/]+)\/private\/submissionRate$/.exec(path);
+    if (m) rateUsers.add(m[1]);
+  }
+  for (const userId of rateUsers) {
+    checked++;
+    const doc = target.get(`users/${userId}/private/submissionRate`);
+    const actual = ((doc?.timestamps as number[] | undefined) ?? [])
+      .map(Number)
+      .filter((t) => t > verifyNow - 86400000)
+      .sort((x, y) => x - y)
+      .slice(-10);
+    const expected = rateExpected.get(userId) ?? [];
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+      sink.push({
+        kind: 'counter',
+        subject: `users/${userId}/private/submissionRate`,
+        detail: `in-window timestamps: source ${JSON.stringify(expected)} != target ${JSON.stringify(actual)}`,
+      });
+    }
+  }
   return checked;
 }
 
@@ -854,77 +922,153 @@ function verifyOrphans(target: TargetDocs, sink: MismatchSink): number {
   return checked;
 }
 
-async function verifyBlobs(db: Db, target: TargetDocs, sink: MismatchSink): Promise<number> {
-  // Source BYTEA multiset: sha256:bytes per non-null blob, derived in SQL.
-  const blobColumns: [string, string][] = [
-    ['beach', 'sand'],
-    ['checkpoints', 'sand'],
-    ['item_submissions', 'asset_bytes'],
-    ['item_submissions', 'preview_bytes'],
-    ['item_submissions', 'replacement_bytes'],
-    ['merch_lines', 'design'],
-  ];
-  const expected = new Map<string, number>();
-  for (const [table, col] of blobColumns) {
-    const rows = await db.query<{ sha: string; bytes: number }>(
-      `SELECT encode(sha256(${col}), 'hex') AS sha, octet_length(${col})::int AS bytes
-         FROM ${table} WHERE ${col} IS NOT NULL`,
-      [],
-      'migrate.verify',
-    );
+async function verifyBlobs(
+  db: Db, target: TargetDocs, sink: MismatchSink, blobStore?: BlobStore,
+): Promise<number> {
+  // Per-doc attachment (blob wave): expected path+field -> sha/bytes/
+  // canonical ref, derived here from source BYTEA. A reference on the
+  // wrong doc, a wrong namespace, or a missing/extra ref fails; with a
+  // blob store, object existence + generation are checked too.
+  interface Expected { sha: string; bytes: number; ref: string | null }
+  const expected = new Map<string, Expected>();
+  const addSand = async (sql: string, pathOf: (r: Record<string, unknown>) => string) => {
+    const rows = await db.query<Record<string, unknown>>(sql, [], 'migrate.verify');
     for (const r of rows) {
-      const key = `${r.sha}:${Number(r.bytes)}`;
-      expected.set(key, (expected.get(key) ?? 0) + 1);
-    }
-  }
-  // Target: sand subdocs carry blobSha256/bytes; other blobs are refs.
-  const actual = new Map<string, number>();
-  const collect = (v: unknown) => {
-    if (v !== null && typeof v === 'object') {
-      const o = v as Record<string, unknown>;
-      if (typeof o.blobSha256 === 'string' && typeof o.bytes === 'number') {
-        const key = `${o.blobSha256}:${o.bytes}`;
-        actual.set(key, (actual.get(key) ?? 0) + 1);
-        return;
-      }
-      for (const inner of Object.values(o)) collect(inner);
+      expected.set(pathOf(r), { sha: String(r.sha), bytes: Number(r.bytes), ref: null });
     }
   };
-  for (const [path, data] of target) {
-    if (path.startsWith('_migration')) continue;
-    // Applier/runtime-owned docs are not copy output (see counts).
-    const top = path.split('/')[0];
-    if (top === 'shadowMeta' || top === 'shadowReceipts' || top === 'meta') continue;
-    // A sand subdoc is one blob; its blobSha256/bytes are top-level.
-    collect(data);
-  }
-  let checked = 0;
-  for (const [key, n] of expected) {
-    checked += n;
-    const have = actual.get(key) ?? 0;
-    if (have < n) {
-      sink.push({
-        kind: 'blob-missing',
-        subject: `blob:${key.slice(0, 16)}`,
-        detail: `source has ${n} blob(s) ${key}, target has ${have}`,
+  await addSand(
+    `SELECT id, encode(sha256(sand), 'hex') AS sha, octet_length(sand)::int AS bytes
+       FROM beach WHERE sand IS NOT NULL`,
+    (r) => `beaches/${String(r.id)}/sand/current`,
+  );
+  await addSand(
+    `SELECT id, owner_id, encode(sha256(sand), 'hex') AS sha, octet_length(sand)::int AS bytes
+       FROM checkpoints WHERE sand IS NOT NULL`,
+    (r) => `users/${String(r.owner_id)}/checkpoints/${String(r.id)}/sand/current`,
+  );
+  const subRows = await db.query<Record<string, unknown>>(
+    `SELECT id,
+            encode(sha256(asset_bytes), 'hex') AS asset_sha, octet_length(asset_bytes)::int AS asset_bytes_n,
+            encode(sha256(preview_bytes), 'hex') AS preview_sha, octet_length(preview_bytes)::int AS preview_bytes_n,
+            encode(sha256(replacement_bytes), 'hex') AS replacement_sha, octet_length(replacement_bytes)::int AS replacement_bytes_n
+       FROM item_submissions`,
+    [], 'migrate.verify',
+  );
+  for (const r of subRows) {
+    for (const [field, shaCol, bytesCol] of [
+      ['assetBytes', 'asset_sha', 'asset_bytes_n'],
+      ['previewBytes', 'preview_sha', 'preview_bytes_n'],
+      ['replacementBytes', 'replacement_sha', 'replacement_bytes_n'],
+    ] as const) {
+      if (r[shaCol] === null || r[shaCol] === undefined) continue;
+      const sha = String(r[shaCol]);
+      expected.set(`itemSubmissions/${String(r.id)}#${field}`, {
+        sha, bytes: Number(r[bytesCol]), ref: `submission-assets/sha256/${sha}`,
       });
     }
   }
-  for (const [key, n] of actual) {
-    const want = expected.get(key) ?? 0;
-    if (n > want) {
-      sink.push({
-        kind: 'blob-extra',
-        subject: `blob:${key.slice(0, 16)}`,
-        detail: `target has ${n} blob(s) ${key}, source has ${want}`,
+  const lineRows = await db.query<Record<string, unknown>>(
+    `SELECT id, order_id, encode(sha256(design), 'hex') AS sha, octet_length(design)::int AS bytes
+       FROM merch_lines WHERE design IS NOT NULL`,
+    [], 'migrate.verify',
+  );
+  for (const r of lineRows) {
+    const sha = String(r.sha);
+    expected.set(`merchOrders/${String(r.order_id)}/lines/${String(r.id)}#design`, {
+      sha, bytes: Number(r.bytes), ref: `merch-designs/sha256/${sha}`,
+    });
+  }
+
+  // Actual attachment from the target docs.
+  const actual = new Map<string, { sha: unknown; bytes: unknown; ref: unknown; generation: unknown }>();
+  for (const [path, data] of target) {
+    if (path.endsWith('/sand/current')) {
+      actual.set(path, {
+        sha: data.blobSha256, bytes: data.bytes, ref: null, generation: null,
       });
+    }
+    const fields = path.startsWith('itemSubmissions/')
+      ? ['assetBytes', 'previewBytes', 'replacementBytes']
+      : /\/lines\/[^/]+$/.test(path)
+        ? ['design']
+        : [];
+    for (const field of fields) {
+      const v = data[field] as Record<string, unknown> | null | undefined;
+      if (v === null || v === undefined) continue;
+      actual.set(`${path}#${field}`, {
+        sha: v.blobSha256, bytes: v.bytes, ref: v.blobRef, generation: v.generation ?? null,
+      });
+    }
+  }
+
+  let checked = 0;
+  const objectChecks = new Map<string, { sha: string; bytes: number; generation: unknown }>();
+  for (const [key, want] of expected) {
+    checked++;
+    const got = actual.get(key);
+    if (!got) {
+      sink.push({ kind: 'blob-missing', subject: key, detail: 'expected blob attachment absent' });
+      continue;
+    }
+    if (got.sha !== want.sha || got.bytes !== want.bytes) {
+      sink.push({
+        kind: 'blob-missing', subject: key,
+        detail: `sha/bytes: source ${want.sha}:${want.bytes} != target ${String(got.sha)}:${String(got.bytes)}`,
+      });
+      continue;
+    }
+    if (want.ref !== null) {
+      if (got.ref !== want.ref) {
+        sink.push({
+          kind: 'blob-missing', subject: key,
+          detail: `blobRef: expected ${want.ref}, target ${String(got.ref)}`,
+        });
+        continue;
+      }
+      if (got.generation !== null && typeof got.generation !== 'string') {
+        sink.push({
+          kind: 'blob-missing', subject: key,
+          detail: `generation is not a string: ${String(got.generation)}`,
+        });
+        continue;
+      }
+      objectChecks.set(want.ref, { sha: want.sha, bytes: want.bytes, generation: got.generation });
+    }
+  }
+  for (const key of actual.keys()) {
+    if (!expected.has(key)) {
+      sink.push({ kind: 'blob-extra', subject: key, detail: 'target blob attachment has no source blob' });
+    }
+  }
+  if (blobStore) {
+    for (const [ref, want] of objectChecks) {
+      checked++;
+      let generation: string | null = null;
+      try {
+        generation = await blobStore.head({
+          blobRef: ref, blobSha256: want.sha, bytes: want.bytes,
+          generation: typeof want.generation === 'string' ? want.generation : null,
+        });
+      } catch (e) {
+        sink.push({
+          kind: 'blob-missing', subject: ref,
+          detail: `blob object check failed: ${e instanceof Error ? e.message : String(e)}`,
+        });
+        continue;
+      }
+      if (generation === null) {
+        sink.push({ kind: 'blob-missing', subject: ref, detail: 'blob object absent from store' });
+      }
     }
   }
   return checked;
 }
 
 /** Partial-§8.3 reconciliation of a copied target against its source (see header for what is NOT checked). */
-export async function verifyMigration(db: Db, target: TargetDocs): Promise<VerifyReport> {
+export async function verifyMigration(
+  db: Db, target: TargetDocs, opts: { blobStore?: BlobStore } = {},
+): Promise<VerifyReport> {
   const sink = new MismatchSink();
   const money = await verifyMoney(db, target, sink);
   const sentinelsChecked = await verifySentinels(db, target, sink);
@@ -939,6 +1083,10 @@ export async function verifyMigration(db: Db, target: TargetDocs): Promise<Verif
     // checked in verifyCounters) must not flag as count mismatches on
     // a target the shadow applier has already written into.
     if (top === 'shadowMeta' || top === 'shadowReceipts' || top === 'meta') continue;
+    // submissionRate is a time-windowed derived doc (present only for
+    // submitters inside 24h at copy time); content-checked in
+    // verifyCounters, excluded from counts like meta.
+    if (/^users\/[^/]+\/private\/submissionRate$/.test(path)) continue;
     actualCounts.set(top, (actualCounts.get(top) ?? 0) + 1);
   }
   const collections = new Set([...expectedCounts.keys(), ...actualCounts.keys()]);
@@ -956,7 +1104,7 @@ export async function verifyMigration(db: Db, target: TargetDocs): Promise<Verif
 
   const countersChecked = await verifyCounters(db, target, sink);
   const referencesChecked = verifyOrphans(target, sink);
-  const blobsChecked = await verifyBlobs(db, target, sink);
+  const blobsChecked = await verifyBlobs(db, target, sink, opts.blobStore);
 
   return {
     ok: sink.list.length === 0 && sink.truncated === 0,
