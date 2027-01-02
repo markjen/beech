@@ -334,6 +334,12 @@ describe('Firestore BeechStore exemplars', () => {
     // Slash ids are a no-op, never a path traversal.
     await store.beaches.unstar(ctx, { userId: 'u1', beachId: 'b1/extra' });
     expect(fake.docs.get('beaches/b1')?.stars).toBe(2);
+    // Counter drift is not clamped: favorite exists but stars is 0, so
+    // unstar leaves -1 for reconciliation to see.
+    fake.docs.set('beaches/b1', { ...fake.docs.get('beaches/b1'), stars: 0 });
+    fake.docs.set('users/u1/favorites/b1', { createdAt: ctx.now });
+    await store.beaches.unstar(ctx, { userId: 'u1', beachId: 'b1' });
+    expect(fake.docs.get('beaches/b1')?.stars).toBe(-1);
   });
 
   it('listFavorites is newest-star first and skips gone beaches', async () => {

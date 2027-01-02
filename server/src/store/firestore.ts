@@ -137,8 +137,10 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             tx.update(firstRef, { active: false });
           }
           if (fav.exists && beach.exists) {
+            // No clamp at 0: the counter is exact, and a negative value
+            // is drift reconciliation must see, not silently mask.
             const stars = Number((beach.data() as { stars?: number }).stars ?? 0);
-            tx.update(beachRef, { stars: Math.max(0, stars - 1) });
+            tx.update(beachRef, { stars: stars - 1 });
           }
         };
         if (ambientTx) return apply(ambientTx);
