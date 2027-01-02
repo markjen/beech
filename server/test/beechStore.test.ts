@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 126 declared - 76
-    // implemented = 50 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 143 declared - 98
+    // implemented = 45 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -201,9 +201,19 @@ describe('BeechStore exemplars (Postgres)', () => {
       'catalog.adminSubmissions', 'catalog.adminSubmission',
       'catalog.submissionLink', 'catalog.applyReview', 'catalog.offers',
       'catalog.offerForProduct', 'catalog.offerById', 'catalog.priceAt',
+      'accounts.identitySub',
+      'money.settleStorePurchase', 'money.settleWebOrder',
+      'money.cancelWebOrder', 'money.revokePurchase',
+      'money.createWebOrder', 'money.attachWebOrderProvider',
+      'money.dropWebOrder', 'money.webOrder', 'money.findWebOrder',
+      'money.createSteamOrder', 'money.attachSteamOrderTrans',
+      'money.dropSteamOrder', 'money.steamOrder', 'money.settleSteamOrder',
+      'money.cancelSteamOrder', 'money.markSteamOrderRefunded',
+      'money.claimPromo', 'money.promoPreview', 'money.giftCardState',
+      'money.redeemGiftCard', 'money.issueGiftCard',
     ];
-    expect(declared.length).toBe(126);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(50);
+    expect(declared.length).toBe(143);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(45);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -1016,5 +1026,128 @@ describe('BeechStore wave 4 catalog/submissions (Postgres)', () => {
     }
     expect(await create(store, randomUUID(), creator, ctx.now + 100)).toBe('rate-limited');
     expect(await create(store, randomUUID(), creator, ctx.now + 86_400_001)).toBe('created');
+  });
+});
+
+describe('BeechStore wave 5 payments/webhooks (Postgres)', () => {
+  it('settleStorePurchase grants once; duplicate answers already with owner; refund tombstone wins', async () => {
+    const store = createPgStore(db);
+    const buyer = await seedUser();
+    const other = await seedUser();
+    const args = {
+      userId: buyer, store: 'apple', transactionId: `tx-${randomUUID()}`,
+      productId: 'bucks_10', environment: 'Production', purchasedAt: ctx.now, awardCreator: false,
+    };
+    expect((await store.money.settleStorePurchase(ctx, args)).status).toBe('granted');
+    expect((await store.money.balance(ctx, { userId: buyer })).creditCents).toBe(100);
+    const dup = await store.money.settleStorePurchase(ctx, { ...args, userId: other });
+    expect(dup.status).toBe('already');
+    expect(dup.ownerId).toBe(buyer);
+    expect((await store.money.balance(ctx, { userId: buyer })).creditCents).toBe(100);
+
+    // refund before purchase: tombstone recorded, settle grants nothing
+    const txId = `tx-${randomUUID()}`;
+    expect(await store.money.revokePurchase(ctx, { store: 'google', transactionId: txId })).toBe('unknown');
+    const late = await store.money.settleStorePurchase(ctx, { ...args, store: 'google', transactionId: txId });
+    expect(late.status).toBe('refunded');
+    expect((await store.money.balance(ctx, { userId: buyer })).creditCents).toBe(100);
+  });
+
+  it('web order settle + promo, then refund claws pack and promo components once each', async () => {
+    const store = createPgStore(db);
+    const buyer = await seedUser();
+    const code = `WAVE5${Math.floor(Math.random() * 1e6)}`;
+    await db.query(
+      "INSERT INTO promo_codes (code, kind, value, active, created_at) VALUES ($1, 'bucks', 5, true, $2)",
+      [code, ctx.now],
+    );
+    const orderId = randomUUID();
+    await store.money.createWebOrder(ctx, {
+      id: orderId, userId: buyer, productId: 'bucks_10', amountCents: 99,
+      sandbox: false, creatorSubmissionId: null, promoCode: code, provider: 'stripe',
+    });
+    await store.money.attachWebOrderProvider(ctx, { orderId, providerOrderId: 'cs_wave5' });
+    expect((await store.money.findWebOrder(ctx, { provider: 'stripe', providerOrderId: 'cs_wave5' }))?.id).toBe(orderId);
+    const settled = await store.money.settleWebOrder(ctx, {
+      orderId, provider: 'stripe', providerOrderId: 'cs_wave5', testPayment: false,
+    });
+    expect(settled).toEqual({ status: 'granted', promo: 'bonus:50' });
+    // 100 pack + 50 promo bonus
+    expect((await store.money.balance(ctx, { userId: buyer })).creditCents).toBe(150);
+    // duplicate webhook: already, nothing changes
+    expect((await store.money.settleWebOrder(ctx, {
+      orderId, provider: 'stripe', providerOrderId: 'cs_wave5', testPayment: false,
+    })).status).toBe('already');
+    expect((await store.money.balance(ctx, { userId: buyer })).creditCents).toBe(150);
+
+    await store.money.cancelWebOrder(ctx, { orderId });
+    expect((await store.money.webOrder(ctx, { orderId }))?.status).toBe('refunded');
+    expect((await store.money.balance(ctx, { userId: buyer })).creditCents).toBe(0);
+    // component-keyed obligations: pack and promo, same beneficiary
+    const obligations = await db.query<{ component: string; cents: string }>(
+      "SELECT component, cents FROM refund_obligations WHERE store = 'stripe' AND transaction_id = 'cs_wave5' ORDER BY component",
+    );
+    expect(obligations.map((o) => [o.component, Number(o.cents)])).toEqual([
+      ['pack', 100],
+      ['promo_bonus', 50],
+    ]);
+    // duplicate refund delivery: already, no double claw (no debt)
+    expect(await store.money.revokePurchase(ctx, { store: 'stripe', transactionId: 'cs_wave5' })).toBe('already');
+    expect(await store.money.balance(ctx, { userId: buyer })).toEqual({ creditCents: 0, debtCents: 0 });
+  });
+
+  it('gift card issue/state/redeem once; promo claim once with lifetime counter', async () => {
+    const store = createPgStore(db);
+    const buyer = await seedUser();
+    const cardId = randomUUID();
+    const hash = `hash-${randomUUID()}`;
+    expect(await store.money.issueGiftCard(ctx, {
+      id: cardId, codeHash: hash, amountCents: 155, expiresAt: null, note: '',
+    })).toBe('issued');
+    expect(await store.money.issueGiftCard(ctx, {
+      id: randomUUID(), codeHash: hash, amountCents: 100, expiresAt: null, note: '',
+    })).toBe('hash-collision');
+    expect(await store.money.giftCardState(ctx, { codeHash: hash })).toEqual({ status: 'active', expiresAt: null });
+    // 155c rounds up to 16 bucks = 160c
+    expect(await store.money.redeemGiftCard(ctx, { userId: buyer, codeHash: hash }))
+      .toEqual({ creditedCents: 160, creditCents: 160 });
+    expect(await store.money.redeemGiftCard(ctx, { userId: buyer, codeHash: hash })).toBe('spent');
+    expect(await store.money.redeemGiftCard(ctx, { userId: buyer, codeHash: 'nope' })).toBe('invalid');
+
+    const code = `WAVE5P${Math.floor(Math.random() * 1e6)}`;
+    await db.query(
+      "INSERT INTO promo_codes (code, kind, value, active, created_at) VALUES ($1, 'bucks', 7, true, $2)",
+      [code, ctx.now],
+    );
+    expect(await store.money.promoPreview(ctx, { userId: buyer, code, productId: 'bucks_10', packBucks: 10 }))
+      .toEqual({ bonusCents: 70 });
+    expect(await store.money.claimPromo(ctx, { userId: buyer, code, pack: null })).toEqual({ bonusCents: 70 });
+    const again = await store.money.claimPromo(ctx, { userId: buyer, code, pack: null });
+    expect('error' in again && again.error).toBe('you’ve already used that code');
+    const uses = await db.query<{ uses: number }>('SELECT uses FROM promo_codes WHERE code = $1', [code]);
+    expect(Number(uses[0].uses)).toBe(1);
+  });
+
+  it('steam order lifecycle: create, settle once, cancel, refund mark', async () => {
+    const store = createPgStore(db);
+    const buyer = await seedUser();
+    const { orderId } = await store.money.createSteamOrder(ctx, {
+      userId: buyer, steamId: '76561198000000000', productId: 'bucks_10',
+      amountCents: 99, sandbox: false, creatorSubmissionId: null,
+    });
+    await store.money.attachSteamOrderTrans(ctx, { orderId, transId: 'steam-tx-1' });
+    expect((await store.money.steamOrder(ctx, { orderId, userId: buyer }))?.status).toBe('created');
+    expect((await store.money.settleSteamOrder(ctx, { orderId, userId: buyer, transId: 'steam-tx-1' })).status).toBe('granted');
+    expect((await store.money.settleSteamOrder(ctx, { orderId, userId: buyer, transId: 'steam-tx-1' })).status).toBe('already');
+    expect((await store.money.balance(ctx, { userId: buyer })).creditCents).toBe(100);
+    expect(await store.money.markSteamOrderRefunded(ctx, { transId: 'steam-tx-1' })).toBe(1);
+    expect(await store.money.markSteamOrderRefunded(ctx, { transId: 'steam-tx-1' })).toBe(0);
+
+    const { orderId: order2 } = await store.money.createSteamOrder(ctx, {
+      userId: buyer, steamId: '76561198000000000', productId: 'bucks_10',
+      amountCents: 99, sandbox: false, creatorSubmissionId: null,
+    });
+    await store.money.cancelSteamOrder(ctx, { orderId: order2, userId: buyer });
+    expect((await store.money.steamOrder(ctx, { orderId: order2, userId: buyer }))?.status).toBe('canceled');
   });
 });

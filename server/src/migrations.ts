@@ -1392,6 +1392,30 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (user_id, request_id)
   );
   `,
+
+  // 60: refund obligations (docs/FIRESTORE_MIGRATION.md §5.2, #330 wave
+  // 5). One marker per clawback component — pack, trade-in per
+  // beneficiary, promo bonus — keyed (store, transaction, beneficiary,
+  // component, source), inserted in the same transaction as the
+  // clawback it guards. A duplicate refund delivery inserts nothing and
+  // claws nothing; pack + promo owed to the same buyer are separate
+  // rows, so neither suppresses the other. No FK on beneficiary_id:
+  // markers are money history and must survive account deletion/merge
+  // (obligations follow the buyer through merge, §5.2). Firestore shape:
+  // refundObligations/{store}_{hash(txn)}_{beneficiary}_{component}_
+  // {hash(source)} (registry.ts).
+  `
+  CREATE TABLE refund_obligations (
+    store TEXT NOT NULL,
+    transaction_id TEXT NOT NULL,
+    beneficiary_id UUID NOT NULL,
+    component TEXT NOT NULL CHECK (component IN ('pack', 'trade_in', 'promo_bonus')),
+    source_ref TEXT NOT NULL,
+    cents BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (store, transaction_id, beneficiary_id, component, source_ref)
+  );
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

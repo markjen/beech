@@ -52,24 +52,20 @@ import { PACKS, PRODUCTS, bucksIn, copyBasket, packById, productById, realMoneyP
 import { ledgerOf } from './ledger.js';
 import { displayName, itemRarity } from './prizeNames.js';
 import { createWeather } from './weather.js';
-import { grantPurchase } from './bucksDb.js';
 import { LOT_UPSERT } from './inventoryLots.js';
 import { autoSlotFits, BEACH_CAP, checkpointLimit, checkpointRoom } from './limits.js';
 import { SECTION_IDS, SECTION_ROWS, isSection } from './sections.js';
 import { BUCK, bucksToCents, centsToBucks, listBucks, roundToBuck, shareOut, tradeable, unitsOf } from './bucks.js';
 import { issueSubmissionSession, UUID_PATTERN } from './itemSubmissions.js';
 import { createMerch, type Merch } from './merch.js';
-import { awardCheckoutCreatorCredit, awardCreatorCredit, creatorOffer, creatorOffers, nativeSalePrice, royaltyCentsForUnit, salePriceCents } from './creatorCredit.js';
+import { creatorOffer, creatorOffers, royaltyCentsForUnit, salePriceCents } from './creatorCredit.js';
 import {
   hashGiftCode,
   isGiftCodeShape,
   isPromoCodeShape,
   normalizePromoCode,
-  promoBlockedFor,
-  promoBonusCents,
-  type Promo,
 } from './giftCards.js';
-import { appleRefund, googleVoided, lockStoreTransaction, revokeStorePurchase, storeRefunded, verifyAppleTransaction, verifyGoogleOidc, verifyGooglePurchase, type VerifiedPurchase } from './store.js';
+import { appleRefund, googleVoided, verifyAppleTransaction, verifyGoogleOidc, verifyGooglePurchase, type VerifiedPurchase } from './store.js';
 import { NOTIFY_PREFS, PUSH_DEVICES, lockPush, makeSender, pushTick, validEndpoint, validTz, type NotifyPref, type PushConfig, type PushSender } from './push.js';
 import { POOLS, GRAB_CHANCE, COOLDOWN_MAX_MS, COOLDOWN_MIN_MS, cooldownAfter, cryptoRandom, draw, grab, pullDay, starterPrize, STARTER, type Rarity } from './pulls.js';
 import { currentSet, drawVending, nextUtcMidnight } from './vending.js';
@@ -117,6 +113,7 @@ import {
 } from './auth.js';
 import { toBytes, type Db } from './db.js';
 import { createPgStore } from './store/pg.js';
+import type { WebOrder } from './store/store.js';
 import { executeAccountMerge, planAccountMerge } from './accountMerge.js';
 import { BEACH, NODE, SIDES, beachJson, isPublic, normalizeCode, shoreGraph, type NodeRow, type Side } from './shore.js';
 import {
@@ -3164,49 +3161,28 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (v!.account && v!.account !== me) fail(403, 'that purchase belongs to another account');
     const now = clock();
     // Record it once, then grant a pack's beech bucks (and any creator
-    // credit) in the same transaction. (grantPurchase still knows how to
-    // grant an old app's things, for purchase rows recorded before the
-    // legacy products came off sale — see the notification handlers below.)
-    const { rows, promo, refunded } = await db.withTransaction(async (tx) => {
-      // a refund notification may have come first (specs/tla/ShopOrders.tla, NRecord)
-      await lockStoreTransaction(tx, v.store, v.transactionId);
-      // (a purchase recorded before its refund answers "already", as before)
-      const known = await tx.query('SELECT 1 FROM purchases WHERE store = $1 AND transaction_id = $2', [v.store, v.transactionId]);
-      if (!known.length && (await storeRefunded(tx, v.store, v.transactionId))) return { rows: [], promo: null, refunded: true };
-      const granted = await tx.query<{ purchase_id: string }>(
-        `INSERT INTO purchases (user_id, store, transaction_id, product_id, environment, purchased_at, granted_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (store, transaction_id) DO NOTHING
-         RETURNING id AS purchase_id`,
-        [me, v.store, v.transactionId, product!.id, v.environment, v.purchasedAt, now],
-      );
-      const appliedPromo: { code: string; bonusBucks: number } | null = null;
-      if (granted.length) {
-        await grantPurchase(tx, { userId: me, purchaseId: granted[0].purchase_id, product: product!, now });
-      }
-      if (granted.length && v.store !== 'dev' && v.environment.toLowerCase() === 'production') {
-        const offer = await creatorOffer(createPgStore(tx), now, product!, true);
-        if (offer) {
-          const purchaseId = granted[0].purchase_id;
-          await awardCreatorCredit(tx, {
-            offer, buyer: me, purchaseRef: `store:${purchaseId}`, storePurchaseId: purchaseId,
-            paidCents: await nativeSalePrice(createPgStore(tx), now, offer.id, v.purchasedAt), now,
-          });
-        }
-      }
-      return { rows: granted, promo: appliedPromo, refunded: false };
-    });
-    if (refunded) return c.json({ error: 'the store did not confirm this purchase: purchase was refunded' }, 402);
-    if (!rows.length) {
-      const prev = (await db.query<{ user_id: string }>('SELECT user_id FROM purchases WHERE store = $1 AND transaction_id = $2', [v!.store, v!.transactionId]))[0];
-      if (prev && prev.user_id !== me) fail(409, 'that purchase was already used by another account');
+    // credit) in the same transaction (money.settleStorePurchase, #330
+    // wave 5; a refund notification may have come first —
+    // specs/tla/ShopOrders.tla, NRecord — and the tombstone wins).
+    const settled = await store.money.settleStorePurchase(
+      { now, actorId: me },
+      {
+        userId: me, store: v!.store, transactionId: v!.transactionId, productId: product!.id,
+        environment: v!.environment, purchasedAt: v!.purchasedAt,
+        awardCreator: v!.store !== 'dev' && v!.environment.toLowerCase() === 'production',
+      },
+    );
+    if (settled.status === 'refunded') return c.json({ error: 'the store did not confirm this purchase: purchase was refunded' }, 402);
+    if (settled.status === 'already') {
+      if (settled.ownerId && settled.ownerId !== me) fail(409, 'that purchase was already used by another account');
       return c.json({ already: true, product: product!.id, grants: product!.grants });
     }
-    return c.json({ already: false, product: product!.id, grants: product!.grants, promo: promo ?? undefined });
+    return c.json({ already: false, product: product!.id, grants: product!.grants });
   });
 
   /** A refund: the purchase is marked, and what it granted expires now. */
-  const refund = async (store: 'apple' | 'google' | 'xsolla' | 'steam', transactionId: string) => {
-    await revokeStorePurchase(db, store, transactionId, clock());
+  const refund = async (storeName: 'apple' | 'google' | 'xsolla' | 'steam', transactionId: string) => {
+    await store.money.revokePurchase({ now: clock() }, { store: storeName, transactionId });
   };
 
   // App Store Server Notifications V2 (set this URL in App Store Connect → App Information)
@@ -3245,103 +3221,33 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const xsollaToken = cfg.xsollaToken ?? createPaymentToken;
   const checkoutLimiter = createRateLimiter(10); // checkouts started, per user per minute
 
-  interface WebOrderRow {
-    id: string;
-    user_id: string;
-    product_id: string;
-    amount_cents: number;
-    creator_submission_id: string | null;
-    /** 'xsolla' or 'stripe': which provider took the money */
-    provider: string;
-    provider_order_id: string | null;
-    sandbox: boolean;
-    status: string;
-    created_at: string | number;
-    paid_at: string | number | null;
-    /** a promo code for bonus bucks on top, used when the order is paid (specs/tla/PromoBucks.tla) */
-    promo_code: string | null;
-  }
   /** an unpaid order past its token's life reads as expired (no sweeper needed) */
-  const orderView = (o: WebOrderRow) => {
-    const created = Number(o.created_at);
-    const status = o.status === 'created' && clock() - created > WEB_ORDER_TTL_MS ? 'expired' : o.status;
+  const orderView = (o: WebOrder) => {
+    const status = o.status === 'created' && clock() - o.createdAt > WEB_ORDER_TTL_MS ? 'expired' : o.status;
     return {
       id: o.id,
-      productId: o.product_id,
-      amountCents: Number(o.amount_cents),
+      productId: o.productId,
+      amountCents: o.amountCents,
       status,
-      createdAt: created,
-      paidAt: o.paid_at === null ? null : Number(o.paid_at),
-      grants: storeProductById(o.product_id)?.grants ?? [],
-      promo: o.promo_code ?? undefined,
+      createdAt: o.createdAt,
+      paidAt: o.paidAt,
+      grants: storeProductById(o.productId)?.grants ?? [],
+      promo: o.promoCode ?? undefined,
     };
   };
   const isUuid = (s: string) => UUID_PATTERN.test(s);
 
-  /**
-   * Grant a paid web order once, whoever took the money (Xsolla or Stripe).
-   * Records the payment once, marks the order paid, and grants (beech bucks)
-   * and credit atomically. A retried webhook hits the purchases unique key
-   * and changes nothing. An order already canceled is not revived by a late
-   * payment. Returns the granted rows (empty when already settled) and any
-   * promo outcome, for the caller's log line.
-   */
-  const grantWebOrder = async (
-    o: WebOrderRow,
-    providerId: string,
-    store: 'xsolla' | 'stripe',
-    testPayment: boolean,
-  ): Promise<{ granted: { purchase_id: string }[]; promo: string | null }> => {
-    const product = storeProductById(o.product_id)!;
-    const now = clock();
-    let promoResult: string | null = null;
-    const granted = await db.withTransaction(async (tx) => {
-      const [order] = await tx.query<{ status: string }>('SELECT status FROM web_orders WHERE id = $1 FOR NO KEY UPDATE', [o.id]);
-      if (order?.status !== 'created') return [];
-      // the promo's row before the player's (claimPromo's lock order)
-      if (o.promo_code) await tx.query('SELECT 1 FROM promo_codes WHERE code = $1 FOR UPDATE', [o.promo_code]);
-      const rows = await tx.query<{ purchase_id: string }>(
-        `WITH p AS (
-           INSERT INTO purchases (user_id, store, transaction_id, product_id, environment, purchased_at, granted_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $6)
-           ON CONFLICT (store, transaction_id) DO NOTHING
-           RETURNING id, user_id
-         ), o AS (
-           UPDATE web_orders SET status = 'paid', paid_at = $6 WHERE id = $7 AND status = 'created' AND EXISTS (SELECT 1 FROM p)
-           RETURNING id
-         )
-         SELECT p.id AS purchase_id FROM p`,
-        [o.user_id, store, providerId, product.id, testPayment ? 'Sandbox' : 'Production', now, o.id],
-      );
-      if (rows.length) await grantPurchase(tx, { userId: o.user_id, purchaseId: rows[0].purchase_id, product, now });
-      // the pack always; its promo's bonus on top only if the code is still good
-      if (rows.length && o.promo_code) {
-        const got = await claimPromo(tx, o.user_id, o.promo_code, { product, purchaseId: rows[0].purchase_id }, now);
-        promoResult = 'bonusCents' in got ? `bonus:${got.bonusCents}` : `no_bonus:${got.error}`;
-      }
-      if (rows.length && o.creator_submission_id && !testPayment && !o.sandbox) {
-        await awardCheckoutCreatorCredit(createPgStore(tx), tx, {
-          submissionId: o.creator_submission_id, product, buyer: o.user_id, storePurchaseId: rows[0].purchase_id,
-          paidCents: Number(o.amount_cents), now,
-        });
-      }
-      return rows;
-    });
-    return { granted, promo: promoResult };
+  /** Grant a paid web order once / take one back: money.settleWebOrder /
+      money.cancelWebOrder (#330 wave 5), whoever took the money. */
+  const grantWebOrder = async (o: WebOrder, providerId: string, provider: 'xsolla' | 'stripe', testPayment: boolean) => {
+    const r = await store.money.settleWebOrder(
+      { now: clock() },
+      { orderId: o.id, provider, providerOrderId: providerId, testPayment },
+    );
+    return { granted: r.status === 'granted' ? [1] : [], promo: r.promo };
   };
-
-  /** Take back a paid web order, or cancel one that never paid — whoever took the money. */
-  const cancelWebOrder = async (o: WebOrderRow): Promise<void> => {
-    await db.withTransaction(async (tx) => {
-      // Take the order lock first, just like settlement. A concurrent refund
-      // either prevents the grant or reverses the already completed grant.
-      await tx.query(
-        `UPDATE web_orders SET status = CASE WHEN status = 'paid' THEN 'refunded' ELSE 'canceled' END
-          WHERE id = $1 AND status IN ('created', 'paid')`,
-        [o.id],
-      );
-      if (o.provider_order_id) await revokeStorePurchase(tx, o.provider as 'xsolla' | 'stripe', o.provider_order_id, clock());
-    });
+  const cancelWebOrder = async (o: WebOrder): Promise<void> => {
+    await store.money.cancelWebOrder({ now: clock() }, { orderId: o.id });
   };
 
   const webCheckout = async (c: Context<Env>) => {
@@ -3377,16 +3283,21 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       if (typeof promoCode !== 'string' || !isPromoCodeShape(promoCode)) fail(400, "that code isn't valid");
       if (!packById(product!.id)) fail(400, 'codes give bonus bucks on beech-buck packs only');
       promo = normalizePromoCode(promoCode);
-      bonus = await promoPreview(me, promo, product!, now);
+      bonus = await (async () => {
+        const r = await store.money.promoPreview({ now }, { userId: me, code: promo!, productId: product!.id, packBucks: bucksIn(product!) });
+        if ('error' in r) fail(r.status, r.error);
+        const bonusCents = (r as { bonusCents: number }).bonusCents;
+        if (bonusCents <= 0) fail(400, 'that code has nothing to give with this pack');
+        return bonusCents;
+      })();
     }
     const offer = await creatorOffer(store, clock(), product!);
     const amount = salePriceCents(product!, offer) ?? fail(404, 'that product is not for sale');
     // a free item has nothing to pay: it's claimed through /store/credit-purchase
     if (amount === 0) fail(400, 'that one is free: claim it in the shop');
-    await db.query(
-      `INSERT INTO web_orders (id, user_id, product_id, amount_cents, sandbox, created_at, creator_submission_id, promo_code)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [id, me, product!.id, amount, cfg.xsolla!.sandbox, now, offer?.id ?? null, promo],
+    await store.money.createWebOrder(
+      { now },
+      { id, userId: me, productId: product!.id, amountCents: amount, sandbox: cfg.xsolla!.sandbox, creatorSubmissionId: offer?.id ?? null, promoCode: promo, provider: 'xsolla' },
     );
     let t: { token: string; orderId: string };
     try {
@@ -3400,11 +3311,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       });
     } catch (e) {
       // the order never got a token: nothing can pay it, so drop it
-      await db.query('DELETE FROM web_orders WHERE id = $1', [id]);
+      await store.money.dropWebOrder({ now }, { orderId: id });
       logEvent('web_checkout_error', { product: product!.id, message: (e as Error).message }, 'ERROR');
       return c.json({ error: 'the checkout could not be opened right now: try again in a minute' }, 502);
     }
-    await db.query('UPDATE web_orders SET provider_order_id = $2 WHERE id = $1', [id, t!.orderId]);
+    await store.money.attachWebOrderProvider({ now }, { orderId: id, providerOrderId: t!.orderId });
     logEvent('web_checkout', { product: product!.id, order: id, sandbox: cfg.xsolla!.sandbox });
     return c.json({ order: id, url: payStationUrl(t!.token, cfg.xsolla!.sandbox), ...(promo ? { promo, bonus: centsToBucks(bonus) } : {}) });
   };
@@ -3413,9 +3324,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const webOrder = async (c: Context<Env>) => {
     const id = c.req.param('id') ?? '';
     if (!isUuid(id)) fail(404, 'no such order');
-    const rows = await db.query<WebOrderRow>('SELECT * FROM web_orders WHERE id = $1 AND user_id = $2', [id, c.get('user').id]);
-    if (!rows[0]) fail(404, 'no such order');
-    return c.json({ order: orderView(rows[0]) });
+    const order = await store.money.webOrder(sctx(), { orderId: id, userId: c.get('user').id });
+    if (!order) fail(404, 'no such order');
+    return c.json({ order: orderView(order!) });
   };
   app.get('/store/web-orders/:id', requireUser, webOrder);
 
@@ -3444,7 +3355,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       logEvent('xsolla_webhook', { type, outcome, order: w.order?.id ?? null, ...extra }, sev);
 
     const userExists = async (id: string | undefined) =>
-      !!id && isUuid(id) && (await db.query<{ id: string }>('SELECT id FROM users WHERE id = $1', [id])).length > 0;
+      !!id && isUuid(id) && (await store.accounts.getProfile(sctx(), { userId: id })) !== null;
 
     if (type === 'user_validation') {
       if (!(await userExists(w.user?.id ?? w.user?.external_id))) {
@@ -3457,23 +3368,21 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // find our order: by Xsolla's order id, else by the id we sent it
     const ours = w.custom_parameters?.web_order ?? w.transaction?.external_id ?? w.billing?.transaction?.external_id;
     const providerId = w.order?.id !== undefined ? String(w.order.id) : null;
-    const find = async () => {
-      if (providerId) {
-        const r = await db.query<WebOrderRow>('SELECT * FROM web_orders WHERE provider_order_id = $1', [providerId]);
-        if (r[0]) return r[0];
-      }
-      if (ours && isUuid(ours)) return (await db.query<WebOrderRow>('SELECT * FROM web_orders WHERE id = $1', [ours]))[0];
-      return undefined;
-    };
+    const find = async () =>
+      (await store.money.findWebOrder(sctx(), {
+        provider: 'xsolla',
+        providerOrderId: providerId,
+        orderId: ours && isUuid(ours) ? ours : null,
+      })) ?? undefined;
 
     if (type === 'order_paid') {
       const o = await find();
-      if (!o || !providerId || o.provider_order_id !== providerId) {
+      if (!o || !providerId || o.providerOrderId !== providerId) {
         log('unknown_order', {}, 'ERROR');
         return c.json(xsollaError('INCORRECT_INVOICE', 'Unknown order'), 400);
       }
       const buyer = w.user?.external_id ?? w.user?.id;
-      if (buyer !== o.user_id) {
+      if (buyer !== o.userId) {
         log('wrong_user', {}, 'ERROR');
         return c.json(xsollaError('INVALID_USER', 'Invalid user'), 400);
       }
@@ -3485,7 +3394,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       }
       // what was paid for must be exactly what we sold: the product, once,
       // and (in US dollars) our price
-      const product = storeProductById(o.product_id)!;
+      const product = storeProductById(o.productId)!;
       const items = w.items ?? [];
       if (items.length !== 1 || items[0].sku !== product.id || Number(items[0].quantity ?? 1) !== 1) {
         log('wrong_items', { items: items.map((i) => i.sku) }, 'ERROR');
@@ -3493,8 +3402,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       }
       const currency = (w.order?.currency ?? '').toUpperCase();
       const paidCents = Math.round(Number(w.order?.amount ?? NaN) * 100);
-      if (currency === 'USD' && paidCents !== Number(o.amount_cents)) {
-        log('wrong_amount', { paid_cents: paidCents, want_cents: Number(o.amount_cents) }, 'ERROR');
+      if (currency === 'USD' && paidCents !== Number(o.amountCents)) {
+        log('wrong_amount', { paid_cents: paidCents, want_cents: Number(o.amountCents) }, 'ERROR');
         return c.json(xsollaError('INCORRECT_AMOUNT', 'Incorrect amount'), 400);
       }
       if (currency && currency !== 'USD') log('local_currency', { currency });
@@ -3546,16 +3455,21 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       if (typeof promoCode !== 'string' || !isPromoCodeShape(promoCode)) fail(400, "that code isn't valid");
       if (!packById(product!.id)) fail(400, 'codes give bonus bucks on beech-buck packs only');
       promo = normalizePromoCode(promoCode);
-      bonus = await promoPreview(me, promo, product!, now);
+      bonus = await (async () => {
+        const r = await store.money.promoPreview({ now }, { userId: me, code: promo!, productId: product!.id, packBucks: bucksIn(product!) });
+        if ('error' in r) fail(r.status, r.error);
+        const bonusCents = (r as { bonusCents: number }).bonusCents;
+        if (bonusCents <= 0) fail(400, 'that code has nothing to give with this pack');
+        return bonusCents;
+      })();
     }
     const offer = await creatorOffer(store, clock(), product!);
     const amount = salePriceCents(product!, offer) ?? fail(404, 'that product is not for sale');
     // a free item has nothing to pay: it's claimed through /store/credit-purchase
     if (amount === 0) fail(400, 'that one is free: claim it in the shop');
-    await db.query(
-      `INSERT INTO web_orders (id, user_id, product_id, amount_cents, sandbox, created_at, creator_submission_id, promo_code, provider)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'stripe')`,
-      [id, me, product!.id, amount, cfg.stripe!.sandbox, now, offer?.id ?? null, promo],
+    await store.money.createWebOrder(
+      { now },
+      { id, userId: me, productId: product!.id, amountCents: amount, sandbox: cfg.stripe!.sandbox, creatorSubmissionId: offer?.id ?? null, promoCode: promo, provider: 'stripe' },
     );
     let s: { sessionId: string; url: string };
     try {
@@ -3568,11 +3482,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       });
     } catch (e) {
       // the order never got a session: nothing can pay it, so drop it
-      await db.query('DELETE FROM web_orders WHERE id = $1', [id]);
+      await store.money.dropWebOrder({ now }, { orderId: id });
       logEvent('stripe_checkout_error', { product: product!.id, message: (e as Error).message }, 'ERROR');
       return c.json({ error: 'the checkout could not be opened right now: try again in a minute' }, 502);
     }
-    await db.query('UPDATE web_orders SET provider_order_id = $2 WHERE id = $1', [id, s!.sessionId]);
+    await store.money.attachWebOrderProvider({ now }, { orderId: id, providerOrderId: s!.sessionId });
     logEvent('stripe_checkout', { product: product!.id, order: id, sandbox: cfg.stripe!.sandbox });
     return c.json({ order: id, url: s!.url, ...(promo ? { promo, bonus: centsToBucks(bonus) } : {}) });
   };
@@ -3616,14 +3530,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
     // find our order: the id we sent in metadata (and client_reference_id)
     const ours = obj.metadata?.web_order ?? obj.client_reference_id;
-    const find = async () => {
-      if (ours && isUuid(ours)) return (await db.query<WebOrderRow>('SELECT * FROM web_orders WHERE id = $1', [ours]))[0];
-      return undefined;
-    };
+    const find = async () =>
+      ours && isUuid(ours)
+        ? ((await store.money.findWebOrder(sctx(), { provider: 'stripe', orderId: ours })) ?? undefined)
+        : undefined;
 
     if (type === 'checkout.session.completed') {
       const o = await find();
-      if (!o || !obj.id || o.provider_order_id !== obj.id) {
+      if (!o || !obj.id || o.providerOrderId !== obj.id) {
         log('unknown_order', {}, 'ERROR');
         return c.json({ error: 'unknown order' }, 400);
       }
@@ -3632,18 +3546,18 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         log('unpaid_session', { payment_status: obj.payment_status }, 'ERROR');
         return c.json({ error: 'session not paid' }, 400);
       }
-      if (obj.metadata?.user_id && obj.metadata.user_id !== o.user_id) {
+      if (obj.metadata?.user_id && obj.metadata.user_id !== o.userId) {
         log('wrong_user', {}, 'ERROR');
         return c.json({ error: 'wrong user' }, 400);
       }
       const currency = (obj.currency ?? '').toUpperCase();
-      if (currency !== 'USD' || Number(obj.amount_total) !== Number(o.amount_cents)) {
-        log('wrong_amount', { amount_total: obj.amount_total, want_cents: Number(o.amount_cents) }, 'ERROR');
+      if (currency !== 'USD' || Number(obj.amount_total) !== Number(o.amountCents)) {
+        log('wrong_amount', { amount_total: obj.amount_total, want_cents: Number(o.amountCents) }, 'ERROR');
         return c.json({ error: 'incorrect amount' }, 400);
       }
       const testPayment = !w.livemode;
       const { granted, promo } = await grantWebOrder(o, obj.id, 'stripe', testPayment);
-      log(granted.length ? 'granted' : 'already', { product: o.product_id, ...(promo ? { promo } : {}) });
+      log(granted.length ? 'granted' : 'already', { product: o.productId, ...(promo ? { promo } : {}) });
       return c.body(null, 200);
     }
 
@@ -3693,36 +3607,30 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const product = realMoneyProductById(productId ?? '');
     if (!product) fail(404, 'no such product');
 
-    const idRows = await db.query<{ provider_sub: string }>(
-      "SELECT provider_sub FROM user_identities WHERE user_id = $1 AND provider = 'steam' LIMIT 1",
-      [me],
-    );
-    const steamId = idRows[0]?.provider_sub;
+    const steamId = await store.accounts.identitySub(sctx(), { userId: me, provider: 'steam' });
     if (!steamId) fail(400, 'sign in through Steam to buy with Steam Wallet');
 
     const now = clock();
     const offer = await creatorOffer(store, clock(), product!);
     const amountCents = salePriceCents(product!, offer) ?? fail(404, 'that product is not for sale');
     if (amountCents === 0) fail(400, 'that one is free: claim it in the shop');
-    const inserted = await db.query<{ order_id: string }>(
-      `INSERT INTO steam_orders (user_id, steam_id, product_id, amount_cents, sandbox, created_at, creator_submission_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING order_id::text AS order_id`,
-      [me, steamId, product!.id, amountCents, cfg.steamStore!.sandbox, now, offer?.id ?? null],
+    const { orderId } = await store.money.createSteamOrder(
+      { now },
+      { userId: me, steamId: steamId!, productId: product!.id, amountCents, sandbox: cfg.steamStore!.sandbox, creatorSubmissionId: offer?.id ?? null },
     );
-    const orderId = inserted[0]!.order_id;
     try {
       const { transId } = await steamInit(cfg.steamStore!, {
         orderId,
-        steamId,
+        steamId: steamId!,
         itemId: product!.steamItemId ?? fail(404, 'that product is not sold on Steam'),
         amountCents,
         description: product!.name,
       });
-      await db.query('UPDATE steam_orders SET trans_id = $2 WHERE order_id = $1', [orderId, transId]);
+      await store.money.attachSteamOrderTrans({ now }, { orderId, transId });
       logEvent('steam_checkout_init', { product: product!.id, order_id: orderId, sandbox: cfg.steamStore!.sandbox });
       return c.json({ orderId });
     } catch (e) {
-      await db.query('DELETE FROM steam_orders WHERE order_id = $1', [orderId]);
+      await store.money.dropSteamOrder({ now }, { orderId });
       logEvent('steam_checkout_error', { product: product!.id, message: (e as Error).message }, 'ERROR');
       return c.json({ error: 'Steam checkout could not be started right now: try again in a minute' }, 502);
     }
@@ -3735,13 +3643,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const oid = String(orderId ?? '').trim();
     if (!isOrderId(oid)) fail(400, 'invalid orderId');
 
-    const rows = await db.query<{ product_id: string; amount_cents: number; creator_submission_id: string | null; sandbox: boolean; status: string }>(
-      'SELECT product_id, amount_cents, creator_submission_id, sandbox, status FROM steam_orders WHERE order_id = $1 AND user_id = $2',
-      [oid, me],
-    );
-    const o = rows[0];
+    const o = await store.money.steamOrder(sctx(), { orderId: oid, userId: me });
     if (!o) fail(404, 'no such order');
-    const product = storeProductById(o!.product_id)!;
+    const product = storeProductById(o!.productId)!;
     if (o!.status === 'paid') return c.json({ ok: true, already: true, grants: product.grants });
     if (o!.status !== 'created') fail(409, `order is ${o!.status}`);
 
@@ -3755,39 +3659,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     }
 
     const now = clock();
-    const granted = await db.withTransaction(async (tx) => {
-      const [order] = await tx.query<{ status: string }>('SELECT status FROM steam_orders WHERE order_id = $1 FOR NO KEY UPDATE', [oid]);
-      if (order?.status === 'paid') return { rows: [] as { purchase_id: string }[], promo: null };
-      // Steam has taken the money: a cancel that landed meanwhile (another
-      // device, the overlay closing) doesn't stop the grant; a refund does
-      // (specs/tla/ShopOrders.tla, SFinGrant)
-      if (order?.status !== 'created' && order?.status !== 'canceled') fail(409, 'the order is no longer open');
-      const rows = await tx.query<{ purchase_id: string }>(
-        `WITH p AS (
-           INSERT INTO purchases (user_id, store, transaction_id, product_id, environment, purchased_at, granted_at)
-           VALUES ($1, 'steam', $2, $3, $4, $5, $5)
-           ON CONFLICT (store, transaction_id) DO NOTHING
-           RETURNING id, user_id
-         ), o AS (
-           UPDATE steam_orders SET status = 'paid', trans_id = $2, paid_at = $5
-            WHERE order_id = $6 AND status IN ('created', 'canceled') AND EXISTS (SELECT 1 FROM p)
-           RETURNING order_id
-         )
-         SELECT p.id AS purchase_id FROM p`,
-        [me, transId, product.id, o!.sandbox ? 'Sandbox' : 'Production', now, oid],
-      );
-      const appliedPromo: { code: string; bonusBucks: number } | null = null;
-      if (rows.length) await grantPurchase(tx, { userId: me, purchaseId: rows[0].purchase_id, product, now });
-      if (rows.length && o!.creator_submission_id && !o!.sandbox) {
-        await awardCheckoutCreatorCredit(createPgStore(tx), tx, {
-          submissionId: o!.creator_submission_id, product, buyer: me, storePurchaseId: rows[0].purchase_id,
-          paidCents: Number(o!.amount_cents), now,
-        });
-      }
-      return { rows, promo: appliedPromo };
-    });
-    logEvent('steam_checkout_paid', { product: product.id, order_id: oid, granted: granted.rows.length > 0 });
-    return c.json({ ok: true, already: granted.rows.length === 0, grants: product.grants, promo: granted.promo ?? undefined });
+    // Steam has taken the money: a cancel that landed meanwhile (another
+    // device, the overlay closing) doesn't stop the grant; a refund does
+    // (specs/tla/ShopOrders.tla, SFinGrant) — money.settleSteamOrder.
+    const settled = await store.money.settleSteamOrder({ now }, { orderId: oid, userId: me, transId });
+    if (settled.status === 'closed') fail(409, 'the order is no longer open');
+    logEvent('steam_checkout_paid', { product: product.id, order_id: oid, granted: settled.status === 'granted' });
+    return c.json({ ok: true, already: settled.status !== 'granted', grants: product.grants });
   });
 
   app.post('/store/steam/cancel', requireUser, async (c) => {
@@ -3795,7 +3673,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const { orderId } = await body<{ orderId?: string }>(c);
     const oid = String(orderId ?? '').trim();
     if (!isOrderId(oid)) fail(400, 'invalid orderId');
-    await db.query("UPDATE steam_orders SET status = 'canceled' WHERE order_id = $1 AND user_id = $2 AND status = 'created'", [oid, me]);
+    await store.money.cancelSteamOrder(sctx(), { orderId: oid, userId: me });
     return c.body(null, 204);
   });
 
@@ -3807,76 +3685,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const redeemLimiter = createRateLimiter(10); // gift card / promo code attempts, per user per minute
   const creditLimiter = createRateLimiter(30); // quotes and credit purchases, per user per minute
 
-  const loadPromo = async (code: string, conn = db, lock = false): Promise<Promo | null> => {
-    const rows = await conn.query<{
-      code: string;
-      kind: string;
-      value: number;
-      applies_to: string | null;
-      max_uses: number | null;
-      uses: number;
-      active: boolean;
-      expires_at: string | null;
-    }>(`SELECT code, kind, value, applies_to, max_uses, uses, active, expires_at FROM promo_codes WHERE code = $1${lock ? ' FOR UPDATE' : ''}`, [code]);
-    const r = rows[0];
-    if (!r) return null;
-    return {
-      code: r.code,
-      kind: r.kind as 'bucks' | 'percent',
-      value: Number(r.value),
-      appliesTo: r.applies_to,
-      maxUses: r.max_uses === null ? null : Number(r.max_uses),
-      uses: Number(r.uses),
-      active: r.active,
-      expiresAt: r.expires_at === null ? null : Number(r.expires_at),
-    };
-  };
-
-  /**
-   * Use a promo code for its bonus beech bucks (specs/tla/PromoBucks.tla):
-   * on its own (`pack` null), or on top of a pack just paid for. One
-   * transaction step holding the code's row lock (FOR UPDATE) for the check
-   * (active, unexpired, under its cap, right for this way, not used by this
-   * player yet), the use, the count and the credit, so two players can't
-   * both take the last use and one player can't use it twice. The code's row
-   * is locked before the player's (creditBalance), in every caller.
-   */
-  const claimPromo = async (
-    tx: Db,
-    me: string,
-    code: string,
-    pack: { product: Product; purchaseId: string } | null,
-    now: number,
-  ): Promise<{ bonusCents: number } | { status: 404 | 409; error: string }> => {
-    const promo = await loadPromo(code, tx, true);
-    if (!promo) return { status: 404, error: "that code isn't valid" };
-    const why = promoBlockedFor(promo, pack ? pack.product.id : null, now);
-    if (why) return { status: 409, error: why };
-    const used = await tx.query('SELECT 1 FROM promo_uses WHERE code = $1 AND user_id = $2 AND bonus_cents IS NOT NULL', [code, me]);
-    if (used.length) return { status: 409, error: 'you’ve already used that code' };
-    const bonus = promoBonusCents(promo, pack ? bucksIn(pack.product) : 0);
-    if (bonus <= 0) return { status: 409, error: 'that code has nothing to give here' };
-    await tx.query(
-      `INSERT INTO promo_uses (code, user_id, product_id, discount_cents, bonus_cents, purchase_id, created_at) VALUES ($1, $2, $3, 0, $4, $5, $6)`,
-      [code, me, pack?.product.id ?? null, bonus, pack?.purchaseId ?? null, now],
-    );
-    await tx.query('UPDATE promo_codes SET uses = uses + 1 WHERE code = $1', [code]);
-    await createPgStore(tx).money.credit({ now, actorId: me }, { userId: me, cents: bonus, kind: 'promo_bonus', ref: `promo:${code}` });
-    return { bonusCents: bonus };
-  };
-  /** what a code would give with this pack right now (checkout's check; nothing is used) */
-  const promoPreview = async (me: string, code: string, product: Product, now: number): Promise<number> => {
-    const promo = await loadPromo(code);
-    if (!promo) fail(404, "that code isn't valid");
-    const why = promoBlockedFor(promo!, product.id, now);
-    if (why) fail(400, why);
-    if ((await db.query('SELECT 1 FROM promo_uses WHERE code = $1 AND user_id = $2 AND bonus_cents IS NOT NULL', [code, me])).length) {
-      fail(400, 'you’ve already used that code');
-    }
-    const bonus = promoBonusCents(promo!, bucksIn(product));
-    if (bonus <= 0) fail(400, 'that code has nothing to give with this pack');
-    return bonus;
-  };
+  // Promo claim/preview and gift-card redeem are BeechStore commands
+  // (money.claimPromo/promoPreview/giftCardState/redeemGiftCard, #330
+  // wave 5): code row locked before the player's, one-use claim,
+  // lifetime counter and credit in one transaction.
   const NO_DISCOUNTS = 'codes give bonus beech bucks now, never money off: redeem it in your account';
 
   // --- players: redeem a gift card or promo code, see credit, buy with credit ---
@@ -3886,44 +3698,30 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const { code } = await body<{ code?: string }>(c);
     const now = clock();
     const hash = isGiftCodeShape(code ?? '') ? hashGiftCode(code!, pepper) : null;
-    const known = hash
-      ? (await db.query<{ status: string; expires_at: string | null }>('SELECT status, expires_at FROM gift_cards WHERE code_hash = $1', [hash]))[0]
-      : undefined;
+    const known = hash ? await store.money.giftCardState({ now }, { codeHash: hash }) : null;
     // not a gift card: a promo code, for its bonus beech bucks on its own
     if (!known) {
       if (!isPromoCodeShape(code ?? '')) fail(404, "that code isn't valid");
       const promoCode = normalizePromoCode(code!);
-      const r = await db.withTransaction(async (tx) => {
-        const got = await claimPromo(tx, me, promoCode, null, now);
-        if (!('bonusCents' in got)) return got;
-        const [u] = await tx.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [me]);
-        return { creditedCents: got.bonusCents, creditCents: Number(u.credit_cents) };
+      const r = await store.transact(async (uow) => {
+        const got = await uow.money.claimPromo({ now, actorId: me }, { userId: me, code: promoCode, pack: null });
+        if ('error' in got) return got;
+        const bal = await uow.money.balance({ now }, { userId: me });
+        return { creditedCents: got.bonusCents, creditCents: bal.creditCents };
       });
       if ('error' in r) fail(r.status, r.error);
       const ok = r as { creditedCents: number; creditCents: number };
       return c.json({ ...ok, credited: ok.creditedCents / BUCK, bucks: ok.creditCents / BUCK, promo: promoCode });
     }
     if (known.status !== 'active') fail(409, known.status === 'redeemed' ? 'that card was already used' : 'that card is disabled');
-    if (known.expires_at !== null && Number(known.expires_at) <= now) fail(409, 'that card has expired');
+    if (known.expiresAt !== null && known.expiresAt <= now) fail(409, 'that card has expired');
     // one transaction: claim the card (only if still active and unexpired —
     // a second redeem racing this one claims nothing), then its beech bucks
     // in (10 cents a buck, a part buck rounded up), paying off any debt first
-    const result = await db.withTransaction(async (tx) => {
-      const [claimed] = await tx.query<{ id: string; amount_cents: number }>(
-        `UPDATE gift_cards SET status = 'redeemed', redeemed_by = $2, redeemed_at = $3
-          WHERE code_hash = $1 AND status = 'active' AND (expires_at IS NULL OR expires_at > $3)
-          RETURNING id, amount_cents`,
-        [hash, me, now],
-      );
-      if (!claimed) return null;
-      const cents = Math.ceil(Number(claimed.amount_cents) / BUCK) * BUCK;
-      const txStore = createPgStore(tx);
-      await txStore.money.credit({ now, actorId: me }, { userId: me, cents, kind: 'gift_card', ref: String(claimed.id) });
-      const bal = await txStore.money.balance({ now }, { userId: me });
-      return { creditedCents: cents, creditCents: bal.creditCents };
-    });
-    if (!result) fail(409, 'that card was just used');
-    return c.json({ ...result!, credited: result!.creditedCents / BUCK, bucks: result!.creditCents / BUCK });
+    const result = await store.money.redeemGiftCard({ now, actorId: me }, { userId: me, codeHash: hash! });
+    if (typeof result === 'string') fail(409, 'that card was just used');
+    const ok = result as { creditedCents: number; creditCents: number };
+    return c.json({ ...ok, credited: ok.creditedCents / BUCK, bucks: ok.creditCents / BUCK });
   };
   app.post('/gift-cards/redeem', requireUser, redeemGiftCard);
   // a gift card or a promo code, whichever it is

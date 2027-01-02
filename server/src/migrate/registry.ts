@@ -313,6 +313,13 @@ export const MAPPERS: TableMapper[] = [
     notes: 'idempotency receipt bound to actor+op+payload digest (migration 59)',
   }),
   M({
+    table: 'refund_obligations',
+    target: 'refundObligations/{store}_{hash(txn)}_{beneficiary}_{component}_{hash(source)}',
+    docPath: (r) =>
+      `refundObligations/${str(r, 'store')}_${sha256(str(r, 'transaction_id'))}_${str(r, 'beneficiary_id')}_${str(r, 'component')}_${sha256(str(r, 'source_ref'))}`,
+    notes: 'component-keyed clawback marker (migration 60, plan §5.2); insert is the exactly-once claim',
+  }),
+  M({
     table: 'creator_royalties',
     target: 'creatorRoyalties/{hash(purchaseRef)} + royaltyStorePurchases sentinel',
     docPath: (r) => `creatorRoyalties/${sha256(str(r, 'purchase_ref'))}`,

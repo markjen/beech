@@ -12,13 +12,11 @@
 // same way) and Google Play real-time developer notifications (Pub/Sub push,
 // authenticated with a Google-signed OIDC token).
 
-import { revokeGrant } from './bucksDb.js';
-import { storeProductById } from './products.js';
 import { X509Certificate } from 'node:crypto';
 import { compactVerify, createRemoteJWKSet, decodeProtectedHeader, jwtVerify, SignJWT, importPKCS8 } from 'jose';
 
 import type { Db } from './db.js';
-import { reverseCreatorCredit } from './creatorCredit.js';
+import { pgLockStoreTransaction, pgRevokePurchase, pgRevokePurchaseById, pgStoreRefunded } from './store/pgPayments.js';
 
 import { APPLE_ROOT_CA_G3_DER_BASE64 } from './appleRoot.js';
 
@@ -202,35 +200,17 @@ export async function googleVoided(
 /**
  * A refund, from any store: the purchase is marked, what it granted
  * expires now, and a pack's beech bucks (plus any promo bonus or traded-in
- * thing's bucks) come back out. Shared by the Apple/Google notification
- * handlers (via `refund()` in app.ts), the Steam `GetReport/v5` sync
- * (`syncSteamRefunds` in steamStore.ts), and admin-issued refunds.
- */
-async function revokePurchaseEffects(
-  tx: Db,
-  purchase: { id: string; user_id: string; product_id: string },
-  now: number,
-): Promise<void> {
-  await tx.query('UPDATE inventory SET expires_at = $2 WHERE purchase_id = $1', [purchase.id, now]);
-  await reverseCreatorCredit(tx, purchase.id, now);
-  // beech bucks (docs/BEECH_BUCKS.md): a pack's bucks (and any promo bonus)
-  // come back out, and so do the bucks of any of its things that were traded in
-  await revokeGrant(tx, { purchaseId: purchase.id, userId: purchase.user_id, product: storeProductById(purchase.product_id), now });
-}
-
-/**
- * Inside a transaction: one store transaction's purchase at a time. Recording
- * a purchase and its refund notification both take this lock, so a refund
- * that lands while the purchase is being recorded is seen by one or the other
- * (specs/tla/ShopOrders.tla, NRecord and NNote).
+ * thing's bucks) come back out, component-keyed (plan §5.2). SQL lives in
+ * store/pgPayments.ts (money.revokePurchase, #330 wave 5); these delegates
+ * keep existing callers (Apple/Google handlers, Steam refund sync, admin
+ * refunds) on the one copy.
  */
 export async function lockStoreTransaction(tx: Db, store: string, transactionId: string): Promise<void> {
-  await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`store:${store}:${transactionId}`]);
+  return pgLockStoreTransaction(tx, store, transactionId);
 }
 
-/** Inside lockStoreTransaction: did the store already tell us this one was refunded? */
 export async function storeRefunded(tx: Db, store: string, transactionId: string): Promise<boolean> {
-  return (await tx.query('SELECT 1 FROM store_refunds WHERE store = $1 AND transaction_id = $2', [store, transactionId])).length > 0;
+  return pgStoreRefunded(tx, store, transactionId);
 }
 
 export async function revokeStorePurchase(
@@ -239,44 +219,13 @@ export async function revokeStorePurchase(
   transactionId: string,
   now: number,
 ): Promise<void> {
-  await db.withTransaction(async (tx) => {
-    // the same lock as recording the purchase (lockStoreTransaction), and the
-    // refund kept even if the purchase isn't recorded yet (specs/tla/ShopOrders.tla)
-    await lockStoreTransaction(tx, store, transactionId);
-    await tx.query(
-      'INSERT INTO store_refunds (store, transaction_id, refunded_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
-      [store, transactionId, now],
-    );
-    const [purchase] = await tx.query<{ id: string; user_id: string; product_id: string }>(
-      `UPDATE purchases SET refunded_at = $3 WHERE store = $1 AND transaction_id = $2 AND refunded_at IS NULL RETURNING id, user_id, product_id`,
-      [store, transactionId, now],
-    );
-    if (!purchase) return;
-    await revokePurchaseEffects(tx, purchase, now);
-  });
+  await pgRevokePurchase(db, store, transactionId, now);
 }
 
-/**
- * Admin-issued refund of a recorded purchase by its internal `purchases.id`.
- * Run inside a transaction. Returns the refunded purchase row, or null if not
- * found or already refunded.
- */
 export async function revokePurchaseById(
   tx: Db,
   purchaseId: string,
   now: number,
 ): Promise<{ id: string; user_id: string; store: string; transaction_id: string; product_id: string } | null> {
-  const [purchase] = await tx.query<{ id: string; user_id: string; store: string; transaction_id: string; product_id: string }>(
-    `UPDATE purchases SET refunded_at = $2 WHERE id = $1 AND refunded_at IS NULL
-     RETURNING id, user_id, store, transaction_id, product_id`,
-    [purchaseId, now],
-  );
-  if (!purchase) return null;
-  if (purchase.store === 'xsolla' || purchase.store === 'stripe') {
-    await tx.query(`UPDATE web_orders SET status = 'refunded' WHERE provider_order_id = $1 AND status = 'paid'`, [purchase.transaction_id]);
-  } else if (purchase.store === 'steam') {
-    await tx.query(`UPDATE steam_orders SET status = 'refunded' WHERE trans_id = $1 AND status = 'paid'`, [purchase.transaction_id]);
-  }
-  await revokePurchaseEffects(tx, purchase, now);
-  return purchase;
+  return pgRevokePurchaseById(tx, purchaseId, now);
 }

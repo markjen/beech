@@ -4,9 +4,9 @@
 // bucks in. Every movement is logged in credit_ledger.
 
 import type { Db } from './db.js';
-import { bucksIn, type Product } from './products.js';
-import { BUCK } from './bucks.js';
+import type { Product } from './products.js';
 import { pgClawBack, pgCredit } from './store/pgEconomy.js';
+import { pgGrantPurchase, pgRefundComponents } from './store/pgPayments.js';
 
 /**
  * Bucks in (CreditIn): pay off debt first, credit the rest, log it. The
@@ -30,16 +30,7 @@ export async function clawBack(db: Db, user: string, cents: number, kind: string
  * the purchase row.
  */
 export async function grantPurchase(db: Db, args: { userId: string; purchaseId: string; product: Product; now: number }): Promise<void> {
-  const { userId, purchaseId, product, now } = args;
-  const bucks = bucksIn(product);
-  if (bucks > 0) await creditBalance(db, userId, bucks * BUCK, 'pack', `purchase:${purchaseId}`, now);
-  const things = product.grants.filter((g) => g.item !== 'bucks');
-  if (!things.length) return;
-  await db.query(
-    `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, purchase_id)
-     SELECT $1, g.item, g.qty, 'shop', $2, $3 FROM unnest($4::text[], $5::int[]) AS g(item, qty)`,
-    [userId, now, purchaseId, things.map((g) => g.item), things.map((g) => g.quantity)],
-  );
+  return pgGrantPurchase(db, args);
 }
 
 /**
@@ -49,20 +40,10 @@ export async function grantPurchase(db: Db, args: { userId: string; purchaseId: 
  * come back out too. Any promo bonus on top of the pack comes back out too.
  */
 export async function revokeGrant(db: Db, args: { purchaseId: string; userId: string; product: Product | undefined; now: number }): Promise<void> {
-  const { purchaseId, userId, product, now } = args;
-  const bucks = product ? bucksIn(product) : 0;
-  if (bucks > 0) await clawBack(db, userId, bucks * BUCK, 'pack_refund', `purchase:${purchaseId}`, now);
-  const traded = await db.query<{ user_id: string; cents: string }>(
-    `SELECT t.user_id, SUM(t.value_cents) AS cents FROM trade_ins t JOIN inventory i ON i.id = t.inventory_id
-      WHERE i.purchase_id = $1 GROUP BY t.user_id ORDER BY t.user_id`,
-    [purchaseId],
-  );
-  for (const t of traded) await clawBack(db, t.user_id, Number(t.cents), 'trade_in_refund', `purchase:${purchaseId}`, now);
-  // a promo's bonus on top of this pack comes back out too; the use stays spent
-  // (specs/tla/PromoBucks.tla, Refund)
-  const bonus = await db.query<{ user_id: string; bonus_cents: number }>(
-    'SELECT user_id, bonus_cents FROM promo_uses WHERE purchase_id = $1 AND bonus_cents IS NOT NULL ORDER BY id',
-    [purchaseId],
-  );
-  for (const b of bonus) await clawBack(db, b.user_id, Number(b.bonus_cents), 'promo_bonus_refund', `purchase:${purchaseId}`, now);
+  // Component-keyed obligations + exactly-once markers live in
+  // store/pgPayments.ts (money.revokePurchase, #330 wave 5); this
+  // delegate is the un-keyed form for callers without a store
+  // transaction id — components claw back in the same order as before.
+  const components = await pgRefundComponents(db, args);
+  for (const c of components) await clawBack(db, c.beneficiaryId, c.cents, c.kind, `purchase:${args.purchaseId}`, args.now);
 }

@@ -7,7 +7,9 @@
 // link-code/edit-session), wave 4 beaches CRUD + shoreWalk (beaches.create/
 // updateMine/listMine/count/resolveMine/linkedNeighbor,
 // readModels.shoreWalk/publicAnchor/beachRating, accounts.isNewAccount;
-// deleteMine/allowance/visitBeach tracked gaps in stubs.ts) — implemented
+// deleteMine/allowance/visitBeach tracked gaps in stubs.ts), wave 5
+// payments (web/Steam orders, promo claim, gift cards —
+// firestorePayments.ts; settle/revoke tracked gaps) — implemented
 // against real Firestore document shapes from plan §4, everything else a
 // tracked NotImplemented. No call sites use this yet; it exists to prove
 // feasibility (parity, worst-case fan-out, contention, latency) on the
@@ -99,7 +101,8 @@
 // sessions(userId, expiresAt) for prune only (listSessions queries
 // userId == alone — single-field — and sorts in memory, unbounded),
 // identities(userId) for
-// list/revocation, accountLinkCodes(userId) for issue;
+// list/revocation, identities(userId, provider) for identitySub,
+// accountLinkCodes(userId) for issue;
 // beaches(stretchEndEligible, stretchKey) for shoreWalk stretch ends,
 // beaches(publicEligible, stars desc, updated_at desc, __name__ asc)
 // for publicAnchor (explicit __name__ asc, not the implicit desc),
@@ -147,6 +150,7 @@ import { FieldPath, type DocumentReference, type Firestore, type Transaction } f
 import { beachJson, normalizeCode, ratingShown, type NodeRow, type Side } from '../shore.js';
 import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
+import { firestorePayments } from './firestorePayments.js';
 import { StoreError } from './types.js';
 import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, MyBeach, UnitOfWork } from './store.js';
 
@@ -657,6 +661,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         const snap = ambientTx ? await ambientTx.get(q) : await q.get();
         return snap.docs.map((d) => String((d.data() as Doc).provider)).sort();
       },
+      identitySub: async (_ctx, { userId, provider }) => {
+        if (!validId(userId)) return null;
+        const q = db.collection('identities').where('userId', '==', userId).where('provider', '==', provider);
+        const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+        return snap.docs[0] ? String((snap.docs[0].data() as Doc).sub) : null;
+      },
       storeAppleRefreshToken: async (_ctx, { sub, clientId, refreshToken }) => {
         if (!sub) return;
         const ref = db.collection('identities').doc(`apple_${sha256(sub)}`);
@@ -1135,6 +1145,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           throw mapAborted(e, 'money.clawBack');
         }
       },
+      // Wave 5 payments shapes (firestorePayments.ts): orders, promo,
+      // gift cards. Settle/revoke are tracked gaps (stubs.ts).
+      ...firestorePayments(db, { ambientTx, runTx, get, userRef, sha256, logId }),
     } as BeechStore['money'],
     merch: stubArea('merch') as unknown as BeechStore['merch'],
     pets: stubArea('pets') as unknown as BeechStore['pets'],

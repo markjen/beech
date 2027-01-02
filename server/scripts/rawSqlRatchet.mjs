@@ -34,14 +34,20 @@
 // linked/nextStretch x5): 435. Wave 4 (catalog/submissions) extracted 20
 // (comments x4, creatorForItem, submission create x3, creator/admin
 // list+detail, review link+apply x5, offers/offer x2, offerById, price
-// history): 415. When extraction PRs lower the count, lower BASELINE in
+// history): 415. Wave 5 (payments/webhooks) extracted 47 (store settle
+// x3, web grant/cancel/create/attach/drop/lookup x11, Xsolla/Stripe
+// webhook find/user x3, Steam identity/create/attach/drop/read/settle/
+// cancel x8, promo load/claim/preview x6, gift-card state/redeem x3,
+// refund tombstone/revoke effects x8, pack grant/refund components x3,
+// admin gift-card issue, Steam refund-sync mark): 368. When extraction
+// PRs lower the count, lower BASELINE in
 // the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 415;
+export const BASELINE = 368;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
