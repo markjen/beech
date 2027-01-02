@@ -9,14 +9,16 @@
 //
 // What never consolidates, and why:
 // - unique items (nautilus): unique_items is authoritative, one live row.
-// - gift rows: each carries its giver row's royalty ref explicitly; merging
-//   would delay royalty reversal until the whole lot trades in.
+// - gift rows: each carries its giver row's royalty ref explicitly; they
+//   stay per-unit (gift quantity is 1), so a traded gift reverses exactly
+//   its own royalty component.
 // - store-purchase rows (purchase_id set): bounded by purchases, already
 //   quantity-aggregated per grant line; refund expiry/clawback key off
 //   purchase_id and stay untouched.
-// - creator credit-shop rows: each unit carries its own royalty, stamped
-//   royalty_ref = 'credit:<row id>' at grant (claimCreditPurchase), which
-//   also excludes them from the index predicate. Non-creator credit rows
+// - creator credit-shop rows: units share their purchase's aggregated
+//   royalty ref ('credit-agg:<uuid>', migration 57; legacy rows
+//   'credit:<row id>'), grouped by unit value at grant, which excludes
+//   them from the index predicate. Non-creator credit rows
 //   (royalty_ref NULL, unit_cents set) consolidate freely: no royalty
 //   exists or can later exist for them.
 // - shop rows with neither purchase nor unit value (pet-adopt refunds):
