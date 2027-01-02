@@ -765,6 +765,8 @@ describe('Firestore BeechStore exemplars', () => {
       { userId: 'u-nits', token: 'edit-nits', touch: true },
     );
     expect(fake.docs.get('users/u-nits/private/editSession')).toMatchObject({ lastSeenAt: ctx.now + 9000 });
+  });
+
   it('beaches CRUD: create gates on beachCount, sentinel conflict, home flip, listMine', async () => {
     const { fake, store } = seeded();
     fake.docs.set('users/u1', { name: 'Store Tester', creditCents: 0, debtCents: 300, beachCount: 1, created_at: ctx.now });

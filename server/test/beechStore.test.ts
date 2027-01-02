@@ -726,6 +726,9 @@ describe('BeechStore wave 4 accounts/auth (Postgres)', () => {
     expect(await store.accounts.checkEditSession({ now: ctx.now + 2000 }, { userId: user, token: 'edit-2', touch: true })).toBe(true);
     const rows = await db.query<{ last_seen_at: string }>('SELECT last_seen_at FROM edit_sessions WHERE user_id = $1', [user]);
     expect(Number(rows[0].last_seen_at)).toBe(ctx.now + 2000);
+  });
+});
+
 describe('BeechStore wave 4 beaches CRUD + shoreWalk (Postgres)', () => {
   async function seedBeach(owner: string, code: string, opts: { home?: boolean; saved?: boolean; createdAt?: number } = {}): Promise<string> {
     const id = randomUUID();
