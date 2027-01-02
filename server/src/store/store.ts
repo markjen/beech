@@ -298,7 +298,9 @@ export interface Beaches {
       inside the tx, sections_rev compare-and-set ('stale-rev' — a
       second device's change is not silently undone), placed-vs-owned
       validation counting every other beach, rows replaced, revision
-      bumped. Caller validated row ids/count and token presence.
+      bumped. Caller resolved ownership (the handler's mine() lookup —
+      both backends replace rows by beach id with no owner check of
+      their own) and validated row ids/count and token presence.
       Write-set bound: <=4 section row inserts/sets + <=4 stale row
       deletes (SECTION_ROWS) + 1 beach row/doc (sections denorm +
       sections_rev). */

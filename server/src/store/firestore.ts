@@ -179,6 +179,7 @@ import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { firestorePayments } from './firestorePayments.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
+import { SECTION_ROWS } from '../sections.js';
 import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, InventoryRow, MyBeach, SandSave, UnitOfWork } from './store.js';
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
@@ -1170,8 +1171,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // and retries this save rather than landing between check and
       // write), owner's beaches + inventory lots for within-bag
       // validation. Lease renewal commits even on over-bag/restored,
-      // as on Postgres. A missing beach reads not-found (Postgres'
-      // lease INSERT would FK-throw in that race; the handler resolved
+      // as on Postgres. A missing beach reads not-found before any
+      // lease write, so no dangling lease/sim subdoc (Postgres' lease
+      // INSERT would FK-throw in that race; the handler resolved
       // ownership first, so this is the deleted-mid-save corner).
       // Write set: beach doc + sand/current + <=1 lease doc.
       saveSand: async (ctx, a) => {
@@ -1189,6 +1191,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             if (cur && cur.holder !== a.leaseHolder && Number(cur.expiresAt ?? 0) > insideNow) {
               return { status: 'leased' as const };
             }
+            if (!beach.exists) return { status: 'not-found' as const };
             tx.set(leaseRef(a.beachId), { holder: a.leaseHolder, expiresAt: insideNow + a.leaseTtlMs });
           } else if (!fence.exists || (fence.data() as Doc).token !== a.editToken) {
             return { status: 'fenced' as const };
@@ -1226,8 +1229,11 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // One tx: edit-session fencing doc + beach doc (sections_rev
       // compare-and-set) + owner's beaches/lots for placed-vs-owned.
       // Writes the sections denorm (comma string + rev) and the
-      // sections/{row} docs together. Write set: beach doc + <=4 row
-      // sets + <=4 stale row deletes.
+      // sections/{row} docs together; every unused slot up to
+      // SECTION_ROWS is deleted, not just slots past the denorm's
+      // length, so a drifted row doc cannot survive (Postgres'
+      // DELETE-all). Write set: beach doc + <=4 row sets + <=4 stale
+      // row deletes.
       saveSections: async (ctx, a) => {
         if (!validId(a.beachId) || !validId(a.userId)) return { status: 'not-found' as const };
         return runTx('beaches.saveSections', async (tx) => {
@@ -1261,7 +1267,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           a.rows.forEach((itemId, row) => {
             tx.set(sectionsCol.doc(String(row)), { itemId, ownerId: a.userId, placedAt: now });
           });
-          for (let row = a.rows.length; row < Math.max(mineHere.length, a.rows.length); row++) {
+          for (let row = a.rows.length; row < SECTION_ROWS; row++) {
             tx.delete(sectionsCol.doc(String(row)));
           }
           return { status: 'saved' as const, rev };

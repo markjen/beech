@@ -1109,7 +1109,7 @@ describe('Firestore wave 5 save/editor + inventory reads', () => {
   });
 
   it('saveSand lease path + takeLease/giveUpLease/leaseState', async () => {
-    const { store } = seededSave();
+    const { fake, store } = seededSave();
     const leaseArgs = (holder: string, over: Record<string, unknown> = {}) =>
       saveArgs({ editToken: null, leaseHolder: holder, ...over });
     expect((await store.beaches.saveSand(ctx, leaseArgs('dev-a'))).status).toBe('saved');
@@ -1130,6 +1130,11 @@ describe('Firestore wave 5 save/editor + inventory reads', () => {
     expect(await store.beaches.leaseState(ctx, { beachId: 'b1' })).toBeNull();
     await expect(store.beaches.takeLease(ctx, { beachId: 'nope', holder: 'dev-a', force: false, ttlMs: 1 }))
       .rejects.toBeInstanceOf(StoreError);
+    // A lease-path save to a missing beach reads not-found and leaves
+    // no dangling lease/sim subdoc behind.
+    expect(await store.beaches.saveSand(ctx, leaseArgs('dev-a', { beachId: 'nope' })))
+      .toEqual({ status: 'not-found' });
+    expect(fake.docs.has('beaches/nope/lease/sim')).toBe(false);
   });
 
   it('saveSections: rev CAS, fencing, over-bag, denorm + row docs', async () => {
@@ -1142,10 +1147,16 @@ describe('Firestore wave 5 save/editor + inventory reads', () => {
     expect(await store.beaches.saveSections(ctx, args({ rev: 1 }))).toEqual({ status: 'stale-rev' });
     expect(await store.beaches.saveSections(ctx, args({ rows: ['section-boardwalk'] })))
       .toEqual({ status: 'over-bag' });
+    // Drifted row docs past the denorm's length (denorm says 1 row)
+    // must not survive a save — Postgres DELETEs every row.
+    fake.docs.set('beaches/b1/sections/2', { itemId: 'section-sand', ownerId: 'u1', placedAt: ctx.now });
+    fake.docs.set('beaches/b1/sections/3', { itemId: 'section-sand', ownerId: 'u1', placedAt: ctx.now });
     expect(await store.beaches.saveSections(ctx, args())).toEqual({ status: 'saved', rev: 3 });
     expect(fake.docs.get('beaches/b1')).toMatchObject({ sections: 'section-sand,section-sand', sections_rev: 3 });
     expect(fake.docs.get('beaches/b1/sections/0')).toMatchObject({ itemId: 'section-sand', ownerId: 'u1' });
     expect(fake.docs.get('beaches/b1/sections/1')).toMatchObject({ itemId: 'section-sand' });
+    expect(fake.docs.has('beaches/b1/sections/2')).toBe(false);
+    expect(fake.docs.has('beaches/b1/sections/3')).toBe(false);
     // Shrinking deletes stale row docs and clears the denorm.
     expect(await store.beaches.saveSections(ctx, args({ rev: 3, rows: [] }))).toEqual({ status: 'saved', rev: 4 });
     expect(fake.docs.get('beaches/b1')).toMatchObject({ sections: null, sections_rev: 4 });
