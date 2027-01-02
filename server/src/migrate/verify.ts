@@ -725,25 +725,32 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
     }
   }
 
-  // Runtime shape: meta/steamOrderSeq must be seeded past the largest
-  // migrated order_id (firestorePayments header), else the first
-  // post-migration createSteamOrder collides. next may legitimately be
-  // higher on a live target that minted orders since the copy.
-  const steamMax = num(
-    (await db.query<{ n: number }>(
-      'SELECT coalesce(max(order_id), 0)::bigint AS n FROM steam_orders',
-      [],
-      'migrate.verify',
-    ))[0].n,
-  );
-  checked++;
-  const seqDoc = target.get('meta/steamOrderSeq');
-  if (!seqDoc || num(seqDoc.next) <= steamMax) {
-    sink.push({
-      kind: 'runtime-shape',
-      subject: 'meta/steamOrderSeq',
-      detail: `next must exceed largest migrated order_id ${steamMax}, target ${seqDoc ? num(seqDoc.next) : 'missing'}`,
-    });
+  // Runtime shape: meta id counters must be seeded past the largest
+  // migrated id (firestorePayments/firestoreLots headers), else the
+  // first post-migration mint collides. next may legitimately be
+  // higher on a live target that minted since the copy.
+  for (const [table, path, column] of [
+    ['steam_orders', 'meta/steamOrderSeq', 'order_id'],
+    ['purchases', 'meta/purchaseSeq', 'id'],
+    ['creator_royalties', 'meta/royaltySeq', 'id'],
+    ['notes', 'meta/noteSeq', 'id'],
+  ] as const) {
+    const max = num(
+      (await db.query<{ n: number }>(
+        `SELECT coalesce(max(${column}), 0)::bigint AS n FROM ${table}`,
+        [],
+        'migrate.verify',
+      ))[0].n,
+    );
+    checked++;
+    const seqDoc = target.get(path);
+    if (!seqDoc || num(seqDoc.next) <= max) {
+      sink.push({
+        kind: 'runtime-shape',
+        subject: path,
+        detail: `next must exceed largest migrated ${column} ${max}, target ${seqDoc ? num(seqDoc.next) : 'missing'}`,
+      });
+    }
   }
   return checked;
 }

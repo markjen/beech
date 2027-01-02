@@ -617,8 +617,8 @@ export interface Beaches {
   listMine(ctx: CommandContext, a: { userId: UserId }): Promise<MyBeach[]>;
   /** How many beaches I may have: one plus each unexpired extra-beach
       item owned, capped (limits.beachAllowance). ctx.now is the
-      caller's clock reading for item expiry. 0 writes. Firestore form
-      waits on the inventory-lot shape (stubs.ts). */
+      caller's clock reading for item expiry. 0 writes. Firestore:
+      aggregates the user's live extra-beach lots. */
   allowance(ctx: CommandContext, a: { userId: UserId }): Promise<number>;
   /** How many beaches I have. 0 writes (Firestore: beachCount counter). */
   count(ctx: CommandContext, a: { userId: UserId }): Promise<number>;
@@ -858,17 +858,15 @@ export interface Economy {
       pull_state only if still free at the count pullHistory read;
       on a win it also logs the pull and grants the prize lot, on a
       miss only the claim runs (the go is spent). False = cooling
-      down / lost race, nothing written. Write-set bound: <=3
-      (pull_state + pull log + inventory lot). Firestore form waits
-      on the inventory-lot grant shape with gift/trade/buy
-      (stubs.ts). */
+      down / lost race, nothing written. Write-set bound: <=4
+      (pull_state + pull log + inventory lot + user bagTotals).
+      Firestore: firestoreLots.ts. */
   claimPull(ctx: CommandContext, a: { userId: UserId; pool: string; missed: boolean; item: string; rarity: string; waitMs: number; count: number }): Promise<boolean>;
   /** Paid go: debit the price only if covered, log spend + pull,
       grant the prize — one statement, all or nothing; a miss
       deducts and grants nothing. Null = balance didn't cover it,
       nothing changed. Write-set bound: <=4 (user + ledger + pull
-      log + inventory lot). Firestore form waits on the lot grant
-      shape as claimPull (stubs.ts). */
+      log + inventory lot). Firestore: firestoreLots.ts. */
   claimPaidPull(ctx: CommandContext, a: { userId: UserId; pool: string; priceCents: number; item: string | null; rarity: string | null }): Promise<{ bucks: number } | null>;
   /** The found collection: newest 200 dig finds + per-item totals
       past the cap. 0 writes; Firestore: users/{id}/pulls where
@@ -888,8 +886,8 @@ export interface Economy {
       statement re-checks the meter, logs the find (created_at
       strictly increasing per player) and grants the lot. False =
       a racing stroke claimed it first; metres stay banked.
-      Write-set bound: <=3 (dig_state + pull log + inventory lot).
-      Firestore form waits on the lot grant shape (stubs.ts). */
+      Write-set bound: <=4 (dig_state + pull log + inventory lot +
+      user bagTotals). Firestore: firestoreLots.ts. */
   claimDigFind(ctx: CommandContext, a: { userId: UserId; day: string; thresholdM: number; item: string; rarity: string }): Promise<boolean>;
   /** Move one owned unit to the recipient (resolved from their beach code
       by the caller), log it, fold its inbox row — one statement, sender
@@ -897,9 +895,10 @@ export interface Economy {
       accepted and bound to actor + operation + payload digest with the
       result stored as a receipt (plan §3.1); it is not yet mandatory
       because the gift clients don't send one — replay/conflict semantics
-      apply whenever it is present. Write-set bound: <=5 writes (giver lot
-      decrement, recipient lot, gift log, unique_items owner, inbox row)
-      + <=1 receipt. */
+      apply whenever it is present. Write-set bound: <=7 writes (giver lot
+      decrement, recipient lot, gift log, unique_items owner, inbox row,
+      giver + recipient user docs for bagTotals/inboxSeq) + <=1 receipt.
+      Firestore: firestoreLots.ts. */
   giftItem(ctx: CommandContext, a: { from: UserId; to: UserId; toBeach: BeachId; item: string; perHourLimit: number }): Promise<GiftItemResult>;
   /** Trade lines in, every line or none, player row locked. Lines are
       pre-merged by item (<=20 lines, <=50 units each, caller-validated).
@@ -922,16 +921,16 @@ export interface Economy {
       completing every counted step also claims the bonus marker +
       gift once. Caller resolved the step definition (gift,
       server-check) and the bonus parameters. Write-set bound:
-      <=4 (step + gift lot + bonus marker + bonus lot). Firestore
-      form waits on the lot grant shape (stubs.ts). */
+      <=5 (step + gift lot + bonus marker + bonus lot + user
+      bagTotals). Firestore: firestoreLots.ts. */
   guideStep(ctx: CommandContext, a: { userId: UserId; step: string; gift: string | null; bonusGift: string; bonusSteps: number }): Promise<{ isNew: boolean; gift: string | null; bonus: string | null }>;
   /** Legacy-referral settle: if the invitee came through an invite
       before the buck bonus and has done enough counted guide
       steps, qualify them and give the inviter the next ladder
       rung (unique rank per inviter, retrying rank races) + inbox
-      row, one statement. No-op otherwise. Write-set bound: <=3
-      (referral + gift lot + inbox). Firestore form waits on the
-      lot grant shape (stubs.ts). */
+      row, one statement. No-op otherwise. Write-set bound: <=4
+      (referral + gift lot + inbox + inviter user doc).
+      Firestore: firestoreLots.ts. */
   settleReferral(ctx: CommandContext, a: { inviteeId: UserId; settleSteps: number }): Promise<void>;
   /** Claim an invite once (Invites.tla ClaimAtomic): referral row
       with its rank (unique per inviter, cap-bounded; rank races
@@ -941,8 +940,8 @@ export interface Economy {
       'too-old' = past the new-player claim window (nothing
       written); 'already' = a referral already exists. Write-set
       bound: referral + <=2 credit/ledger pairs + guide step +
-      inbox. Firestore form waits on the referralRanks sentinel +
-      inbox-sequence composition landing together (stubs.ts). */
+      inbox + inviter user doc (inboxSeq). Firestore:
+      firestoreLots.ts (referralRanks sentinel). */
   claimReferral(ctx: CommandContext, a: { inviteeId: UserId; inviterId: UserId; code: string; bonusBucks: number; bonusCents: number; cap: number; claimWindowMs: number }): Promise<{ status: 'claimed'; rank: number | null } | { status: 'already' | 'too-old' }>;
   /** Your invites: home code + who joined and what each earned,
       oldest first. 0 writes; Firestore: referrals where
@@ -1536,9 +1535,9 @@ export interface Comms {
       — a non-sent gift writes nothing), so the ambient tx stays
       healthy and the composer decides what the outcome means; do
       not rely on rollback to undo earlier composed writes.
-      Write-set bound: <=1 note + <=1 rating + <=1 inbox row/fold +
-      the gift's bound when item is set. Firestore form waits on the
-      gift inventory-lot shape + note-limit/suspension shapes (stubs.ts). */
+      Write-set bound: <=2 note (note + noteSeq) + <=2 rating
+      (rating + beach counters) + <=1 inbox row/fold + the gift's
+      bound when item is set. Firestore: firestoreLots.ts. */
   visitBeach(ctx: CommandContext, a: {
     userId: UserId; ownerId: UserId; beachId: BeachId;
     shells: number | null; note: string | null; quick: boolean; item: string | null;
@@ -2151,9 +2150,8 @@ export interface AdminQueries {
   forgiveDebt(ctx: CommandContext, a: { userId: UserId; requestedBucks: number | null; reason: string; actor: string }): Promise<{ forgiven: number; before: AdminBalance; after: AdminBalance } | 'not-found' | 'no-debt'>;
   /** Refund a recorded purchase (revokePurchaseById: tombstone,
       component clawback) with its audit line, one transaction,
-      purchase row locked first. Firestore form waits with
-      money.revokePurchase (stubs.ts). Write-set bound:
-      revokePurchase's + 1 audit. */
+      purchase row locked first. Firestore: firestoreLots.ts.
+      Write-set bound: revokePurchase's + 1 audit. */
   refundPurchase(ctx: CommandContext, a: { purchaseId: string; reason: string; actor: string }): Promise<{ purchaseId: string; refundedAt: number; user: { id: UserId; bucks: number; debt: number } } | 'not-found' | 'already-refunded'>;
   /** Reported notes (open only unless all), sender/recipient
       joined, sender report count. Privacy-authoritative (§2.7):

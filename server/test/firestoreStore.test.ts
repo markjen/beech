@@ -2634,3 +2634,465 @@ describe('Firestore gaps wave: leaderboard/votes/link/allowance', () => {
     expect((fake.docs.get('beaches/b2')?.neighbors as Data).left).toBeNull();
   });
 });
+
+describe('Firestore inventory-lot wave: gift/trade/buy/settle/revoke/grants/visit', () => {
+  const lctx = { now: 1_700_100_000_000 };
+  function seededLots() {
+    const fake = new FakeFirestore();
+    const user = (id: string, extra: Data = {}) =>
+      fake.docs.set(`users/${id}`, {
+        creditCents: 0, debtCents: 0, name: id, createdAt: lctx.now - 1000,
+        inboxSeq: 0, unreadInboxCount: 0, bagTotals: {}, ...extra,
+      });
+    user('giver'); user('getter'); user('creator'); user('buyer', { creditCents: 10000 });
+    fake.docs.set('beaches/bg', {
+      name: 'Getter', beach_name: 'Getter beach', owner_id: 'getter', code: 'GETTER',
+      created_at: String(lctx.now), on_shore: true, saved: true, items: {},
+      rating_count: 0, rating_avg: null, neighbors: { left: null, right: null },
+    });
+    const lot = (userId: string, id: string, extra: Data = {}) =>
+      fake.docs.set(`users/${userId}/inventory/${id}`, {
+        itemId: 'parasol', quantity: 1, source: 'pull', acquiredAt: lctx.now - 10000,
+        expiresAt: null, purchaseId: null, unitCents: null, royaltyRef: null, ...extra,
+      });
+    return { fake, store: createFirestoreStore(fake as unknown as Firestore), user, lot };
+  }
+  const lotsOf = (fake: FakeFirestore, userId: string) =>
+    [...fake.docs.entries()].filter(([p]) => p.startsWith(`users/${userId}/inventory/`))
+      .map(([p, d]) => ({ id: p.split('/').pop()!, ...d }));
+
+  it('gift moves oldest lot, synthesizes royalty ref, inbox + bagTotals, receipt replay', async () => {
+    const { fake, store, lot } = seededLots();
+    lot('giver', '10', { quantity: 2, acquiredAt: lctx.now - 20000 });
+    lot('giver', '11', { quantity: 1, acquiredAt: lctx.now - 10000, royaltyRef: 'credit-agg:x', source: 'shop', unitCents: 100 });
+    fake.docs.set('users/giver', { ...fake.docs.get('users/giver'), bagTotals: { parasol: 3 } });
+    const c = { ...lctx, requestId: 'gift-1' };
+    const sent = await store.economy.giftItem(c, { from: 'giver', to: 'getter', toBeach: 'bg', item: 'parasol', perHourLimit: 5 });
+    expect(sent).toMatchObject({ status: 'sent', replayed: false });
+    expect(fake.docs.get('users/giver/inventory/10')?.quantity).toBe(1);
+    const got = lotsOf(fake, 'getter');
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ source: 'gift', quantity: 1, royaltyRef: 'credit:10' });
+    expect(fake.docs.get('users/giver')?.bagTotals).toEqual({ parasol: 2 });
+    expect(fake.docs.get('users/getter')?.bagTotals).toEqual({ parasol: 1 });
+    expect(fake.docs.get('users/getter')?.unreadInboxCount).toBe(1);
+    const replay = await store.economy.giftItem(c, { from: 'giver', to: 'getter', toBeach: 'bg', item: 'parasol', perHourLimit: 5 });
+    expect(replay).toMatchObject({ status: 'sent', replayed: true });
+    expect(lotsOf(fake, 'getter')).toHaveLength(1);
+    expect(await store.economy.giftItem(lctx, { from: 'giver', to: 'getter', toBeach: 'bg', item: 'nope', perHourLimit: 5 }))
+      .toEqual({ status: 'not-owned' });
+    fake.docs.set('users/getter/blocks/giver', { createdAt: lctx.now });
+    expect(await store.economy.giftItem(lctx, { from: 'giver', to: 'getter', toBeach: 'bg', item: 'parasol', perHourLimit: 5 }))
+      .toEqual({ status: 'blocked' });
+  });
+
+  it('trade-in newest-first, royalty component reversal, short/not-tradeable, replay', async () => {
+    const { fake, store, lot } = seededLots();
+    // Creator lot: 4 units @100c, aggregated royalty 120c (30/unit).
+    lot('buyer', '20', { quantity: 4, source: 'shop', unitCents: 100, royaltyRef: 'credit-agg:buy1', acquiredAt: lctx.now - 5000 });
+    lot('buyer', '21', { quantity: 2, source: 'pull', acquiredAt: lctx.now - 9000 });
+    fake.docs.set('users/buyer', { ...fake.docs.get('users/buyer'), bagTotals: { parasol: 6 } });
+    const { createHash } = await import('node:crypto');
+    const royaltyId = createHash('sha256').update('credit-agg:buy1').digest('hex');
+    fake.docs.set(`creatorRoyalties/${royaltyId}`, {
+      id: 7, legacyId: 7, submissionId: 'sub1', creatorUserId: 'creator', buyerUserId: 'buyer',
+      productId: 'creator_x', purchaseRef: 'credit-agg:buy1', storePurchaseId: null,
+      salePriceCents: 400, creditCents: 120, units: 4, reversedUnits: 0, reversedCents: 0,
+      refundedAt: null, createdAt: lctx.now - 5000,
+    });
+    fake.docs.set('itemSubmissions/sub1', { salesCount: 4, totalCreditEarnedCents: 120 });
+    fake.docs.set('users/creator', { ...fake.docs.get('users/creator'), creditCents: 120 });
+    const c = { ...lctx, requestId: 'trade-1' };
+    const traded = await store.economy.tradeIn(c, { userId: 'buyer', lines: [{ item: 'parasol', quantity: 3, listCents: 50 }] });
+    expect(traded).toMatchObject({ status: 'traded', lines: [{ item: 'parasol', quantity: 3, cents: 300 }], replayed: false });
+    expect(fake.docs.get('users/buyer/inventory/20')?.quantity).toBe(1);
+    expect(fake.docs.get(`creatorRoyalties/${royaltyId}`)).toMatchObject({ reversedUnits: 3, reversedCents: 90, refundedAt: null });
+    expect(fake.docs.get('users/creator')).toMatchObject({ creditCents: 30, debtCents: 0 });
+    expect(fake.docs.get('itemSubmissions/sub1')).toMatchObject({ salesCount: 1, totalCreditEarnedCents: 30 });
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('tradeIns/'))).toHaveLength(1);
+    const replay = await store.economy.tradeIn(c, { userId: 'buyer', lines: [{ item: 'parasol', quantity: 3, listCents: 50 }] });
+    expect(replay).toMatchObject({ status: 'traded', replayed: true });
+    expect(await store.economy.tradeIn(lctx, { userId: 'buyer', lines: [{ item: 'parasol', quantity: 99, listCents: 50 }] }))
+      .toMatchObject({ status: 'short', item: 'parasol' });
+    fake.docs.set('uniqueItems/nautilus', { ownerId: 'buyer', foundBy: 'buyer', foundAt: lctx.now });
+    expect(await store.economy.tradeIn(lctx, { userId: 'buyer', lines: [{ item: 'nautilus', quantity: 1, listCents: 50 }] }))
+      .toEqual({ status: 'not-tradeable', item: 'nautilus' });
+  });
+
+  it('credit-shop buy: debit, mergeable consolidates, creator lot + royalty, receipt/insufficient', async () => {
+    const { fake, store, lot } = seededLots();
+    lot('buyer', '30', { itemId: 'towel', quantity: 1, source: 'shop', unitCents: 50, acquiredAt: lctx.now - 9000 });
+    fake.docs.set('itemSubmissions/sub1', { salesCount: 0, totalCreditEarnedCents: 0 });
+    const args = {
+      userId: 'buyer', ref: 'basket', paidCents: 300, freeOnly: false,
+      payload: { basket: ['towel', 'parasol'] },
+      grant: [
+        { item: 'towel', quantity: 2, unitCents: 50, mergeable: true, royaltyRef: null },
+        { item: 'parasol', quantity: 2, unitCents: 100, mergeable: false, royaltyRef: 'credit-agg:buy2' },
+      ],
+      royalties: [{
+        offerId: 'sub1', creatorId: 'creator', productId: 'creator_x', offerStatus: 'approved',
+        ref: 'credit-agg:buy2', paidCents: 200, units: 2, creditCents: 60,
+      }],
+    };
+    const c = { ...lctx, requestId: 'buy-1' };
+    expect(await store.money.creditPurchaseReceipt(c, { userId: 'buyer', ref: 'basket', freeOnly: false, payload: args.payload })).toBeNull();
+    const bought = await store.money.claimCreditPurchase(c, args);
+    expect(bought).toMatchObject({ status: 'granted', paidCents: 300, creditCents: 9700 });
+    expect(fake.docs.get('users/buyer/inventory/30')?.quantity).toBe(3);
+    const parasols = lotsOf(fake, 'buyer').filter((l) => l.itemId === 'parasol');
+    expect(parasols).toHaveLength(1);
+    expect(parasols[0]).toMatchObject({ quantity: 2, royaltyRef: 'credit-agg:buy2', unitCents: 100 });
+    expect(fake.docs.get('users/creator')?.creditCents).toBe(60);
+    expect(fake.docs.get('itemSubmissions/sub1')).toMatchObject({ salesCount: 2, totalCreditEarnedCents: 60 });
+    expect(await store.money.claimCreditPurchase(c, args)).toMatchObject({ status: 'already', paidCents: 300 });
+    expect(await store.money.claimCreditPurchase({ ...lctx, requestId: 'buy-2' }, { ...args, paidCents: 999999 }))
+      .toMatchObject({ status: 'insufficient' });
+    // Insufficient claimed no receipt: top-up + same requestId succeeds.
+    fake.docs.set('users/buyer', { ...fake.docs.get('users/buyer'), creditCents: 2000000 });
+    expect(await store.money.claimCreditPurchase({ ...lctx, requestId: 'buy-2' }, { ...args, paidCents: 999999 }))
+      .toMatchObject({ status: 'granted' });
+  });
+
+  it('settle store purchase grants lots, duplicate already, revoke expires + claws once, tombstone wins', async () => {
+    const { fake, store } = seededLots();
+    const settle = () => store.money.settleStorePurchase(lctx, {
+      userId: 'buyer', store: 'apple', transactionId: 'txn1', productId: 'pack_founder',
+      environment: 'Production', purchasedAt: lctx.now, awardCreator: false,
+    });
+    const granted = await settle();
+    expect(granted.status).toBe('granted');
+    expect(granted.purchaseId).toBeTruthy();
+    expect(lotsOf(fake, 'buyer').filter((l) => Number(l.quantity) > 0)).toHaveLength(5);
+    expect(await settle()).toMatchObject({ status: 'already', ownerId: 'buyer' });
+    expect(await store.money.revokePurchase(lctx, { store: 'apple', transactionId: 'txn1' })).toBe('revoked');
+    for (const l of lotsOf(fake, 'buyer')) expect(l.expiresAt).toBe(lctx.now);
+    expect(await store.money.revokePurchase(lctx, { store: 'apple', transactionId: 'txn1' })).toBe('already');
+    // Refund-before-purchase: tombstone, then settle answers refunded.
+    expect(await store.money.revokePurchase(lctx, { store: 'apple', transactionId: 'txn2' })).toBe('unknown');
+    expect(await store.money.settleStorePurchase(lctx, {
+      userId: 'buyer', store: 'apple', transactionId: 'txn2', productId: 'pack_founder',
+      environment: 'Production', purchasedAt: lctx.now, awardCreator: false,
+    })).toMatchObject({ status: 'refunded' });
+  });
+
+  it('settle web order with promo, cancel refunds; steam settle + admin refund', async () => {
+    const { fake, store } = seededLots();
+    fake.docs.set('webOrders/wo1', {
+      userId: 'buyer', productId: 'pack_founder', amountCents: 999, sandbox: false,
+      createdAt: lctx.now, creatorSubmissionId: null, promoCode: 'BONUS',
+      provider: 'stripe', providerOrderId: 'pi_1', status: 'created', paidAt: null,
+    });
+    fake.docs.set('promoCodes/BONUS', {
+      kind: 'bucks', value: 5, appliesTo: null, maxUses: null, uses: 0, active: true, expiresAt: null,
+    });
+    const before = Number(fake.docs.get('users/buyer')?.creditCents);
+    const settled = await store.money.settleWebOrder(lctx, {
+      orderId: 'wo1', provider: 'stripe', providerOrderId: 'pi_1', testPayment: false,
+    });
+    expect(settled).toEqual({ status: 'granted', promo: 'bonus:50' });
+    expect(Number(fake.docs.get('users/buyer')?.creditCents)).toBe(before + 50);
+    expect(fake.docs.get('webOrders/wo1')?.status).toBe('paid');
+    expect(await store.money.settleWebOrder(lctx, {
+      orderId: 'wo1', provider: 'stripe', providerOrderId: 'pi_1', testPayment: false,
+    })).toEqual({ status: 'already', promo: null });
+    await store.money.cancelWebOrder(lctx, { orderId: 'wo1' });
+    expect(fake.docs.get('webOrders/wo1')?.status).toBe('refunded');
+    // Promo bonus clawed back exactly once (pack has no bucks component).
+    expect(Number(fake.docs.get('users/buyer')?.creditCents)).toBe(before);
+    await store.money.cancelWebOrder(lctx, { orderId: 'wo1' });
+    expect(Number(fake.docs.get('users/buyer')?.creditCents)).toBe(before);
+
+    fake.docs.set('steamOrders/42', {
+      userId: 'buyer', steamId: 's1', productId: 'item_parasol', amountCents: 99,
+      sandbox: false, createdAt: lctx.now, creatorSubmissionId: null,
+      transId: null, status: 'created', paidAt: null,
+    });
+    expect(await store.money.settleSteamOrder(lctx, { orderId: '42', userId: 'buyer', transId: 'st1' }))
+      .toEqual({ status: 'granted' });
+    expect(fake.docs.get('steamOrders/42')).toMatchObject({ status: 'paid', transId: 'st1' });
+    const purchase = [...fake.docs.entries()].find(([p, d]) => p.startsWith('purchases/') && d.store === 'steam');
+    const refunded = await store.admin.refundPurchase(lctx, {
+      purchaseId: String(purchase![1].legacyId), reason: 'test', actor: 'admin',
+    });
+    expect(refunded).toMatchObject({ refundedAt: lctx.now });
+    expect(fake.docs.get('steamOrders/42')?.status).toBe('refunded');
+    expect(await store.admin.refundPurchase(lctx, {
+      purchaseId: String(purchase![1].legacyId), reason: 'test', actor: 'admin',
+    })).toBe('already-refunded');
+    expect(await store.admin.refundPurchase(lctx, { purchaseId: '999999', reason: '', actor: 'admin' }))
+      .toBe('not-found');
+  });
+
+  it('pull/dig/guide/referral grants consolidate reward lots', async () => {
+    const { fake, store } = seededLots();
+    fake.docs.set('users/giver/pullState/daily', { count: 0, nextAt: 0 });
+    expect(await store.economy.claimPull(lctx, {
+      userId: 'giver', pool: 'daily', missed: false, item: 'towel', rarity: 'common', waitMs: 1000, count: 0,
+    })).toBe(true);
+    expect(await store.economy.claimPull(lctx, {
+      userId: 'giver', pool: 'daily', missed: false, item: 'towel', rarity: 'common', waitMs: 1000, count: 0,
+    })).toBe(false);
+    expect(await store.economy.claimPaidPull(lctx, {
+      userId: 'buyer', pool: 'vending', priceCents: 100, item: 'towel', rarity: 'rare',
+    })).toMatchObject({ bucks: 990 });
+    fake.docs.set('users/giver/private/digState', { day: '2023-11-14', finds: 0, meterM: 50, lastBankAt: lctx.now });
+    expect(await store.economy.claimDigFind(lctx, {
+      userId: 'giver', day: '2023-11-14', thresholdM: 20, item: 'towel', rarity: 'common',
+    })).toBe(true);
+    // Pull + dig towels consolidated into one pull-source lot.
+    const towels = lotsOf(fake, 'giver').filter((l) => l.itemId === 'towel');
+    expect(towels).toHaveLength(1);
+    expect(towels[0].quantity).toBe(2);
+    const step = await store.economy.guideStep(lctx, {
+      userId: 'giver', step: 'first', gift: 'shell', bonusGift: 'gem', bonusSteps: 1,
+    });
+    expect(step).toEqual({ isNew: true, gift: 'shell', bonus: 'gem' });
+    expect(await store.economy.guideStep(lctx, {
+      userId: 'giver', step: 'first', gift: 'shell', bonusGift: 'gem', bonusSteps: 1,
+    })).toEqual({ isNew: false, gift: null, bonus: null });
+    const claimed = await store.economy.claimReferral(lctx, {
+      inviteeId: 'getter', inviterId: 'giver', code: 'GIVER', bonusBucks: 10,
+      bonusCents: 100, cap: 5, claimWindowMs: 86400000,
+    });
+    expect(claimed).toEqual({ status: 'claimed', rank: 1 });
+    expect(fake.docs.get('users/getter')?.creditCents).toBe(100);
+    expect(fake.docs.get('users/giver')?.creditCents).toBe(100);
+    expect(await store.economy.claimReferral(lctx, {
+      inviteeId: 'getter', inviterId: 'giver', code: 'GIVER', bonusBucks: 10,
+      bonusCents: 100, cap: 5, claimWindowMs: 86400000,
+    })).toEqual({ status: 'already' });
+    // Legacy settle: unqualified referral + enough counted steps.
+    fake.docs.set('referrals/buyer', {
+      inviterId: 'giver', code: 'GIVER', createdAt: lctx.now - 1000,
+      qualifiedAt: null, rewardRank: null, rewardItem: null, bonusBucks: null,
+    });
+    fake.docs.set('users/buyer/guideSteps/a', { doneAt: lctx.now });
+    await store.economy.settleReferral(lctx, { inviteeId: 'buyer', settleSteps: 1 });
+    expect(fake.docs.get('referrals/buyer')).toMatchObject({ rewardRank: 2 });
+    expect(fake.docs.get('referrals/buyer')?.qualifiedAt).toBe(lctx.now);
+  });
+
+  it('visit: gift+note+rating together, rating counters, limits and suspension', async () => {
+    const { fake, store, lot } = seededLots();
+    lot('giver', '40', { quantity: 1 });
+    const visited = await store.comms.visitBeach(lctx, {
+      userId: 'giver', ownerId: 'getter', beachId: 'bg', shells: 5,
+      note: 'nice beach', quick: false, item: 'parasol', day: '2023-11-14',
+      notesPerHour: 5, notesPerBeachDay: 5, ratingEveryMs: 1000, giftPerHourLimit: 5,
+    });
+    expect(visited).toEqual({ status: 'visited' });
+    expect(lotsOf(fake, 'getter')).toHaveLength(1);
+    expect(fake.docs.get('beaches/bg')).toMatchObject({ rating_count: 1, rating_avg: 5 });
+    const notes = [...fake.docs.entries()].filter(([p]) => p.startsWith('notes/'));
+    expect(notes).toHaveLength(1);
+    expect(notes[0][1]).toMatchObject({ body: 'nice beach', hiddenAt: null });
+    const inbox = [...fake.docs.entries()].filter(([p]) => p.startsWith('users/getter/inbox/'));
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0][1]).toMatchObject({ kind: 'visit', shells: 5, itemId: 'parasol' });
+    // Rating change inside the window is rate-limited; same shells is a no-op visit.
+    expect(await store.comms.visitBeach({ now: lctx.now + 100 }, {
+      userId: 'giver', ownerId: 'getter', beachId: 'bg', shells: 3,
+      note: null, quick: false, item: null, day: '2023-11-14',
+      notesPerHour: 5, notesPerBeachDay: 5, ratingEveryMs: 1000, giftPerHourLimit: 5,
+    })).toEqual({ status: 'rating-rate-limited' });
+    fake.docs.set('users/giver', { ...fake.docs.get('users/giver'), notesSuspendedUntil: lctx.now + 99999 });
+    expect(await store.comms.visitBeach(lctx, {
+      userId: 'giver', ownerId: 'getter', beachId: 'bg', shells: null,
+      note: 'again', quick: false, item: null, day: '2023-11-14',
+      notesPerHour: 5, notesPerBeachDay: 5, ratingEveryMs: 1000, giftPerHourLimit: 5,
+    })).toMatchObject({ status: 'notes-suspended' });
+    // Rating alone folds into the day row and updates counters.
+    expect(await store.comms.visitBeach({ now: lctx.now + 2000 }, {
+      userId: 'buyer', ownerId: 'getter', beachId: 'bg', shells: 3,
+      note: null, quick: false, item: null, day: '2023-11-14',
+      notesPerHour: 5, notesPerBeachDay: 5, ratingEveryMs: 1000, giftPerHourLimit: 5,
+    })).toEqual({ status: 'visited' });
+    expect(fake.docs.get('beaches/bg')).toMatchObject({ rating_count: 2, rating_avg: 4 });
+    expect([...fake.docs.keys()].some((p) => p.includes('fold_rating_bg_2023-11-14'))).toBe(true);
+  });
+
+  it('trade aggregates same-ref royalty components; guide doneAt and ghost buyer guarded', async () => {
+    const { fake, store, lot } = seededLots();
+    lot('buyer', '50', { quantity: 2, source: 'shop', unitCents: 100, royaltyRef: 'credit-agg:multi', acquiredAt: lctx.now - 5000 });
+    lot('buyer', '51', { quantity: 2, source: 'shop', unitCents: 100, royaltyRef: 'credit-agg:multi', acquiredAt: lctx.now - 4000 });
+    fake.docs.set('users/buyer', { ...fake.docs.get('users/buyer'), bagTotals: { parasol: 4 } });
+    const { createHash } = await import('node:crypto');
+    const royaltyId = createHash('sha256').update('credit-agg:multi').digest('hex');
+    fake.docs.set(`creatorRoyalties/${royaltyId}`, {
+      id: 9, legacyId: 9, submissionId: 'sub1', creatorUserId: 'creator', buyerUserId: 'buyer',
+      productId: 'creator_x', purchaseRef: 'credit-agg:multi', storePurchaseId: null,
+      salePriceCents: 400, creditCents: 120, units: 4, reversedUnits: 0, reversedCents: 0,
+      refundedAt: null, createdAt: lctx.now - 5000,
+    });
+    fake.docs.set('itemSubmissions/sub1', { salesCount: 4, totalCreditEarnedCents: 120 });
+    fake.docs.set('users/creator', { ...fake.docs.get('users/creator'), creditCents: 120 });
+    const traded = await store.economy.tradeIn(lctx, { userId: 'buyer', lines: [{ item: 'parasol', quantity: 4, listCents: 50 }] });
+    expect(traded).toMatchObject({ status: 'traded' });
+    expect(fake.docs.get(`creatorRoyalties/${royaltyId}`)).toMatchObject({ reversedUnits: 4, reversedCents: 120, refundedAt: lctx.now });
+    expect(fake.docs.get('itemSubmissions/sub1')).toMatchObject({ salesCount: 0, totalCreditEarnedCents: 0 });
+    expect(fake.docs.get('users/creator')).toMatchObject({ creditCents: 0, debtCents: 0 });
+
+    fake.docs.set('users/giver/guideSteps/invite', { doneAt: lctx.now - 9999 });
+    expect(await store.economy.claimReferral(lctx, {
+      inviteeId: 'getter', inviterId: 'giver', code: 'GIVER', bonusBucks: 10,
+      bonusCents: 100, cap: 5, claimWindowMs: 86400000,
+    })).toEqual({ status: 'claimed', rank: 1 });
+    expect(fake.docs.get('users/giver/guideSteps/invite')?.doneAt).toBe(lctx.now - 9999);
+    expect(fake.docs.get('referrals/getter')).toMatchObject({ inviteeId: 'getter', inviterId: 'giver' });
+
+    await expect(store.money.claimCreditPurchase({ ...lctx, requestId: 'ghost-buy' }, {
+      userId: 'ghost', ref: 'basket', paidCents: 0, freeOnly: true, payload: {},
+      grant: [{ item: 'towel', quantity: 1, unitCents: 0, mergeable: true, royaltyRef: null }],
+      royalties: [],
+    })).rejects.toBeInstanceOf(StoreError);
+    expect([...fake.docs.keys()].filter((path) => path.startsWith('users/ghost'))).toHaveLength(0);
+  });
+
+  it('spent-to-zero lot revives with fresh acquiredAt; absent bagTotals seeds from full lots', async () => {
+    const { fake, store, lot } = seededLots();
+    const giver = { ...fake.docs.get('users/giver') };
+    delete giver.bagTotals;
+    fake.docs.set('users/giver', giver);
+    lot('giver', '60', { itemId: 'towel', quantity: 0, acquiredAt: lctx.now - 99999 });
+    lot('giver', '61', { itemId: 'shell', quantity: 3, source: 'reward' });
+    fake.docs.set('users/giver/pullState/daily', { count: 0, nextAt: 0 });
+    expect(await store.economy.claimPull(lctx, {
+      userId: 'giver', pool: 'daily', missed: false, item: 'towel', rarity: 'common', waitMs: 1000, count: 0,
+    })).toBe(true);
+    // Revived in place, not a fresh lot doc.
+    expect(lotsOf(fake, 'giver').filter((l) => l.itemId === 'towel')).toHaveLength(1);
+    expect(fake.docs.get('users/giver/inventory/60')).toMatchObject({ quantity: 1, acquiredAt: lctx.now });
+    // Seeded from the full lot set (shell 3), then the grant delta.
+    expect(fake.docs.get('users/giver')?.bagTotals).toEqual({ shell: 3, towel: 1 });
+  });
+
+  it('unique item owner transfers on gift; receipt request-conflict on payload change', async () => {
+    const { fake, store, lot } = seededLots();
+    lot('giver', '62', { itemId: 'nautilus', quantity: 1, source: 'reward' });
+    fake.docs.set('uniqueItems/nautilus', { ownerId: 'giver', foundBy: 'giver', foundAt: lctx.now - 1000 });
+    const c = { ...lctx, requestId: 'gift-unique' };
+    expect(await store.economy.giftItem(c, { from: 'giver', to: 'getter', toBeach: 'bg', item: 'nautilus', perHourLimit: 5 }))
+      .toMatchObject({ status: 'sent', replayed: false });
+    expect(fake.docs.get('uniqueItems/nautilus')?.ownerId).toBe('getter');
+    expect(lotsOf(fake, 'getter').filter((l) => l.itemId === 'nautilus')).toHaveLength(1);
+    // Same requestId, different payload: conflict, nothing moves.
+    expect(await store.economy.giftItem(c, { from: 'giver', to: 'getter', toBeach: 'bg', item: 'parasol', perHourLimit: 5 }))
+      .toEqual({ status: 'request-conflict' });
+  });
+
+  it('revoke expires cross-owner lots and claws trade-in component; partial lots never seed bagTotals', async () => {
+    const { fake, store, lot } = seededLots();
+    const { createHash } = await import('node:crypto');
+    const purchaseDocId = `apple_${createHash('sha256').update('txnX').digest('hex')}`;
+    fake.docs.set(`purchases/${purchaseDocId}`, {
+      id: 77, legacyId: 77, userId: 'buyer', store: 'apple', transactionId: 'txnX',
+      productId: 'pack_founder', environment: 'Production',
+      purchasedAt: lctx.now - 1000, grantedAt: lctx.now - 1000, refundedAt: null,
+    });
+    lot('buyer', '70', { itemId: 'towel', quantity: 1, source: 'shop', purchaseId: 77 });
+    // Getter holds a gifted purchase lot, traded it in, and has no
+    // bagTotals map: revoke registers only the purchase lot, so it
+    // must not seed (and persist) a partial map when clawing back.
+    const getter = { ...fake.docs.get('users/getter'), creditCents: 500 };
+    delete getter.bagTotals;
+    fake.docs.set('users/getter', getter);
+    lot('getter', '71', {
+      itemId: 'parasol', quantity: 1, source: 'gift', purchaseId: 77, royaltyRef: 'store:77',
+    });
+    lot('getter', '72', { itemId: 'shell', quantity: 3, source: 'reward' });
+    fake.docs.set('tradeIns/trade-x', {
+      userId: 'getter', inventoryId: '71', itemId: 'parasol', quantity: 1,
+      valueCents: 100, purchaseId: 77, createdAt: lctx.now - 500,
+    });
+    expect(await store.money.revokePurchase(lctx, { store: 'apple', transactionId: 'txnX' })).toBe('revoked');
+    expect(fake.docs.get('users/buyer/inventory/70')?.expiresAt).toBe(lctx.now);
+    expect(fake.docs.get('users/getter/inventory/71')?.expiresAt).toBe(lctx.now);
+    expect(fake.docs.get('users/getter/inventory/72')?.expiresAt).toBeNull();
+    expect(fake.docs.get('users/getter')?.creditCents).toBe(400);
+    expect(fake.docs.get('users/getter')?.bagTotals).toBeUndefined();
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('refundObligations/'))).toHaveLength(1);
+    expect(await store.money.revokePurchase(lctx, { store: 'apple', transactionId: 'txnX' })).toBe('already');
+    expect(fake.docs.get('users/getter')?.creditCents).toBe(400);
+  });
+
+  it('settle with awardCreator pays creator royalty once', async () => {
+    const { fake, store } = seededLots();
+    fake.docs.set('itemSubmissions/sub1', {
+      id: 'sub1', submitterUserId: 'creator', productId: 'item_parasol', itemId: 'parasol',
+      approvedPriceCents: 500, forSale: true, status: 'approved',
+      salesCount: 0, totalCreditEarnedCents: 0,
+    });
+    fake.docs.set('submissionProductIds/item_parasol', { owner: 'sub1' });
+    fake.docs.set('itemSubmissions/sub1/priceHistory/0001700100000000_1', {
+      changedAt: lctx.now - 1000, legacyId: 1, priceCents: 500,
+    });
+    const granted = await store.money.settleStorePurchase(lctx, {
+      userId: 'buyer', store: 'apple', transactionId: 'txnC', productId: 'item_parasol',
+      environment: 'Production', purchasedAt: lctx.now, awardCreator: true,
+    });
+    expect(granted.status).toBe('granted');
+    // 30% of the 500c price-at-purchase, rounded to whole bucks-cents.
+    expect(fake.docs.get('users/creator')?.creditCents).toBe(150);
+    expect(fake.docs.get('itemSubmissions/sub1')).toMatchObject({ salesCount: 1, totalCreditEarnedCents: 150 });
+    const royalties = [...fake.docs.entries()].filter(([p]) => p.startsWith('creatorRoyalties/'));
+    expect(royalties).toHaveLength(1);
+    expect(royalties[0][1]).toMatchObject({
+      purchaseRef: `store:${granted.purchaseId}`, creditCents: 150, units: 1,
+    });
+    expect(fake.docs.get(`royaltyStorePurchases/${granted.purchaseId}`)).toBeTruthy();
+  });
+
+  it('ghost buyer priced claim is insufficient; zero-cent debits log spend; same-ms repeats do not overwrite', async () => {
+    const { fake, store, lot } = seededLots();
+    expect(await store.money.claimCreditPurchase({ ...lctx, requestId: 'ghost-priced' }, {
+      userId: 'ghost', ref: 'basket', paidCents: 100, freeOnly: false, payload: {},
+      grant: [{ item: 'towel', quantity: 1, unitCents: 100, mergeable: true, royaltyRef: null }],
+      royalties: [],
+    })).toMatchObject({ status: 'insufficient', neededCents: 100, availableCents: 0 });
+    const ledgerRows = () => [...fake.docs.entries()]
+      .filter(([p]) => p.startsWith('users/buyer/creditLedger/')).map(([, d]) => d);
+    // Two free claims, same ref + same ms: each logs its own 0 spend.
+    for (const requestId of ['free-1', 'free-2']) {
+      expect(await store.money.claimCreditPurchase({ ...lctx, requestId }, {
+        userId: 'buyer', ref: 'freebasket', paidCents: 0, freeOnly: true, payload: { requestId },
+        grant: [{ item: 'towel', quantity: 1, unitCents: 0, mergeable: true, royaltyRef: null }],
+        royalties: [],
+      })).toMatchObject({ status: 'granted', paidCents: 0 });
+    }
+    expect(ledgerRows().filter((r) => r.kind === 'spend' && r.ref === 'freebasket'))
+      .toEqual([
+        expect.objectContaining({ amountCents: 0 }),
+        expect.objectContaining({ amountCents: 0 }),
+      ]);
+    // Two zero-price paid pulls, same pool/item/ms: distinct pull
+    // logs and spend rows.
+    for (let i = 0; i < 2; i++) {
+      expect(await store.economy.claimPaidPull(lctx, {
+        userId: 'buyer', pool: 'vending', priceCents: 0, item: 'towel', rarity: 'rare',
+      })).toMatchObject({ bucks: 1000 });
+    }
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('users/buyer/pulls/'))).toHaveLength(2);
+    expect(ledgerRows().filter((r) => r.kind === 'spend' && r.ref === 'pull:vending')).toHaveLength(2);
+    // Two same-ms trades of the same lot/take/unit: distinct tradeIns.
+    lot('buyer', '80', { itemId: 'parasol', quantity: 4, source: 'pull' });
+    for (let i = 0; i < 2; i++) {
+      expect(await store.economy.tradeIn(lctx, {
+        userId: 'buyer', lines: [{ item: 'parasol', quantity: 1, listCents: 50 }],
+      })).toMatchObject({ status: 'traded' });
+    }
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('tradeIns/'))).toHaveLength(2);
+    expect(fake.docs.get('users/buyer/inventory/80')?.quantity).toBe(2);
+  });
+
+  it('lot wave commands are no longer tracked gaps', () => {
+    for (const cmd of [
+      'economy.giftItem', 'economy.tradeIn', 'money.claimCreditPurchase',
+      'money.settleStorePurchase', 'money.revokePurchase', 'comms.visitBeach',
+      'admin.refundPurchase', 'economy.claimReferral',
+    ]) {
+      expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).not.toContain(cmd);
+    }
+    expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).toHaveLength(28);
+  });
+});

@@ -292,6 +292,7 @@ import { firestorePayments } from './firestorePayments.js';
 import { firestorePets } from './firestorePets.js';
 import { firestoreGameplay } from './firestoreGameplay.js';
 import { firestoreFinal } from './firestoreFinal.js';
+import { firestoreLots } from './firestoreLots.js';
 import { firestorePush } from './firestorePush.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
@@ -881,6 +882,34 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     runTx, get, queryGet, userRef, beachRef, validId, sha256, beachRow,
     planInboxWrite, blockedSet, inboxCol, ownerBeachesTx, lotsOf, pierCountsOf,
     stripUndefined,
+  });
+  // Inventory-lot grant shape + dependents (firestoreLots.ts): gift/
+  // trade/buy, settle/revoke, pull/dig/guide/referral, visit, refund.
+  const lots = firestoreLots(db, {
+    runTx, get, queryGet, userRef, beachRef, validId, sha256, logId,
+    planInboxWrite, blockedSet, inboxCol, ambientTx,
+    offerForProductTx: async (tx, productId, itemId) => {
+      if (!validId(productId)) return null;
+      const sentinel = await tx.get(db.collection('submissionProductIds').doc(productId));
+      const owner = sentinel.data()?.owner as string | undefined;
+      if (!owner) return null;
+      const doc = await tx.get(db.collection('itemSubmissions').doc(owner));
+      if (!doc.exists) return null;
+      const offer = offerOf(doc.data() as Doc);
+      return offer && offer.product_id === productId && offer.item_id === itemId ? offer : null;
+    },
+    offerByIdTx: async (tx, submissionId) => {
+      if (!validId(submissionId)) return null;
+      const doc = await tx.get(db.collection('itemSubmissions').doc(submissionId));
+      return doc.exists ? offerOf(doc.data() as Doc) : null;
+    },
+    priceAtTx: async (tx, submissionId, purchasedAt) => {
+      if (!validId(submissionId)) return 0;
+      const q = db.collection('itemSubmissions').doc(submissionId).collection('priceHistory')
+        .where('changedAt', '<=', purchasedAt).orderBy('changedAt', 'desc').orderBy('legacyId', 'desc').limit(1);
+      const snap = await tx.get(q);
+      return (snap.docs[0]?.data() as Doc | undefined)?.priceCents as number | null ?? 0;
+    },
   });
 
   const store: BeechStore = {
@@ -1999,6 +2028,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       ...stubArea('economy', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       ...gameplay.economy,
       ...final.economy,
+      ...lots.economy,
       // Bag lots oldest first; unique-item provenance point-read and
       // joined in (PG's LEFT JOIN). Expired/zero lots drop out.
       inventory: async (ctx, { userId }) => {
@@ -2193,6 +2223,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // Wave 5 payments shapes (firestorePayments.ts): orders, promo,
       // gift cards. Settle/revoke are tracked gaps (stubs.ts).
       ...firestorePayments(db, { ambientTx, runTx, get, userRef, sha256, logId }),
+      ...lots.money,
     } as BeechStore['money'],
     merch: {
       ...stubArea('merch', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
@@ -2331,6 +2362,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     }),
     comms: {
       ...stubArea('comms', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...lots.comms,
       // Seq-desc page, blocked filtered before the limit by paging past
       // them (§2.7); actor/beach/note names batch-read (plan §4.3: names
       // not denormalized). No trim here — prune job (plan §4.6).
@@ -3067,6 +3099,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } as unknown as BeechStore['readModels'],
     admin: {
       ...stubArea('admin', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...lots.admin,
       // Append log. Non-ambient there is no tx (a plain set); ambient
       // callback re-runs are safe because uncommitted writes are
       // discarded, so only the final attempt's line lands.

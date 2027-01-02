@@ -77,10 +77,8 @@ describe('shadow coverage inventory', () => {
 
   it('dispatch table covers exactly the participating set; Firestore gaps named', async () => {
     expect(Object.keys(SHADOW_DISPATCH).sort()).toEqual([...SHADOW_PARTICIPATING_COMMANDS].sort());
-    // star's Firestore form landed; the other four wait on inventory lots.
-    expect([...SHADOW_DISPATCH_FIRESTORE_GAPS].sort()).toEqual([
-      'comms.visitBeach', 'economy.giftItem', 'economy.tradeIn', 'money.claimCreditPurchase',
-    ]);
+    // All five Firestore forms landed (lot wave closed gift/trade/buy/visit).
+    expect([...SHADOW_DISPATCH_FIRESTORE_GAPS]).toEqual([]);
     const calls: unknown[] = [];
     const stub = {
       economy: {

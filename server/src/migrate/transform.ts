@@ -83,6 +83,11 @@ function sentinelData(collection: string, owner: string, row: Row): DocData {
   if (collection === 'merchPaymentIntents' || collection === 'merchStripeSessions') {
     data.orderId = owner;
   }
+  if (collection === 'royaltyStorePurchases') {
+    // Runtime reversal point-gets the royalty doc by purchaseRef hash
+    // (firestoreLots.ts); owner stays the legacy royalty id.
+    data.royaltyId = createHash('sha256').update(String(row.purchase_ref)).digest('hex');
+  }
   if (collection === 'checkpointSlots') {
     data.ownerId = row.owner_id ?? null;
     data.createdAt = row.created_at === null || row.created_at === undefined ? null : Number(row.created_at);

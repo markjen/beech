@@ -78,7 +78,9 @@ const isMetaPath = (p: string) => p.startsWith('_migration/') || p.startsWith('_
  * excludes these collections from its count reconciliation.
  */
 export const isApplierPath = (p: string): boolean =>
-  p === 'shadowMeta/stream' || p.startsWith('shadowReceipts/') || p === 'meta/steamOrderSeq';
+  p === 'shadowMeta/stream' || p.startsWith('shadowReceipts/') ||
+  p === 'meta/steamOrderSeq' || p === 'meta/purchaseSeq' ||
+  p === 'meta/royaltySeq' || p === 'meta/noteSeq';
 
 async function claimRun(
   target: MigrationTarget,
@@ -360,11 +362,18 @@ async function copyFrom(
   };
 
   await streamTables(false);
-  if (selectedNames.has('steam_orders')) {
-    // Derived-pass doc (seeded below): planned here so collision
-    // detection and the sweep see it as this run's own doc.
-    claimPath('meta/steamOrderSeq', 'steam_orders derived');
-    collections['meta'] = (collections['meta'] ?? 0) + 1;
+  for (const [table, path] of [
+    ['steam_orders', 'meta/steamOrderSeq'],
+    ['purchases', 'meta/purchaseSeq'],
+    ['creator_royalties', 'meta/royaltySeq'],
+    ['notes', 'meta/noteSeq'],
+  ] as const) {
+    if (selectedNames.has(table)) {
+      // Derived-pass doc (seeded below): planned here so collision
+      // detection and the sweep see it as this run's own doc.
+      claimPath(path, `${table} derived`);
+      collections['meta'] = (collections['meta'] ?? 0) + 1;
+    }
   }
   if (collisions.length > 0) {
     throw new Error(
@@ -699,17 +708,24 @@ async function derivedPass(
     }
   }
 
-  if (selected.has('steam_orders')) {
-    // firestorePayments.ts header: order ids mint from the
-    // meta/steamOrderSeq counter in-tx (PG bigserial); the migrator
-    // must seed next past the largest migrated order_id, else the
-    // first post-migration createSteamOrder collides and throws.
+  // Runtime id counters (PG bigserials): steam order ids
+  // (firestorePayments.ts), purchase / royalty / note legacy ids
+  // (firestoreLots.ts) mint from meta counters in-tx; seed next past
+  // the largest migrated id, else the first post-migration mint
+  // collides with a migrated legacy id.
+  for (const [table, path, column] of [
+    ['steam_orders', 'meta/steamOrderSeq', 'order_id'],
+    ['purchases', 'meta/purchaseSeq', 'id'],
+    ['creator_royalties', 'meta/royaltySeq', 'id'],
+    ['notes', 'meta/noteSeq', 'id'],
+  ] as const) {
+    if (!selected.has(table)) continue;
     const rows: { max_id: number }[] = await db.query(
-      'SELECT coalesce(max(order_id), 0)::bigint AS max_id FROM steam_orders',
+      `SELECT coalesce(max(${column}), 0)::bigint AS max_id FROM ${table}`,
       [],
       'migrate.derived',
     );
-    await add('meta/steamOrderSeq', { next: Number(rows[0].max_id) + 1 });
+    await add(path, { next: Number(rows[0].max_id) + 1 });
   }
 
   await flushMerges();

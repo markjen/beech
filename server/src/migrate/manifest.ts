@@ -169,11 +169,18 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
       hashRollup: sha256(hashes.join('\n')),
     });
   }
-  if (selected.some((t) => t.name === 'steam_orders')) {
-    // Derived-pass doc the write path seeds (meta/steamOrderSeq);
-    // planned here so the dry-run manifest matches the write plan.
-    claimPath('meta/steamOrderSeq', 'steam_orders derived');
-    collections['meta'] = (collections['meta'] ?? 0) + 1;
+  for (const [table, path] of [
+    ['steam_orders', 'meta/steamOrderSeq'],
+    ['purchases', 'meta/purchaseSeq'],
+    ['creator_royalties', 'meta/royaltySeq'],
+    ['notes', 'meta/noteSeq'],
+  ] as const) {
+    if (selected.some((t) => t.name === table)) {
+      // Derived-pass doc the write path seeds; planned here so the
+      // dry-run manifest matches the write plan.
+      claimPath(path, `${table} derived`);
+      collections['meta'] = (collections['meta'] ?? 0) + 1;
+    }
   }
   if (collisions.length > 0) {
     throw new Error(

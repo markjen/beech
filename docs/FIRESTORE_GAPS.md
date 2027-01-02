@@ -3,7 +3,7 @@
 `FIRESTORE_NOT_IMPLEMENTED_COMMANDS` (`server/src/store/stubs.ts`) is the
 machine-checked list; this doc groups it by blocker. Postgres forms are
 all implemented (263 declared / 263 implemented / 0 tracked on PG);
-these 45 commands throw `NotImplementedError` on Firestore only.
+these 28 commands throw `NotImplementedError` on Firestore only.
 
 ## Closed in the gaps wave
 
@@ -21,7 +21,27 @@ these 45 commands throw `NotImplementedError` on Firestore only.
   remainder in ≤499 batches (ambient over-cap throws retryable).
 - `beaches.allowance`: live extra-beach inventory lots, capped.
 
-## Remaining 45, by blocker
+- Inventory-lot wave (17): `economy.giftItem`, `economy.tradeIn`,
+  `money.claimCreditPurchase`, `money.creditPurchaseReceipt`,
+  `money.settleStorePurchase`, `money.settleWebOrder`,
+  `money.cancelWebOrder`, `money.settleSteamOrder`,
+  `money.revokePurchase`, `economy.claimPull`, `economy.claimPaidPull`,
+  `economy.claimDigFind`, `economy.guideStep`, `economy.settleReferral`,
+  `economy.claimReferral`, `comms.visitBeach`, `admin.refundPurchase`
+  (firestoreLots.ts): predicate-eligible lots consolidate into the
+  identical-provenance lot, gift/store/creator/unique lots never fold;
+  bagTotals maintained by every lot writer; royalties component-keyed;
+  refund obligations exactly-once; visit maintains rating counters.
+  Known limits: revoke, admin refund, and tradeIn are single
+  transactions whose write sets scale with lots/components touched
+  (tradeIn: 2 writes per lot take plus royalty-reversal writes, up to
+  20 lines), so very large purchases/trades can exceed the 500-write
+  tx budget — the overflow saga (§5.2) must cover all three, not just
+  revoke/refund. Every lot command also reads the user's full
+  inventory subcollection in-tx, so read cost grows with total
+  inventory size.
+
+## Remaining 28, by blocker
 
 ### Saga mechanism (6) — §5 multi-transaction steps on Firestore
 
@@ -30,19 +50,6 @@ these 45 commands throw `NotImplementedError` on Firestore only.
 PG forms landed atomic/tombstoned; Firestore needs the batched
 subcollection/sentinel sweep with resumable cursor and `in-progress`
 outcomes PG never returns.
-
-### Inventory-lot grant shape (17) — gift/trade/buy writers land together
-
-`economy.giftItem`, `economy.tradeIn`, `money.claimCreditPurchase`,
-`money.creditPurchaseReceipt`, `money.settleStorePurchase`,
-`money.settleWebOrder`, `money.cancelWebOrder`,
-`money.settleSteamOrder`, `money.revokePurchase`,
-`economy.claimPull`, `economy.claimPaidPull`, `economy.claimDigFind`,
-`economy.guideStep`, `economy.settleReferral`,
-`economy.claimReferral`, `comms.visitBeach` (gift + note-limit/
-suspension shapes + rating counters), `admin.refundPurchase`
-(composes revoke). Lot reads and treat-lot consume/grant exist;
-the general grant/royalty/receipt composition is the blocker.
 
 ### GCS blob shape (10) — bytes belong in GCS, not docs
 

@@ -42,23 +42,9 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // Postgres form (FK cascades) landed in wave 4; Firestore waits for
   // the saga, returning 'in-progress' outcomes PG never returns.
   'beaches.deleteMine',
-  // Visit commits gift + note + rating + inbox together; the gift
-  // waits on inventory lots, and note-limit counts / note suspension
-  // have no committed Firestore shape yet. Its Firestore form is also
-  // the writer of the beaches/{id}.rating_count/rating_avg counters
-  // readModels.beachRating reads (wave 4): maintain them in-tx from
-  // the rating upsert delta, or beachRating silently goes stale.
-  'comms.visitBeach',
-  // Wave 3 economy/money: PG forms landed, Firestore shapes wait on the
-  // inventory-lot document shape (users/{id}/inventory lots with royalty
-  // provenance); gift also writes the recipient inbox entry, whose
-  // sequence shape landed with wave 3 comms.
-  'economy.giftItem',
-  'economy.tradeIn',
-  // Needs inventory lots + creatorRoyalties/royaltyStorePurchases
-  // sentinel shapes committed together (plan §4.2, Appendix B).
-  'money.claimCreditPurchase',
-  'money.creditPurchaseReceipt',
+  // Inventory-lot wave closed: gift/trade/buy, settle/revoke/cancel,
+  // pull/dig/guide/referral grants, visit (note limits + suspension +
+  // rating counters), admin refund (firestoreLots.ts).
   // Wave 4 catalog: reads/comments/offers landed on Firestore shapes
   // (items/{id}/comments, itemSubmissions docs, submissionProductIds
   // sentinel, priceHistory append log). Create/review write asset and
@@ -69,19 +55,9 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // count inside the tx is not a serialization point on Firestore).
   'catalog.createSubmission',
   'catalog.applyReview',
-  // Wave 5 payments: order/promo/gift-card shapes landed on Firestore
-  // (webOrders + provider sentinel, steamOrders + trans sentinel,
-  // promoCodes/promoUseClaims, giftCards + hash sentinel), but settle
-  // and revoke grant/claw back inventory lots, creator royalties and
-  // promo-bonus components whose document shapes land with
-  // gift/trade/buy; the purchases/storeRefunds sentinels and the
-  // component-keyed refundObligations shape are committed in
-  // registry.ts for that wave. Cancel composes revoke, so it waits too.
-  'money.settleStorePurchase',
-  'money.settleWebOrder',
-  'money.cancelWebOrder',
-  'money.settleSteamOrder',
-  'money.revokePurchase',
+  // Wave 5 payments + lot wave: orders, promo, gift cards, and
+  // settle/revoke/cancel on purchases/storeRefunds/refundObligations
+  // shapes (firestorePayments.ts + firestoreLots.ts).
   // Wave 5 merch: the order queue (claim/complete/fail + tick) landed
   // on merchOrders/{id} + lines subcollection + payment-intent
   // sentinel. Checkout snapshots beach sand as the print design and
@@ -96,7 +72,7 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // substring ILIKE over name/email, which has no Firestore form —
   // waits on the search-parity decision (searchTokens, plan §4.6).
   // User detail joins purchases + promo/trade-in/inviter ledger
-  // enrichment; waits on the purchases shape (money settle gaps above).
+  // enrichment shape.
   'admin.searchUsers',
   'admin.userDetail',
   // Wave 6 gameplay: pets landed on both backends; leaderboard
@@ -111,8 +87,7 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // substring/aggregate admin reads (search parity, plan §4.6);
   // beachDetail joins requests/checkpoints/favorites with no
   // committed admin-read shape; clearBeach waits on
-  // the auto-checkpoint slot shape; refundPurchase waits with
-  // money.revokePurchase; reports wait on the legacy-id index +
+  // the auto-checkpoint slot shape; reports wait on the legacy-id index +
   // sender-count shape; money.ledger waits on the creditLedger
   // enrichment (product/traded/inviter) shape.
   'admin.submissionFile',
@@ -123,28 +98,18 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'admin.searchBeaches',
   'admin.beachDetail',
   'admin.clearBeach',
-  'admin.refundPurchase',
   'admin.listReports',
   'admin.resolveReport',
   'money.ledger',
   // Wave 9a app gameplay part 1: checkpoints/castle/pull+dig state/
   // guide reads/unique claim/submission sessions landed on Firestore
-  // shapes (firestoreGameplay.ts). What waits: checkpoint sand bytes
-  // belong in GCS (registry blobColumns) beside the metadata doc,
-  // and putCheckpoint's room check needs the byte-accounting counter
-  // maintained with it; pull/dig/guide/settle grants write inventory
-  // lots, whose grant shape lands with gift/trade/buy (above);
-  // referral claim composes referralRanks sentinel + money credit +
-  // guide step + inbox sequence in one tx and lands with that
-  // composition proven.
+  // shapes (firestoreGameplay.ts); pull/dig/guide/referral grants
+  // landed with the lot wave (firestoreLots.ts). What waits:
+  // checkpoint sand bytes belong in GCS (registry blobColumns) beside
+  // the metadata doc, and putCheckpoint's room check needs the
+  // byte-accounting counter maintained with it.
   'beaches.checkpoint',
   'beaches.putCheckpoint',
-  'economy.claimPull',
-  'economy.claimPaidPull',
-  'economy.claimDigFind',
-  'economy.guideStep',
-  'economy.settleReferral',
-  'economy.claimReferral',
   // Wave 9b final remainder: lock/dev/away/neighbor-requests/code
   // rotation/pier/copy-source/owned-totals landed on Firestore
   // shapes (firestoreFinal.ts); unlink denorms landed in the gaps
