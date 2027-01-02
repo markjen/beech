@@ -1,24 +1,43 @@
-// Firestore migrator CLI (plan §8.1, #330). Skeleton: --dry-run only.
-// The write path does not exist yet; anything else is refused so this can
-// never be pointed at production by accident. Unknown flags and unknown
-// --tables names are refused too (parseMigrateCliArgs + dryRun catalog
-// validation), never silently ignored.
+// Firestore migrator CLI (plan §8.1/§8.3, #330).
+//
+// Modes (exactly one, explicit):
+//   --dry-run [--tables=a,b]
+//       Plan every doc, write nothing, print the redacted manifest.
+//   --write --project=beech-staging --database=<named-db>
+//       [--tables=a,b] [--wipe-first | --force-restart] [--page-size=N]
+//       Streaming full copy to a named staging database, then the
+//       independent verifier; prints the redacted manifest + report.
+//   --verify --project=beech-staging --database=<named-db>
+//       Reconcile an existing target against the source; redacted report.
+//
+// Write/verify targets are allowlisted to staging projects with named
+// databases (src/migrate/target.ts): beech-prod and '(default)' are
+// refused before any client is constructed. There is no production mode;
+// removing that guard is the Stage 5 / D15 cutover decision.
+//
+// Source: DATABASE_URL (warns unless SOURCE_SNAPSHOT pins the image), or
+// an empty synthetic PGlite source when DATABASE_URL is unset. The fencing
+// token is generated per invocation and never printed (only its hash
+// lands in the manifest/target meta).
 //
 // Usage:
 //   npm run build
-//   DATABASE_URL=postgres://... node scripts/migrate-to-firestore.mjs --dry-run [--tables=a,b]
-//   node scripts/migrate-to-firestore.mjs --dry-run   # empty synthetic PGlite source
-//
-// Prints the redacted manifest JSON (counts + hashes, no row values).
+//   node scripts/migrate-to-firestore.mjs --dry-run
+//   DATABASE_URL=postgres://... SOURCE_SNAPSHOT=clone-2027-01-02 \
+//     node scripts/migrate-to-firestore.mjs --write \
+//       --project=beech-staging --database=fs-rehearsal-20270102 --wipe-first
 import { randomUUID } from 'node:crypto';
 import { createPgDb, createPgliteDb } from '../build/db.js';
 import { migrate } from '../build/migrations.js';
 import { parseMigrateCliArgs } from '../build/migrate/cliArgs.js';
 import { dryRun } from '../build/migrate/manifest.js';
+import { FirestoreMigrationTarget } from '../build/migrate/target.js';
+import { migrateCopy } from '../build/migrate/write.js';
+import { redactedReport, verifyMigration } from '../build/migrate/verify.js';
 
-let tables;
+let args;
 try {
-  ({ tables } = parseMigrateCliArgs(process.argv.slice(2)));
+  args = parseMigrateCliArgs(process.argv.slice(2));
 } catch (err) {
   console.error(err.message);
   process.exit(2);
@@ -27,29 +46,59 @@ try {
 let db;
 if (process.env.DATABASE_URL) {
   if (!process.env.SOURCE_SNAPSHOT) {
-    // Table-by-table reads with no snapshot: a live source can tear
-    // mid-run and produce a manifest matching no single point in time.
+    // Table-by-table reads with no pinned image: the copy reads one
+    // REPEATABLE READ snapshot, but a live source still moves between
+    // rehearsals, so runs are not comparable point-in-time copies.
     console.error(
-      'warning: DATABASE_URL without SOURCE_SNAPSHOT — source is not pinned; ' +
-        'the manifest may be torn if the source changes during the run (plan §8.1)',
+      'warning: DATABASE_URL without SOURCE_SNAPSHOT — source is not a pinned image; ' +
+        'prefer a restored backup/clone for rehearsals (plan §8.1)',
     );
   }
   db = createPgDb({ url: process.env.DATABASE_URL, allowExitOnIdle: true });
 } else {
-  // Synthetic empty source: proves the checklist/registry against a freshly
-  // migrated schema with no production data involved.
+  // Synthetic empty source: proves the checklist/registry/copy against a
+  // freshly migrated schema with no production data involved.
   db = await createPgliteDb();
   await migrate(db);
 }
 
 try {
-  const manifest = await dryRun(db, {
-    runId: randomUUID(),
-    fencingToken: randomUUID(),
-    sourceSnapshot: process.env.SOURCE_SNAPSHOT ?? undefined,
-    tables,
-  });
-  console.log(JSON.stringify(manifest, null, 2));
+  if (args.mode === 'dry-run') {
+    const manifest = await dryRun(db, {
+      runId: randomUUID(),
+      fencingToken: randomUUID(),
+      sourceSnapshot: process.env.SOURCE_SNAPSHOT ?? undefined,
+      tables: args.tables,
+    });
+    console.log(JSON.stringify(manifest, null, 2));
+  } else {
+    const target = await FirestoreMigrationTarget.open(args.project, args.database);
+    if (args.mode === 'write') {
+      const result = await migrateCopy(db, target, {
+        runId: randomUUID(),
+        fencingToken: randomUUID(),
+        sourceSnapshot: process.env.SOURCE_SNAPSHOT ?? undefined,
+        tables: args.tables,
+        pageSize: args.pageSize,
+        wipeFirst: args.wipeFirst,
+        forceRestart: args.forceRestart,
+      });
+      console.log(JSON.stringify(result.manifest, null, 2));
+      console.error(
+        `wrote ${result.docsWritten} docs (${result.derivedDocs} derived merges), ` +
+          `swept ${result.docsDeleted}, blobs ${result.blobs.count} (${result.blobs.bytes} bytes)`,
+      );
+      if (!args.tables) {
+        const report = await verifyMigration(db, await target.scan());
+        console.log(JSON.stringify(redactedReport(report), null, 2));
+        if (!report.ok) process.exitCode = 3;
+      }
+    } else {
+      const report = await verifyMigration(db, await target.scan());
+      console.log(JSON.stringify(redactedReport(report), null, 2));
+      if (!report.ok) process.exitCode = 3;
+    }
+  }
 } catch (err) {
   console.error(err.message);
   process.exitCode = 2;

@@ -1,12 +1,11 @@
-// Firestore migrator skeleton (plan docs/FIRESTORE_MIGRATION.md §8, #330).
+// Firestore migrator catalog checklist (plan docs/FIRESTORE_MIGRATION.md
+// §8, #330).
 //
 // Offline tooling only: nothing in the server runtime imports this module
 // (guarded by test/migrate.test.ts), which is why its source-reading SQL is
 // excluded from the raw-SQL ratchet — the ratchet measures app code awaiting
 // extraction behind BeechStore, and the migrator will never be extracted
-// there. It reads a Postgres source (pinned snapshot / PGlite fixture) and,
-// in this skeleton, only ever produces a dry-run manifest. No Firestore
-// writes, no GCP calls.
+// there. It reads a Postgres source (pinned snapshot / PGlite fixture).
 //
 // The migration checklist is generated from the Postgres catalog, never
 // hand-maintained from grep counts (plan §1.1). Expected counts below were
@@ -46,6 +45,10 @@ export interface CatalogTable {
   /** primary-key columns in key order; every live table has one */
   primaryKey: string[];
   columns: string[];
+  /** information_schema data_type per column; drives write-path coercion
+      (pg returns int8 as string, PGlite as number — the doc must not
+      depend on which driver read the source) */
+  columnTypes: Record<string, string>;
   foreignKeys: number;
   checkConstraints: number;
   uniqueConstraints: number;
@@ -80,8 +83,8 @@ export async function readCatalog(db: Db, schema?: string): Promise<Catalog> {
     [schema],
     'migrate.catalog',
   );
-  const columnRows = await db.query<{ table_name: string; column_name: string }>(
-    `SELECT table_name, column_name FROM information_schema.columns
+  const columnRows = await db.query<{ table_name: string; column_name: string; data_type: string }>(
+    `SELECT table_name, column_name, data_type FROM information_schema.columns
       WHERE table_schema = $1 ORDER BY table_name, ordinal_position`,
     [schema],
     'migrate.catalog',
@@ -121,10 +124,14 @@ export async function readCatalog(db: Db, schema?: string): Promise<Catalog> {
   );
 
   const columnsByTable = new Map<string, string[]>();
+  const typesByTable = new Map<string, Record<string, string>>();
   for (const r of columnRows) {
     const list = columnsByTable.get(r.table_name) ?? [];
     list.push(r.column_name);
     columnsByTable.set(r.table_name, list);
+    const types = typesByTable.get(r.table_name) ?? {};
+    types[r.column_name] = r.data_type;
+    typesByTable.set(r.table_name, types);
   }
   const pkByTable = new Map(pkRows.map((r) => [r.tbl, r.cols.split(',')]));
   const count = (rows: { tbl: string; n: number }[], tbl: string) =>
@@ -134,6 +141,7 @@ export async function readCatalog(db: Db, schema?: string): Promise<Catalog> {
     name: tablename,
     primaryKey: pkByTable.get(tablename) ?? [],
     columns: columnsByTable.get(tablename) ?? [],
+    columnTypes: typesByTable.get(tablename) ?? {},
     foreignKeys: count(constraintRows.filter((r) => r.contype === 'f'), tablename),
     checkConstraints: count(constraintRows.filter((r) => r.contype === 'c'), tablename),
     uniqueConstraints: count(constraintRows.filter((r) => r.contype === 'u'), tablename),

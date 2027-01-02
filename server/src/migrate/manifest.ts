@@ -12,8 +12,8 @@
 // may only delete doc IDs owned by that run's manifest, and only while the
 // presented token still matches the run that owns the target — a stale
 // worker or partial table run must never sweep another run's documents.
-// assertSweepAllowed is the guard; the write path that calls it does not
-// exist yet in this skeleton. The manifest itself carries only a HASH of
+// assertSweepAllowed is the guard the write path (write.ts) calls before
+// any delete. The manifest itself carries only a HASH of
 // the fencing token, so the printed/shared manifest JSON (the §8.3 report
 // artifact) never leaks the token and defeats fencing.
 import type { Db } from '../db.js';
@@ -123,9 +123,8 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
   const collections: Record<string, number> = {};
   for (const table of selected) {
     const mapper = MAPPER_BY_TABLE.get(table.name)!;
-    // Skeleton reads whole tables ordered by PK. At ~110 MB total that is
-    // fine for rehearsal; the write path will stream in PK order from the
-    // pinned snapshot. Table/column names come from the catalog, never
+    // Dry-run reads whole tables ordered by PK (the write path streams
+    // keyset pages instead). Table/column names come from the catalog, never
     // input; unqualified so the connection search_path selects the schema.
     const orderBy = table.primaryKey.map((c) => `"${c}"`).join(', ');
     const rows = await db.query<Row>(
@@ -138,10 +137,13 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
     const sentinelPaths = new Set<string>();
     for (const row of rows) {
       const path = mapper.docPath(row);
+      hashes.push(`${path}:${docHash(mapper, row)}`);
+      // copy:false tables (shadow counter/journal) are catalogued and
+      // hashed but plan no docs — the applier owns their target paths.
+      if (mapper.copy === false) continue;
       claimPath(path, table.name);
       docPaths.add(path);
       collections[topCollection(path)] = (collections[topCollection(path)] ?? 0) + 1;
-      hashes.push(`${path}:${docHash(mapper, row)}`);
       for (const s of mapper.sentinels?.(row) ?? []) {
         claimPath(s.path, `${table.name} sentinel`);
         const owner = sentinelOwners.get(s.path);
@@ -205,7 +207,7 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
  * Sweep guard (plan §8.1 run fencing): deleting target docs absent from the
  * source is allowed only for a full run presenting the fencing token of the
  * run that owns the target. Partial (--tables) runs and stale workers are
- * refused. The future write path must call this before any delete.
+ * refused. The write path calls this before any sweep delete.
  */
 export function assertSweepAllowed(args: {
   manifest: Pick<DryRunManifest, 'fencingTokenHash' | 'tables'>;

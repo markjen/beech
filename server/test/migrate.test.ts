@@ -13,14 +13,21 @@ import {
   EXPECTED_CATALOG,
   MAPPERS,
   MAPPER_BY_TABLE,
+  MemoryMigrationTarget,
   SENTINEL_COLLECTIONS,
   assertExpectedCatalog,
+  assertStagingTarget,
   assertSweepAllowed,
   canonicalDoc,
   docHash,
   dryRun,
+  migrateCopy,
   parseMigrateCliArgs,
   readCatalog,
+  redactedReport,
+  rowToDocs,
+  targetSubcollections,
+  verifyMigration,
   verifyMoneyAndSentinels,
   type TargetDocs,
 } from '../src/migrate/index.js';
@@ -92,8 +99,14 @@ describe('dry-run manifest', () => {
     expect(a.collections.neighborCodes).toBe(a.tables.find((t) => t.table === 'users')!.rows);
     const ledger = a.tables.find((t) => t.table === 'credit_ledger')!;
     expect(ledger.plannedDocs).toBe(ledger.rows);
-    // plannedDocs is unique planned paths; no collisions -> equals rows.
-    expect(a.tables.every((t) => t.plannedDocs === t.rows)).toBe(true);
+    // plannedDocs is unique planned paths; no collisions -> equals rows,
+    // except copy:false shadow tables (counted/hashed, never copied).
+    for (const t of a.tables) {
+      const mapper = MAPPER_BY_TABLE.get(t.table)!;
+      expect(t.plannedDocs, t.table).toBe(mapper.copy === false ? 0 : t.rows);
+    }
+    expect(a.collections.shadowMeta).toBeUndefined();
+    expect(a.collections.shadowReceipts).toBeUndefined();
     expect(ledger.hashRollup).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -286,21 +299,51 @@ describe('dry-run guards: collisions, schema, table filter', () => {
 
 describe('CLI args', () => {
   it('accepts --dry-run with optional --tables', () => {
-    expect(parseMigrateCliArgs(['--dry-run'])).toEqual({ tables: undefined });
-    expect(parseMigrateCliArgs(['--dry-run', '--tables=users,beach'])).toEqual({
+    expect(parseMigrateCliArgs(['--dry-run'])).toMatchObject({ mode: 'dry-run', tables: undefined });
+    expect(parseMigrateCliArgs(['--dry-run', '--tables=users,beach'])).toMatchObject({
+      mode: 'dry-run',
       tables: ['users', 'beach'],
     });
   });
-  it('rejects unknown flags, positionals, and malformed --tables', () => {
+  it('accepts explicit staging write/verify targets', () => {
+    expect(
+      parseMigrateCliArgs(['--write', '--project=beech-staging', '--database=fs-rehearsal-1', '--wipe-first']),
+    ).toMatchObject({ mode: 'write', project: 'beech-staging', database: 'fs-rehearsal-1', wipeFirst: true });
+    expect(parseMigrateCliArgs(['--verify', '--project=beech-staging', '--database=fs-rehearsal-1'])).toMatchObject({
+      mode: 'verify',
+    });
+  });
+  it('refuses prod, non-allowlisted projects, and the default database', () => {
+    expect(() => parseMigrateCliArgs(['--write', '--project=beech-prod', '--database=fs-x'])).toThrow(/beech-prod/);
+    expect(() => parseMigrateCliArgs(['--write', '--project=someone-else', '--database=fs-x'])).toThrow(/allowlisted/);
+    expect(() => parseMigrateCliArgs(['--write', '--project=beech-staging', '--database=(default)'])).toThrow(
+      /\(default\)/,
+    );
+    expect(() => parseMigrateCliArgs(['--write', '--database=fs-x'])).toThrow(/--project is required/);
+    expect(() => parseMigrateCliArgs(['--verify', '--project=beech-staging'])).toThrow(/--database is required/);
+    expect(() => assertStagingTarget('beech-prod', 'fs-x')).toThrow(/Stage 5/);
+  });
+  it('rejects unknown flags, positionals, and malformed combinations', () => {
     expect(() => parseMigrateCliArgs(['--dry-run', '--wipe'])).toThrow(/unknown argument: --wipe/);
     expect(() => parseMigrateCliArgs(['--dry-run', 'users'])).toThrow(/unknown argument/);
-    expect(() => parseMigrateCliArgs(['--tables=users'])).toThrow(/only --dry-run/);
+    expect(() => parseMigrateCliArgs(['--tables=users'])).toThrow(/explicit mode/);
+    expect(() => parseMigrateCliArgs([])).toThrow(/explicit mode/);
     expect(() => parseMigrateCliArgs(['--dry-run', '--tables='])).toThrow(/--tables/);
     expect(() => parseMigrateCliArgs(['--dry-run', '--tables=users,'])).toThrow(/--tables/);
     expect(() => parseMigrateCliArgs(['--dry-run', '--tables=users', '--tables=beach'])).toThrow(
       /duplicate --tables/,
     );
-    expect(() => parseMigrateCliArgs(['--dry-run', '--dry-run'])).toThrow(/duplicate --dry-run/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--dry-run'])).toThrow(/duplicate mode/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--write'])).toThrow(/duplicate mode/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--project=beech-staging'])).toThrow(/no target flags/);
+    expect(() =>
+      parseMigrateCliArgs(['--verify', '--project=beech-staging', '--database=fs-x', '--wipe-first']),
+    ).toThrow(/copy flags do not apply/);
+    expect(() =>
+      parseMigrateCliArgs([
+        '--write', '--project=beech-staging', '--database=fs-x', '--wipe-first', '--force-restart',
+      ]),
+    ).toThrow(/alternatives/);
   });
 });
 
@@ -343,16 +386,16 @@ describe('independent verifier (plan §8.3)', () => {
       [user.id, NOW + 1],
     );
     const target: TargetDocs = new Map([
-      [`users/${user.id}`, { credit_cents: 300, creator_credit_debt_cents: 0 }],
+      [`users/${user.id}`, { creditCents: 300, debtCents: 0 }],
       [
         `users/${user.id}/creditLedger/${NOW}_${e1[0].id}`,
-        { legacy_id: String(e1[0].id), kind: 'pack', amount_cents: 300, ref: 'orig', created_at: NOW },
+        { legacyId: Number(e1[0].id), kind: 'pack', amountCents: 300, ref: 'orig', createdAt: NOW },
       ],
       [
         `users/${user.id}/creditLedger/${NOW + 1}_${e2[0].id}`,
-        { legacy_id: String(e2[0].id), kind: 'merge', amount_cents: 300, ref: 'merge-1', created_at: NOW + 1 },
+        { legacyId: Number(e2[0].id), kind: 'merge', amountCents: 300, ref: 'merge-1', createdAt: NOW + 1 },
       ],
-      [`neighborCodes/${user.code}`, { owner: user.id }],
+      [`neighborCodes/${user.code}`, { owner: user.id, userId: user.id }],
     ]);
     const report = await verifyMoneyAndSentinels(db, target);
     const mine = report.mismatches.filter((m) => m.subject.includes(user.id) || m.subject.includes(user.code));
@@ -362,8 +405,8 @@ describe('independent verifier (plan §8.3)', () => {
   it('credit/debt/ledger mismatches are reported per component', async () => {
     const user = await seedUser('Mismatch', 100, 50);
     const target: TargetDocs = new Map([
-      [`users/${user.id}`, { credit_cents: 90, creator_credit_debt_cents: 0 }],
-      [`neighborCodes/${user.code}`, { owner: user.id }],
+      [`users/${user.id}`, { creditCents: 90, debtCents: 0 }],
+      [`neighborCodes/${user.code}`, { owner: user.id, userId: user.id }],
     ]);
     const report = await verifyMoneyAndSentinels(db, target);
     const kinds = report.mismatches.filter((m) => m.subject.includes(user.id)).map((m) => m.kind);
@@ -406,8 +449,8 @@ describe('independent verifier (plan §8.3)', () => {
     const a = await seedUser('Owner A');
     const b = await seedUser('Owner B');
     const target: TargetDocs = new Map([
-      [`users/${a.id}`, { credit_cents: 0, creator_credit_debt_cents: 0 }],
-      [`users/${b.id}`, { credit_cents: 0, creator_credit_debt_cents: 0 }],
+      [`users/${a.id}`, { creditCents: 0, debtCents: 0 }],
+      [`users/${b.id}`, { creditCents: 0, debtCents: 0 }],
       // swapped owners: two sentinels present, both wrong
       [`neighborCodes/${a.code}`, { owner: b.id }],
       [`neighborCodes/${b.code}`, { owner: a.id }],
@@ -417,6 +460,299 @@ describe('independent verifier (plan §8.3)', () => {
       (m) => m.kind === 'sentinel-owner' && (m.subject.includes(a.code) || m.subject.includes(b.code)),
     );
     expect(swaps).toHaveLength(2);
+  });
+});
+
+describe('write path rehearsal (plan §8.1/§8.3)', () => {
+  it('streaming copy to the fake verifies complete, re-runs idempotently, and redacts', async () => {
+    const owner = await seedUser('Rehearsal Owner', 300, 50);
+    const guest = await seedUser('Rehearsal Guest', 0, 0);
+    const beachId = randomUUID();
+    const beachCode = beachId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+    const sand = Buffer.from([1, 2, 3, 4, 5]);
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, on_shore, sand, created_at) VALUES ($1, $2, $3, $4, true, true, $5, $6)',
+      [beachId, owner.id, beachCode, 'rehearsal', sand, NOW],
+    );
+    await db.query('INSERT INTO favorites (user_id, beach_id, created_at) VALUES ($1, $2, $3)', [
+      guest.id, beachId, NOW,
+    ]);
+    await db.query('INSERT INTO star_first (user_id, beach_id, at) VALUES ($1, $2, $3)', [
+      guest.id, beachId, NOW,
+    ]);
+    await db.query('INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES ($1, $2, $3)', [
+      owner.id, guest.id, NOW,
+    ]);
+    // Fold inbox row (unread, blocked actor -> excluded from unread count)
+    // plus a plain unread row from nobody (counts).
+    await db.query(
+      "INSERT INTO inbox (user_id, kind, actor_id, beach_id, count, day, created_at) VALUES ($1, 'star', $2, $3, 2, '2023-11-14', $4)",
+      [owner.id, guest.id, beachId, NOW],
+    );
+    await db.query(
+      "INSERT INTO inbox (user_id, kind, count, created_at) VALUES ($1, 'system', 1, $2)",
+      [owner.id, NOW + 1],
+    );
+    await db.query(
+      "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, unit_cents) VALUES ($1, 'shell', 7, 'pull', $2, 10)",
+      [owner.id, NOW],
+    );
+    await db.query(
+      "INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at) VALUES ($1, 'pack', 300, 'r1', $2)",
+      [owner.id, NOW],
+    );
+    const secret = `apple-refresh-${randomUUID()}`;
+    await db.query(
+      'INSERT INTO user_identities (provider, provider_sub, user_id, created_at, apple_refresh_token) VALUES ($1, $2, $3, $4, $5)',
+      ['apple', `sub-${owner.id}`, owner.id, NOW, secret],
+    );
+    await db.query(
+      'INSERT INTO checkpoints (id, owner_id, name, kind, source, origin_beach_id, nx, ny, sand, bytes, objects, created_at) VALUES ($1, $2, $3, $4, $5, $6, 1, 1, $7, 3, 0, $8)',
+      [randomUUID(), owner.id, 'auto', 'auto', 'beach', beachId, Buffer.from([9, 9, 9]), NOW],
+    );
+    // Command receipt with result JSONB: Firestore replay reads delta.
+    await db.query(
+      `INSERT INTO command_receipts (user_id, request_id, op, payload_digest, result, created_at)
+       VALUES ($1, $2, 'money.credit', 'digest-1', '{"delta": 42}'::jsonb, $3)`,
+      [owner.id, randomUUID(), NOW],
+    );
+    // Deletion job + system-message fan-out fields (migration 63).
+    await db.query(
+      `INSERT INTO deletion_jobs (id, kind, target_id, state, step, batches, detail, created_at, updated_at, completed_at)
+       VALUES ($1, 'user', $2, 'done', 'cascade', 1, '{}'::jsonb, $3, $3, $3)
+       ON CONFLICT (id) DO NOTHING`,
+      [`user:${guest.id}`, guest.id, NOW],
+    );
+    await db.query(
+      `INSERT INTO system_messages (day, request_id, text, created_by, created_at, state, cursor_user_id, recipients)
+       VALUES ('2023-11-14', $1, 'hello shore', 'admin', $2, 'done', $3, 2)
+       ON CONFLICT (day) DO NOTHING`,
+      [randomUUID(), NOW, owner.id],
+    );
+    // Shadow journal row: must NOT be copied over applier receipts.
+    await db.query(
+      `INSERT INTO shadow_commands (seq, command, version, ctx, args, result_digest, effect_digest, created_at)
+       VALUES (900001, 'money.credit', 1, '{}'::jsonb, '{}'::jsonb, 'r', 'e', $1)
+       ON CONFLICT (seq) DO NOTHING`,
+      [NOW],
+    );
+
+    const target = new MemoryMigrationTarget();
+    // pageSize 2 forces keyset streaming across many pages/batches.
+    const first = await migrateCopy(db, target, {
+      runId: 'rehearsal-1',
+      fencingToken: 'tok-rehearsal',
+      sourceSnapshot: 'synthetic-fixture',
+      pageSize: 2,
+      batchDocs: 5,
+    });
+    expect(first.docsWritten).toBeGreaterThan(10);
+    expect(target.setBatches.length).toBeGreaterThan(3);
+    expect(Math.max(...target.setBatches)).toBeLessThanOrEqual(10);
+    expect(first.blobs.count).toBeGreaterThanOrEqual(2);
+
+    // Runtime shapes, not snake_case rows.
+    const userDoc = target.docs.get(`users/${owner.id}`)!;
+    expect(userDoc.creditCents).toBe(300);
+    expect(userDoc.debtCents).toBe(50);
+    expect(userDoc.beachCount).toBe(1);
+    expect(userDoc.unreadInboxCount).toBe(1); // blocked actor's fold excluded
+    expect(userDoc.bagTotals).toEqual({ shell: 7 });
+    expect(target.docs.get(`beachCodes/${beachCode}`)).toMatchObject({ beachId });
+    expect(target.docs.get(`neighborCodes/${owner.code}`)).toMatchObject({ userId: owner.id });
+    expect(target.docs.get(`beaches/${beachId}`)).toMatchObject({
+      beach_name: 'rehearsal',
+      name: 'Rehearsal Owner',
+      stars: 1,
+      publicEligible: true,
+      saved: true,
+    });
+    expect(target.docs.get(`beaches/${beachId}/sand/current`)!.sand).toEqual(sand);
+    const foldPaths = [...target.docs.keys()].filter((p) => p.includes('/inbox/fold_star_'));
+    expect(foldPaths).toHaveLength(1);
+    expect(target.docs.get(`users/${guest.id}/starFirst/${beachId}`)).toMatchObject({ active: true });
+    // Identity runtime shape: sub, not providerSub.
+    const identityDocs = [...target.docs.entries()].filter(
+      ([p, d]) => p.startsWith('identities/apple_') && d.userId === owner.id,
+    );
+    expect(identityDocs).toHaveLength(1);
+    expect(identityDocs[0][1].sub).toBe(`sub-${owner.id}`);
+    expect(identityDocs[0][1].providerSub).toBeUndefined();
+    // Receipt delta lifted for Firestore replay.
+    const receiptDocs = [...target.docs.entries()].filter(([p]) => p.includes('/receipts/'));
+    expect(receiptDocs.some(([, d]) => d.delta === 42)).toBe(true);
+    // Shadow counter/journal never copied.
+    expect([...target.docs.keys()].some((p) => p.startsWith('shadowMeta/'))).toBe(false);
+    expect([...target.docs.keys()].some((p) => p.startsWith('shadowReceipts/'))).toBe(false);
+    expect(target.docs.get(`deletionJobs/user_${guest.id}`)).toMatchObject({
+      kind: 'user', state: 'done', step: 'cascade',
+    });
+    expect(target.docs.get('systemMessages/2023-11-14')).toMatchObject({
+      state: 'done', cursorUserId: owner.id, recipients: 2,
+    });
+
+    // Complete independent verifier passes on the copied target.
+    const report = await verifyMigration(db, await target.scan());
+    expect(report.mismatches).toEqual([]);
+    expect(report.ok).toBe(true);
+    expect(report.sentinelsChecked).toBeGreaterThan(0);
+    expect(report.collectionsChecked).toBeGreaterThan(30);
+    expect(report.countersChecked).toBeGreaterThan(0);
+    expect(report.blobsChecked).toBeGreaterThanOrEqual(2);
+
+    // Redaction: manifest + redacted report carry no secret or names.
+    const manifestJson = JSON.stringify(first.manifest);
+    expect(manifestJson).not.toContain(secret);
+    expect(manifestJson).not.toContain('Rehearsal Owner');
+    expect(manifestJson).not.toContain('tok-rehearsal');
+    const redacted = JSON.stringify(redactedReport(report));
+    expect(redacted).not.toContain(secret);
+    expect(redacted).not.toContain(owner.id);
+
+    // Idempotent re-run: same manifest hash, sweep deletes nothing.
+    const second = await migrateCopy(db, target, {
+      runId: 'rehearsal-2',
+      fencingToken: 'tok-rehearsal-2',
+      sourceSnapshot: 'synthetic-fixture',
+      pageSize: 2,
+      batchDocs: 5,
+    });
+    expect(second.manifest.manifestHash).toBe(first.manifest.manifestHash);
+    expect(second.docsDeleted).toBe(0);
+    expect((await verifyMigration(db, await target.scan())).ok).toBe(true);
+
+    // Drift is detected: counter, sentinel owner, extra doc, orphan.
+    const drifted = await target.scan();
+    drifted.get(`users/${owner.id}`)!.beachCount = 99;
+    drifted.get(`beachCodes/${beachCode}`)!.owner = guest.id;
+    drifted.get(`beachCodes/${beachCode}`)!.beachId = guest.id;
+    drifted.set('users/ghost/inventory/1', { itemId: 'shell', quantity: 1 });
+    drifted.get(`users/${guest.id}/starFirst/${beachId}`)!.active = false;
+    const driftReport = await verifyMigration(db, drifted);
+    expect(driftReport.ok).toBe(false);
+    const kinds = new Set(driftReport.mismatches.map((m) => m.kind));
+    expect(kinds.has('counter')).toBe(true);
+    expect(kinds.has('sentinel-owner')).toBe(true);
+    expect(kinds.has('collection-count')).toBe(true);
+    expect(kinds.has('orphan-reference')).toBe(true);
+  });
+
+  it('run fencing: a running run refuses another token; wipe-first restarts clean', async () => {
+    const target = new MemoryMigrationTarget();
+    await target.set([
+      {
+        path: '_migration/meta',
+        data: { runId: 'crashed', fencingTokenHash: 'f'.repeat(64), state: 'running' },
+      },
+      { path: 'users/stale-doc', data: { creditCents: 1 } },
+    ]);
+    await expect(
+      migrateCopy(db, target, { runId: 'r2', fencingToken: 'tok-2', tables: ['users'] }),
+    ).rejects.toThrow(/another migration run owns/);
+    expect(target.docs.has('users/stale-doc')).toBe(true);
+
+    // Clean-target restart: wipe removes the stale doc and the crashed meta.
+    const result = await migrateCopy(db, target, {
+      runId: 'r3',
+      fencingToken: 'tok-3',
+      tables: ['users'],
+      wipeFirst: true,
+    });
+    expect(result.manifest.tables).toHaveLength(1);
+    expect(target.docs.has('users/stale-doc')).toBe(false);
+    expect(target.docs.get('_migration/meta')).toMatchObject({ state: 'done', runId: 'r3' });
+    // Partial run never sweeps: an extra doc survives a partial re-run.
+    await target.set([{ path: 'beaches/extra', data: {} }]);
+    await migrateCopy(db, target, { runId: 'r4', fencingToken: 'tok-4', tables: ['users'] });
+    expect(target.docs.has('beaches/extra')).toBe(true);
+  });
+});
+
+describe('review nits: preflight, fencing claim, validation, shapes', () => {
+  it('collision preflight aborts before any doc write', async () => {
+    const user = await seedUser('Preflight Collision');
+    const beachId = randomUUID();
+    const code = beachId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [beachId, user.id, code, '', NOW],
+    );
+    try {
+      for (let i = 0; i < 2; i++) {
+        await db.query(
+          'INSERT INTO pet_feed_log (beach_id, feeder_id, feeder_name, fed_at) VALUES ($1, $2, $3, $4)',
+          [beachId, user.id, 'Preflight', NOW],
+        );
+      }
+      const target = new MemoryMigrationTarget();
+      await expect(
+        migrateCopy(db, target, { runId: 'r-collide', fencingToken: 'tok', tables: ['pet_feed_log'] }),
+      ).rejects.toThrow(/before any doc write/);
+      // Only the fencing meta exists; no petFeedLog doc landed.
+      expect([...target.docs.keys()]).toEqual(['_migration/meta']);
+      expect(target.docs.get('_migration/meta')).toMatchObject({ state: 'failed' });
+    } finally {
+      await db.query('DELETE FROM pet_feed_log WHERE beach_id = $1', [beachId]);
+      await db.query('DELETE FROM beach WHERE id = $1', [beachId]);
+      await db.query('DELETE FROM users WHERE id = $1', [user.id]);
+    }
+  });
+
+  it('atomic claim: concurrent claims, exactly one wins; force takes over', async () => {
+    const target = new MemoryMigrationTarget();
+    const claim = (hash: string, force = false) =>
+      target.tryClaimMeta({ runId: hash, fencingTokenHash: hash, state: 'running' }, { force });
+    const results = await Promise.all([claim('a'.repeat(64)), claim('b'.repeat(64))]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(await claim('c'.repeat(64))).toBe(false);
+    expect(await claim('c'.repeat(64), true)).toBe(true);
+    expect(target.docs.get('_migration/meta')!.fencingTokenHash).toBe('c'.repeat(64));
+  });
+
+  it('invalid pageSize/batchDocs refuse before claiming', async () => {
+    const target = new MemoryMigrationTarget();
+    await expect(
+      migrateCopy(db, target, { runId: 'r', fencingToken: 't', pageSize: 0 }),
+    ).rejects.toThrow(/pageSize/);
+    await expect(
+      migrateCopy(db, target, { runId: 'r', fencingToken: 't', batchDocs: 501 }),
+    ).rejects.toThrow(/batchDocs/);
+    await expect(
+      migrateCopy(db, target, { runId: 'r', fencingToken: 't', pageSize: Number.NaN }),
+    ).rejects.toThrow(/pageSize/);
+    expect(target.docs.size).toBe(0);
+  });
+
+  it('transform shapes: identity sub, receipt delta, beach owner-name placeholder', () => {
+    const identity = rowToDocs(
+      MAPPER_BY_TABLE.get('user_identities')!,
+      { provider: 'apple', provider_sub: 'sub-1', user_id: 'u1', created_at: NOW },
+      {},
+    );
+    expect(identity[0].data).toMatchObject({ provider: 'apple', sub: 'sub-1', userId: 'u1' });
+    expect(identity[0].data.providerSub).toBeUndefined();
+    const receipt = rowToDocs(
+      MAPPER_BY_TABLE.get('command_receipts')!,
+      { user_id: 'u1', request_id: 'r1', op: 'money.credit', result: '{"delta": 7}' },
+      {},
+    );
+    expect(receipt[0].data.delta).toBe(7);
+    const beach = rowToDocs(
+      MAPPER_BY_TABLE.get('beach')!,
+      { id: 'b1', owner_id: 'u1', code: 'ABC123', name: 'Beach Name', sand: null },
+      {},
+    );
+    expect(beach[0].data.beach_name).toBe('Beach Name');
+    expect(beach[0].data.name).toBeNull();
+  });
+
+  it('subcollection list is derived from registry targets', () => {
+    const subs = targetSubcollections();
+    for (const name of ['inbox', 'private', 'sand', 'lines', 'starFirst', 'priceHistory']) {
+      expect(subs).toContain(name);
+    }
+    expect(new Set(subs).size).toBe(subs.length);
+    expect(subs).toEqual([...subs].sort());
   });
 });
 
