@@ -3,7 +3,7 @@
 // on the real server, and a seeded random walk against PushModel.
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import type { Db } from '../../src/db.js';
-import { PUSH_EVERY_MS, pushTick, type PushTarget, type SendResult } from '../../src/push.js';
+import { PUSH_CLAIM_STALE_MS, PUSH_EVERY_MS, pushTick, type PushTarget, type SendResult } from '../../src/push.js';
 import { T0, rng, startServer, type Server } from './harness.js';
 import { ACTORS, DEVICES, KINDS, PREFS, PushModel, type Actor, type Device, type Kind } from './pushModel.js';
 
@@ -344,9 +344,25 @@ describe('Push: claim tokens', () => {
   }
 
   it('block during claim: recheck observes it, no dispatch, claim abandoned', async () => {
-    const { w, claims } = await betweenClaimAndRecheck((w) => w.api.block('ben', true));
+    const { w, r, claims } = await betweenClaimAndRecheck((w) => w.api.block('ben', true));
     expect(w.svc.delivered).toEqual([]);
     expect(claims.map((c) => c.state)).toEqual(['abandoned']);
+    expect(r.lost).toBe(1);
+    // The pointer is cleared with the abandon, so a later tick cannot
+    // count the same claim lost again as a stale recovery.
+    const state = await w.s.db.query<{ claim_id: string | null }>('SELECT claim_id FROM push_state WHERE user_id = $1', [w.ana.id]);
+    expect(state[0].claim_id).toBeNull();
+    w.s.clock.now += PUSH_EVERY_MS;
+    await w.api.arrive('cat', 'gift');
+    const next = await w.api.tick();
+    expect(next.lost).toBe(0);
+    expect(w.svc.delivered).toEqual([`d1: ${w.names.cat} gave you a gift`]);
+    // Terminal claims retain no endpoint snapshots.
+    const done = await w.s.db.query<{ state: string; targets: unknown[] }>('SELECT state, targets FROM push_claims ORDER BY claimed_at');
+    expect(done.map((c) => [c.state, c.targets])).toEqual([
+      ['abandoned', []],
+      ['done', []],
+    ]);
   });
 
   it('unsubscribe during claim: recheck observes it, no dispatch', async () => {
@@ -390,9 +406,26 @@ describe('Push: claim tokens', () => {
     };
     await expect(pushTick(db, w.svc.send, () => w.s.clock.now)).rejects.toThrow('worker died after claim');
     expect(w.svc.delivered).toEqual([]);
-    w.s.clock.now += PUSH_EVERY_MS;
+    // Recovery fires at PUSH_CLAIM_STALE_MS, not at the next eligible push:
+    // even with the subscription gone, nothing due, and the hourly gate
+    // still closed, the next tick recovers the crashed claim as lost.
+    expect(await w.api.unsubscribe('d1')).toBe(204);
+    w.s.clock.now += PUSH_CLAIM_STALE_MS - 1;
+    expect((await w.api.tick()).lost).toBe(0);
+    w.s.clock.now += 1;
+    const recovered = await w.api.tick();
+    expect(recovered).toMatchObject({ pushes: 0, lost: 1 });
+    const mid = await w.s.db.query<{ state: string; targets: unknown[] }>('SELECT state, targets FROM push_claims');
+    expect(mid).toEqual([{ state: 'lost', targets: [] }]);
+    const state = await w.s.db.query<{ claim_id: string | null }>('SELECT claim_id FROM push_state WHERE user_id = $1', [w.ana.id]);
+    expect(state[0].claim_id).toBeNull();
+    // The next push still goes once the hour is up; the lost claim is not
+    // counted a second time.
+    expect(await w.api.subscribe('d1')).toBe(204);
+    w.s.clock.now += PUSH_EVERY_MS - PUSH_CLAIM_STALE_MS;
     await w.api.arrive('cat', 'gift');
-    await w.api.tick();
+    const next = await w.api.tick();
+    expect(next.lost).toBe(0);
     expect(w.svc.delivered).toEqual([`d1: ${w.names.cat} gave you a gift`]);
     const claims = await w.s.db.query<{ state: string }>('SELECT state FROM push_claims ORDER BY claimed_at');
     expect(claims.map((c) => c.state)).toEqual(['lost', 'done']);
@@ -409,8 +442,8 @@ describe('Push: claim tokens', () => {
     w.s.clock.now += PUSH_EVERY_MS;
     await w.api.tick();
     expect(w.svc.delivered).toEqual([]);
-    const claims = await w.s.db.query<{ state: string; unknown: number }>('SELECT state, unknown FROM push_claims');
-    expect(claims).toEqual([{ state: 'lost', unknown: 1 }]);
+    const claims = await w.s.db.query<{ state: string; unknown: number; targets: unknown[] }>('SELECT state, unknown, targets FROM push_claims');
+    expect(claims).toEqual([{ state: 'lost', unknown: 1, targets: [] }]);
   });
 
   it('duplicate ticks make one claim', async () => {

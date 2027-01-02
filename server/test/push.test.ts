@@ -100,6 +100,42 @@ describe('web push', () => {
     expect(await send({ ...target, platform: 'ios', endpoint: 'a'.repeat(64) }, msg)).toBe('failed');
   });
 
+  it('pre-submit failures are failed, not unknown; a thrown POST is unknown', async () => {
+    const pair = vapidPair();
+    const ua = browserKeys();
+    const msg: PushMessage = pushMessage([{ kind: 'gift', name: 'Ben' }]);
+    // Web: payload encryption with a bogus subscription key never reaches
+    // the provider, so it is a definite failure and no fetch happens.
+    let fetches = 0;
+    const counting = (async () => {
+      fetches++;
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+    const web = makeSender({ web: { ...pair, subject: 'mailto:help@example.com' } }, counting);
+    const target: PushTarget = { id: '1', platform: 'web', endpoint: 'https://fcm.googleapis.com/fcm/send/abc', p256dh: 'AAAA', auth: ua.auth };
+    expect(await web(target, msg)).toBe('failed');
+    expect(fetches).toBe(0);
+    // A thrown POST may have reached the provider: ambiguous.
+    const throwing = (async () => {
+      throw new Error('socket reset');
+    }) as unknown as typeof fetch;
+    expect(await makeSender({ web: { ...pair, subject: 'mailto:help@example.com' } }, throwing)({ ...target, p256dh: ua.p256dh }, msg)).toBe('unknown');
+    // FCM: the metadata-token fetch is pre-submit; its failure is failed,
+    // while a thrown messages:send POST is unknown.
+    const android: PushTarget = { id: '2', platform: 'android', endpoint: 'tok:' + 'a'.repeat(40), p256dh: null, auth: null };
+    const noToken = (async (url: string) => {
+      if (String(url).includes('metadata.google.internal')) throw new Error('no metadata server');
+      throw new Error('must not be called');
+    }) as unknown as typeof fetch;
+    expect(await makeSender({ fcm: { projectId: 'beech-test' } }, noToken)(android, msg)).toBe('failed');
+    const tokenThenThrow = (async (url: string) => {
+      if (String(url).includes('metadata.google.internal'))
+        return new Response(JSON.stringify({ access_token: 't', expires_in: 3600 }), { status: 200 });
+      throw new Error('socket reset');
+    }) as unknown as typeof fetch;
+    expect(await makeSender({ fcm: { projectId: 'beech-test' } }, tokenThenThrow)(android, msg)).toBe('unknown');
+  });
+
   it('only posts to known push services', () => {
     expect(validEndpoint('web', 'https://fcm.googleapis.com/fcm/send/x')).toBe(true);
     expect(validEndpoint('web', 'https://updates.push.services.mozilla.com/wpush/v2/x')).toBe(true);

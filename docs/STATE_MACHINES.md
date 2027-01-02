@@ -288,7 +288,7 @@ or Cloud Scheduler and the server's own timer).
 | `Claim` | `pushTick` (`POST /push/tick` or the timer) | claim transaction under `lockPush`: marks due rows, reserves the hour, commits a claim (`push_claims` + `push_state.claim_id`/`claimed_at`) before contacting providers |
 | `Recheck` | the same tick | a second transaction retakes the push lock, verifies claim currency, re-reads subscriptions/prefs/blocks/rows; only if still eligible does it mark the claim `dispatching` with its target generations and commit. Otherwise the claim is `abandoned` and the pointer cleared |
 | `Dispatch`, `Complete` | the same tick | provider calls outside any transaction, no locks held; completion retakes the lock, rechecks claim currency, records outcome counts, and deletes gone subscriptions only at the exact generation dispatched to |
-| `Crash` | worker exit or transaction rollback | the committed claim survives and is never resubmitted; recovery is lazy — a later due claim for that player marks it `lost` (next eligible tick, not 10 minutes after the crash) |
+| `Crash` | worker exit or transaction rollback | the committed claim survives and is never resubmitted; tick candidates include stale-claim players (stale first) and recovery marks it `lost` at ~10 minutes, before the hourly/quiet/subscription gates |
 
 Invariants still built as modeled: `AtMostOnce` (a row reaches each device
 at most once), `OnePerHour`, `OnlyPushKinds` (never a star),

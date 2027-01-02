@@ -39,11 +39,11 @@ describe('tick query plans', () => {
     `);
     // Explain with the exact production kind array, not a stand-in.
     const kinds = Object.keys(PUSH_KINDS);
-    const plan = await explain(db, PUSH_TICK_CANDIDATES_SQL, [kinds, NOW, NOW - 3600_000, 500]);
+    const plan = await explain(db, PUSH_TICK_CANDIDATES_SQL, [kinds, NOW, NOW - 3600_000, 500, NOW - 600_000]);
     expect(plan).not.toMatch(/Seq Scan on sessions/);
     expect(plan).toMatch(/Index Scan.*sessions_pkey|Index Only Scan.*sessions_pkey/);
     // Semantics spot-check: all 40 subscribed users are candidates.
-    const rows = await db.query<{ user_id: string }>(PUSH_TICK_CANDIDATES_SQL, [kinds, NOW, NOW - 3600_000, 500]);
+    const rows = await db.query<{ user_id: string }>(PUSH_TICK_CANDIDATES_SQL, [kinds, NOW, NOW - 3600_000, 500, NOW - 600_000]);
     expect(rows).toHaveLength(40);
   });
 
@@ -86,7 +86,7 @@ describe('tick query plans', () => {
         (md5('neg7')::uuid, 'gift', ${NOW}, NULL);
       INSERT INTO push_state (user_id, last_push_at) VALUES (md5('neg4')::uuid, ${NOW});
     `);
-    const params = [Object.keys(PUSH_KINDS), NOW, NOW - 3600_000, 500];
+    const params = [Object.keys(PUSH_KINDS), NOW, NOW - 3600_000, 500, NOW - 600_000];
     const rows = await db.query<{ user_id: string }>(PUSH_TICK_CANDIDATES_SQL, params);
     const got = rows.map((r) => r.user_id).sort();
     const want = await db.query<{ id: string }>(
@@ -101,8 +101,26 @@ describe('tick query plans', () => {
        WHERE EXISTS (SELECT 1 FROM inbox i WHERE i.user_id = p.user_id AND i.pushed_at IS NULL AND i.kind = ANY($1::text[]))
          AND NOT EXISTS (SELECT 1 FROM push_state ps WHERE ps.user_id = p.user_id AND ps.last_push_at > $3)
        LIMIT $4`;
-    const old = await db.query<{ user_id: string }>(OLD_SQL, params);
+    const old = await db.query<{ user_id: string }>(OLD_SQL, params.slice(0, 4));
     expect(old.map((r) => r.user_id).sort()).toEqual(got);
+    // A stale claim makes its owner a candidate even when they are not
+    // push-eligible (neg2's session is expired, neg4 pushed inside the
+    // hour), stale first so the limit cannot starve recovery; a fresh
+    // claim does not.
+    await db.exec(`
+      INSERT INTO push_state (user_id, last_push_at, claim_id, claimed_at) VALUES
+        (md5('neg2')::uuid, ${NOW}, 'stale-claim', ${NOW - 600_000}),
+        (md5('neg5')::uuid, ${NOW}, 'fresh-claim', ${NOW - 599_999});
+      UPDATE push_state SET claim_id = 'stale-claim-4', claimed_at = ${NOW - 600_001}
+       WHERE user_id = md5('neg4')::uuid;
+    `);
+    const withStale = await db.query<{ user_id: string }>(PUSH_TICK_CANDIDATES_SQL, params);
+    const ids = await db.query<{ id: string; provider_sub: string }>(
+      `SELECT id, provider_sub FROM users WHERE provider_sub LIKE 'neg%'`,
+    );
+    const name = new Map(ids.map((r) => [r.id, r.provider_sub]));
+    expect(withStale.map((r) => name.get(r.user_id)).sort()).toEqual(['neg1', 'neg2', 'neg4', 'neg7']);
+    expect(withStale.slice(0, 2).map((r) => name.get(r.user_id)).sort()).toEqual(['neg2', 'neg4']);
   });
 
   it('merch tick queues use their partial indexes, no seq scan', async () => {
