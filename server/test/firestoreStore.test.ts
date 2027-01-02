@@ -2477,6 +2477,10 @@ describe('Firestore gaps wave: leaderboard/votes/link/allowance', () => {
     let board = await store.readModels.leaderboard(gctx, { board: 'rising', limit: 50, viewerId: 'fan' });
     expect(board).toHaveLength(1);
     expect(board[0]).toMatchObject({ stars: 2, recent: 2, starred: true });
+    // Owner self-star does not set starred (PG non-owner BOOL_OR).
+    const ownerBoard = await store.readModels.leaderboard(
+      gctx, { board: 'rising', limit: 50, viewerId: 'owner' });
+    expect(ownerBoard[0].starred).toBe(false);
     expect(board[0].velocity).toBeCloseTo(1.5, 2); // 1 + 0.5 (2d half-life)
     // Decay at display: 2 days later velocity halves, recent unchanged.
     board = await store.readModels.leaderboard(
@@ -2575,5 +2579,58 @@ describe('Firestore gaps wave: leaderboard/votes/link/allowance', () => {
     expect(await store.beaches.linkNeighbors(gctx, { a: 'b1', side: 'right', b: 'b2' })).toBe('linked');
     const left = [...fake.docs.keys()].filter((k) => k.startsWith('neighborRequests/'));
     expect(left).toHaveLength(0);
+  });
+
+  it('unstar after the rising window but before expiry removes recent/velocity', async () => {
+    const { fake, store } = seededGaps();
+    await store.beaches.star(
+      { now: gctx.now }, { userId: 'fan', beachId: 'b1', ownerId: 'owner', day: '2023-11-14' });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({ recentStars: 1 });
+    // Advance past the 7d window WITHOUT running expireRisingStars:
+    // velocityCounted is still true, so unstar must decrement.
+    const later = gctx.now + 8 * DAY;
+    await store.beaches.unstar({ now: later }, { userId: 'fan', beachId: 'b1' });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({
+      stars: 0, leaderStars: 0, recentStars: 0,
+    });
+    expect(fake.docs.get('beaches/b1')?.velocity).toBeCloseTo(0, 10);
+    const board = await store.readModels.leaderboard(
+      { now: later }, { board: 'rising', limit: 50, viewerId: 'fan' });
+    expect(board).toHaveLength(0);
+  });
+
+  it('expireRisingStars clamps to 250 so flag+beach writes stay under the 500 cap', async () => {
+    const { fake, store } = seededGaps();
+    for (let i = 0; i < 300; i++) {
+      fake.docs.set(`beaches/x${i}`, {
+        owner_id: 'owner', on_shore: true, saved: true, publicEligible: true,
+        stars: 1, leaderStars: 1, recentStars: 1,
+        velocity: 0.01, velocityAt: gctx.now, neighbors: { left: null, right: null },
+      });
+      fake.docs.set(`users/fan/starFirst/x${i}`, {
+        at: gctx.now - 8 * DAY, active: true, velocityCounted: true,
+      });
+    }
+    // Fake tx enforces the 500-write cap: 300 due on distinct beaches
+    // must drain 250 then 50, never throw/wedge.
+    expect(await store.readModels.expireRisingStars(gctx, { limit: 1000 })).toBe(250);
+    expect(await store.readModels.expireRisingStars(gctx, { limit: 1000 })).toBe(50);
+    expect(await store.readModels.expireRisingStars(gctx, { limit: 1000 })).toBe(0);
+    expect(fake.docs.get('beaches/x299')?.recentStars).toBe(0);
+  });
+
+  it('linkNeighbors already when paired on the opposite sides', async () => {
+    const { fake, store } = seededGaps();
+    // Already linked b1.left=b2 / b2.right=b1; asking b1.right->b2
+    // must return 'already', not link a second time on the free sides.
+    fake.docs.set('beaches/b1', {
+      ...fake.docs.get('beaches/b1'), neighbors: { left: 'b2', right: null },
+    });
+    fake.docs.set('beaches/b2', {
+      ...fake.docs.get('beaches/b2'), neighbors: { left: null, right: 'b1' },
+    });
+    expect(await store.beaches.linkNeighbors(gctx, { a: 'b1', side: 'right', b: 'b2' })).toBe('already');
+    expect((fake.docs.get('beaches/b1')?.neighbors as Data).right).toBeNull();
+    expect((fake.docs.get('beaches/b2')?.neighbors as Data).left).toBeNull();
   });
 });

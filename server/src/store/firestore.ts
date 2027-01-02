@@ -135,7 +135,8 @@
 // pushSubscriptions(userId, createdAt), CG inbox(pushedAt, kind),
 // CG private(claimId) single-field, inbox(pushedAt, seq) for push
 // claim/recheck/candidates; inbox(seq desc) and
-// notes(legacyId) are single-field. Emulator/fake
+// notes(legacyId) are single-field,
+// CG starFirst(velocityCounted, at) for expireRisingStars. Emulator/fake
 // tests do not enforce indexes — fresh indexed staging DB proves them
 // (plan §10).
 // - identities/{provider}_{hash(sub)}: { provider, sub, userId,
@@ -603,13 +604,20 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
   /** Beach-doc patch for a favorite appearing (+1) or vanishing (-1):
       stars counts every favorite; leaderStars/recentStars/velocity
       exclude the owner's own star (PG leaderboard parity). Recent/
-      velocity move only when the first-star time is inside the rising
-      window; velocityCounted on starFirst records that for expiry. */
+      velocity move only when the contribution is counted: on star,
+      when the first-star time is inside the rising window; on unstar,
+      when the stored velocityCounted flag says the contribution is
+      still in the counters (a star can cross the window before
+      expireRisingStars runs — recomputing from `at` there would leak
+      recentStars/velocity permanently). velocityCounted on starFirst
+      records that for expiry. */
   const starCounterPatch = (
     d: Doc, userId: string, at: number, now: number, delta: 1 | -1,
+    countedOverride?: boolean,
   ): { patch: Doc; counted: boolean } => {
     const patch: Doc = { stars: Number(d.stars ?? 0) + delta };
-    const counted = userId !== String(d.owner_id ?? '') && at > now - LEADERBOARD_RISING_WINDOW;
+    const counted = userId !== String(d.owner_id ?? '')
+      && (countedOverride ?? at > now - LEADERBOARD_RISING_WINDOW);
     if (userId !== String(d.owner_id ?? '')) {
       patch.leaderStars = Number(d.leaderStars ?? 0) + delta;
       if (counted) {
@@ -1332,12 +1340,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
               ? ((first.data() as Doc).velocityCounted as boolean | undefined)
                 ?? (at > ctx.now - LEADERBOARD_RISING_WINDOW)
               : false;
-            const { patch } = starCounterPatch(beach.data() as Doc, userId, at, ctx.now, -1);
-            if (!counted) {
-              delete patch.recentStars;
-              delete patch.velocity;
-              delete patch.velocityAt;
-            }
+            const { patch } = starCounterPatch(beach.data() as Doc, userId, at, ctx.now, -1, counted);
             tx.update(beachRef, patch);
           }
         };
@@ -1499,7 +1502,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           const dB = docB.data() as Doc;
           const nA = ((dA.neighbors as Doc | undefined) ?? {}) as Doc;
           const nB = ((dB.neighbors as Doc | undefined) ?? {}) as Doc;
-          if (nA[side] === b || nB[opposite] === a) return 'already' as const;
+          // Already neighbors on either side (PG paired check is
+          // side-agnostic): a.left=b / b.right=a asked as a.right->b
+          // is 'already', not a second link on the free sides.
+          if (nA.left === b || nA.right === b || nB.left === a || nB.right === a) {
+            return 'already' as const;
+          }
           if (nA[side] || nB[opposite]) return 'taken' as const;
           const seen = new Set<string>();
           const doomed: { id: string; ref: DocumentReference }[] = [];
@@ -2821,7 +2829,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             stars: Number(b.data.leaderStars ?? 0),
             recent: Number(b.data.recentStars ?? 0),
             velocity: decayedVelocity(b.data, ctx.now),
-            starred: starred.has(b.id),
+            // PG BOOL_OR runs over non-owner favorites only: an
+            // owner viewing their own listed beach is not starred.
+            starred: starred.has(b.id) && a.viewerId !== String(b.data.owner_id ?? ''),
           }))
           .filter((r) => r.stars > 0 && (a.board !== 'rising' || r.recent > 0));
         rows.sort((x, y) => {
@@ -2840,10 +2850,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // contribution is still counted. One tx: starFirst docs +
       // their beach docs read first, then flag clears + counter
       // decrements (velocity contribution at expiry age). Bounded
-      // by limit (clamped so writes stay under the 500 cap: each
-      // expired star writes its flag, each beach one patch).
+      // by limit, clamped to 250 so writes stay under the 500 cap:
+      // each expired star writes its flag and up to one beach patch
+      // per distinct beach — worst case 250 + 250 = 500. A larger
+      // backlog drains over successive calls.
       expireRisingStars: async (ctx: CommandContext, a: { limit: number }): Promise<number> => {
-        const limit = Math.max(0, Math.min(400, Math.floor(a.limit)));
+        const limit = Math.max(0, Math.min(250, Math.floor(a.limit)));
         if (!limit) return 0;
         const cutoff = ctx.now - LEADERBOARD_RISING_WINDOW;
         return runTx('readModels.expireRisingStars', async (tx) => {

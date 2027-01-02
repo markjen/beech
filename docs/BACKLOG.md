@@ -223,12 +223,10 @@ The single list of what's left to do, for the owner and for agents.
   migrator derived pass + verifier cover the new counters).
   Remaining 45: saga mechanism (6), inventory-lot grant shape (17),
   GCS blob shape (10), search/counters/admin reads (12).
-- [ ] **Shadow stream enablement** (mechanism landed dark, migration
-  62, `server/src/store/shadow.ts`): `SHADOW_STREAM` defaults off, no
-  serving path records. Before enablement: every writer participates
-  (counter lock first), dispatch-table coverage for journaled
-  commands, contention measurement of the serializing counter,
-  shadow worker with no provider credentials, §7.4 soak gates.- [ ] **Shadow stream enablement** (mechanism + bounded writer
+  Caveat: expiry caller wiring pending with shadow/cutover jobs —
+  `expireRisingStars` has no tick caller yet, so recentStars does
+  not self-maintain until that lands.
+- [ ] **Shadow stream enablement** (mechanism + bounded writer
   participation landed dark, migration 62, `server/src/store/shadow.ts`):
   `SHADOW_STREAM` defaults off; gift/trade-in/credit-shop buy/star/
   visit journal through `withShadowCommand` at their app.ts call
