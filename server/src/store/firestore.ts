@@ -193,6 +193,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     // One runTransaction; the callback may re-run under contention, so it
     // obeys the purity contract in store.ts. Nested transact joins the
     // ambient transaction (pg.ts semantics).
+    // Composition caveat (unlike PG): two money.credit calls for the
+    // SAME user inside one transact fail on Firestore — the second
+    // credit reads the user doc after the first wrote it, and Firestore
+    // transactions require all reads before all writes. Combine them
+    // into one credit, or read everything first; sequential same-doc
+    // commands do not compose here the way they do on Postgres.
     transact: async <T>(fn: (uow: UnitOfWork) => Promise<T>): Promise<T> => {
       if (ambientTx) return fn(store);
       try {
@@ -216,6 +222,13 @@ export async function openFirestoreFromEnv(env: NodeJS.ProcessEnv): Promise<Fire
   const databaseId = env.FIRESTORE_DATABASE_ID;
   if (!projectId || !databaseId) {
     throw new Error('DATA_BACKEND=firestore requires explicit FIRESTORE_PROJECT_ID and FIRESTORE_DATABASE_ID');
+  }
+  // Defense in depth, mirroring the Stage 1 proof script: production
+  // has no Firestore database until the Stage 5 cutover decision, so
+  // refuse beech-prod outright even when explicitly configured.
+  // Removing this guard is part of that decision.
+  if (projectId === 'beech-prod') {
+    throw new Error('refusing to open Firestore against beech-prod until the Stage 5 cutover decision');
   }
   const { Firestore } = await import('@google-cloud/firestore');
   return new Firestore({ projectId, databaseId });

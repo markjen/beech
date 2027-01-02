@@ -143,8 +143,10 @@ The single list of what's left to do, for the owner and for agents.
 - [ ] **Terraform import: staging Firestore Stage 1 database + indexes**
   (2027-01-02): database `fs-stage1-20270101` and composite indexes
   `tradeIns` CICAgOjXh4EK / `creatorRoyalties` CICAgJiUpoMK were created
-  via gcloud and are declared in `infra/staging/firestore.tf` (edition
-  STANDARD + PITR disabled pinned to live values) but not yet in
+  via gcloud and are declared in `infra/staging/firestore.tf` (PITR
+  disabled pinned to the live value; edition STANDARD is live but
+  can't be declared on google provider ~> 5.0, which has no
+  edition/database_edition argument) but not yet in
   Terraform state — no terraform binary on the agent VM. Run the three
   `terraform import` commands in that file, then **confirm a clean
   `terraform plan` before the next staging apply**; until then an apply

@@ -30,10 +30,11 @@
 //   attempts (attempts - successes = aborts/retries). Run once per
 //   database concurrency mode (flip with
 //   `gcloud firestore databases update --concurrency-mode=...`).
-// - index: composite-index query before creation (expect
-//   FAILED_PRECONDITION — the emulator would not catch this), then
-//   poll until the query succeeds after the operator creates the index
-//   (creation itself is gcloud/Terraform, timed externally).
+// - index: ONE composite-index query (before index creation expect
+//   FAILED_PRECONDITION — the emulator would not catch this). The
+//   script does not poll or create anything: the operator creates the
+//   index via gcloud/Terraform (timed externally) and re-runs
+//   `--only=index` until the query succeeds.
 
 import { randomUUID } from 'node:crypto';
 import { Firestore } from '@google-cloud/firestore';
@@ -126,6 +127,21 @@ async function parity() {
 async function latency() {
   const user = `${runId}-lat-user`;
   await seedUser(user, 0, 1_000_000);
+  // Seed this section's own S1TEST beach + sentinel: --only=latency on a
+  // fresh database must measure the byCode HIT path, not silently
+  // depend on parity having run first and measure the miss.
+  const beach = `${runId}-lat-beach`;
+  await db.collection('beaches').doc(beach).set({
+    name: 'Stage One', beach_name: 'Latency', owner_id: user, code: 'S1TEST',
+    created_at: String(now), location: null, updated_at: null, version: 1,
+    on_shore: true, saved: true, pier: false, sections: null,
+    rating_count: 0, rating_avg: null, stage1Run: runId,
+  });
+  await db.collection('beachCodes').doc('S1TEST').set({ beachId: beach, stage1Run: runId });
+  const probe = await store.beaches.byCode({ now }, { code: 'S1TEST' });
+  if (probe?.id !== beach) {
+    throw new Error(`latency: S1TEST byCode probe expected beach ${beach}, got ${probe?.id ?? 'null'} — refusing to time the miss path`);
+  }
   const N = 200;
   const time = async (fn) => {
     const t0 = performance.now();
