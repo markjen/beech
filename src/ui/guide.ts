@@ -372,6 +372,11 @@ export class BeachGuide {
       const b = document.createElement('b');
       b.textContent = s.title;
       who.append(b);
+      if (!isDone) {
+        const hint = document.createElement('small');
+        hint.textContent = s.hint;
+        who.append(hint);
+      }
       li.append(mark, who);
       const gift = accounts ? s.gift : null;
       if (s.id === 'invite' && accounts) {
@@ -476,9 +481,9 @@ export class BeachGuide {
         <span class="guide-coach-text"><b></b><small></small></span>
       </button>
       <button type="button" class="guide-coach-hide" aria-label="Hide the next step">×</button>`;
-    // labels only (CLAUDE.md, no notes in the game): how to do it is in the web guide
+    // the hint says where the step lives in the UI (#346); the long how is in the web guide
     this.coach.querySelector('b')!.textContent = step.title;
-    this.coach.querySelector('small')!.textContent = signIn ? 'sign in' : '';
+    this.coach.querySelector('small')!.textContent = signIn ? `sign in · ${step.hint}` : step.hint;
     this.coach.querySelector('.guide-coach-open')!.addEventListener('click', () => {
       if (signIn) this.host.signIn();
       else if (step.id === 'invite') this.host.openInvite();

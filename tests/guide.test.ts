@@ -18,6 +18,16 @@ describe('the beach guide', () => {
     expect(GUIDE_BONUS).toBe(SERVER_BONUS);
   });
 
+  it('tells the player where each step lives in the UI', () => {
+    for (const s of GUIDE) expect(s.hint.length, s.id).toBeGreaterThan(10);
+    // the two steps Mark's playtest couldn't find (#346)
+    expect(GUIDE.find((s) => s.id === 'chair')!.hint).toContain('View');
+    expect(GUIDE.find((s) => s.id === 'calm')!.hint).toContain('Manage → Settings');
+    expect(GUIDE.find((s) => s.id === 'claw')!.hint).toContain('Bag → Claw machine');
+    expect(GUIDE.find((s) => s.id === 'vending')!.hint).toContain('Bag → Item capsule');
+    expect(GUIDE.find((s) => s.id === 'checkpoint')!.hint).toContain('Manage → Checkpoints');
+  });
+
   it('only gives catalog items that are owned, not free', () => {
     for (const s of GUIDE_STEPS) if (s.gift) expect(itemById(s.gift)?.unlimited, s.id).toBe(false);
     expect(itemById(GUIDE_BONUS)?.unlimited).toBe(false);
