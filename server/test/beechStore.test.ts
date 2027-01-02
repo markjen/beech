@@ -146,9 +146,16 @@ describe('DATA_BACKEND parsing', () => {
     expect(() => parseDataBackend({ DATA_BACKEND: 'mysql' })).toThrow(/DATA_BACKEND/);
   });
 
-  it('firestore fails fast until implemented; postgres passes through', () => {
+  it('firestore requires explicit project/database; postgres passes through', () => {
     expect(assertBackendImplemented({})).toBe('postgres');
-    expect(() => assertBackendImplemented({ DATA_BACKEND: 'firestore' })).toThrow(/not implemented yet/);
+    expect(() => assertBackendImplemented({ DATA_BACKEND: 'firestore' })).toThrow(/FIRESTORE_DATABASE_ID/);
+    expect(
+      assertBackendImplemented({
+        DATA_BACKEND: 'firestore',
+        FIRESTORE_PROJECT_ID: 'beech-staging',
+        FIRESTORE_DATABASE_ID: 'fs-stage1-20270101',
+      }),
+    ).toBe('firestore');
   });
 });
 

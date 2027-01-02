@@ -2146,3 +2146,17 @@ Players can choose a screen name instead of using their real name from Google/Ap
   destroys the dead client. Regression tests:
   server/test/dbPoolError.test.ts (fake emitters driving the exported
   handlers). No TLA+ model change: no shared state involved.
+
+## Firestore migration Stage 1 (2027-01-01)
+
+Stage 1 feasibility (plan `docs/FIRESTORE_MIGRATION.md` §12, issue #330)
+proven on disposable staging database `fs-stage1-20270101` (Standard,
+us-central1, delete protection off; production untouched): Firestore
+exemplars `beaches.byCode`/`money.balance`/`money.credit` behind
+`BeechStore` with receipt idempotency, parity incl. missing user,
+worst-case shapes commit per-unit (2,002 writes) and at 42 writes
+compact/aggregated, contention aborts recover exactly via requestId
+retry in both concurrency modes, composite-index `FAILED_PRECONDITION`
+confirmed pre-index. Full report: `docs/FIRESTORE_STAGE1.md`.
+`DATA_BACKEND=firestore` wires exemplars only; default and production
+boot unchanged.

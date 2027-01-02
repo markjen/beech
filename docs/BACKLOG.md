@@ -136,7 +136,10 @@ The single list of what's left to do, for the owner and for agents.
   [FIRESTORE_MIGRATION.md](FIRESTORE_MIGRATION.md), tracking issue #330,
   execution approved by Mark 2027-01-01. Evidence gates (§12 of the plan)
   apply stage by stage; Stage 5 / D15 production cutover is its own
-  decision.
+  decision. Stage 1 feasibility proof run 2027-01-01/02 on disposable
+  staging database `fs-stage1-20270101` — report in
+  [FIRESTORE_STAGE1.md](FIRESTORE_STAGE1.md); same-region latency/
+  contention and sleepy staging-Postgres pricing still open.
 
 ## Up next (engineering)
 

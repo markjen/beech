@@ -1,0 +1,207 @@
+// Firestore BeechStore exemplar tests (Stage 1, #330) against a minimal
+// in-memory fake of the Firestore surface firestore.ts uses. The fake
+// models the semantics the exemplars rely on — point reads, buffered
+// transaction writes applied atomically at commit, discard on throw, and
+// (opt-in) callback re-run — so CI needs no emulator or credentials.
+// Real-Firestore behavior (contention, indexes, limits) is proven by
+// scripts/firestore-stage1-proof.mjs against the disposable staging
+// database, deliberately not in CI.
+import { describe, expect, it } from 'vitest';
+import type { Firestore } from '@google-cloud/firestore';
+import { createFirestoreStore } from '../src/store/firestore.js';
+import { NOT_IMPLEMENTED_COMMANDS } from '../src/store/stubs.js';
+import { NotImplementedError, StoreError } from '../src/store/types.js';
+
+type Data = Record<string, unknown>;
+
+class FakeDocRef {
+  constructor(
+    private db: FakeFirestore,
+    readonly path: string,
+  ) {}
+  get id(): string {
+    return this.path.split('/').pop()!;
+  }
+  collection(name: string): FakeCollectionRef {
+    return new FakeCollectionRef(this.db, `${this.path}/${name}`);
+  }
+  async get() {
+    return this.db.snapshot(this.path);
+  }
+  async set(data: Data) {
+    this.db.docs.set(this.path, { ...data });
+  }
+}
+
+class FakeCollectionRef {
+  constructor(
+    private db: FakeFirestore,
+    private path: string,
+  ) {}
+  doc(id: string): FakeDocRef {
+    return new FakeDocRef(this.db, `${this.path}/${id}`);
+  }
+}
+
+class FakeTx {
+  writes = new Map<string, Data>();
+  constructor(private db: FakeFirestore) {}
+  async get(ref: FakeDocRef) {
+    return this.db.snapshot(ref.path);
+  }
+  async getAll(...refs: FakeDocRef[]) {
+    return refs.map((r) => this.db.snapshot(r.path));
+  }
+  set(ref: FakeDocRef, data: Data) {
+    this.writes.set(ref.path, { ...data });
+  }
+  update(ref: FakeDocRef, data: Data) {
+    const cur = this.writes.get(ref.path) ?? this.db.docs.get(ref.path);
+    if (!cur) throw new Error(`update on missing doc ${ref.path}`);
+    this.writes.set(ref.path, { ...cur, ...data });
+  }
+}
+
+class FakeFirestore {
+  docs = new Map<string, Data>();
+  /** When true, runTransaction runs the callback twice, discarding the
+      first attempt's writes — Firestore contention retry simulation. */
+  rerunOnce = false;
+  /** When true, the next runTransaction throws Firestore ABORTED (code 10). */
+  abortNext = false;
+  collection(name: string): FakeCollectionRef {
+    return new FakeCollectionRef(this, name);
+  }
+  snapshot(path: string) {
+    const data = this.docs.get(path);
+    return {
+      id: path.split('/').pop()!,
+      exists: data !== undefined,
+      data: () => (data ? { ...data } : undefined),
+    };
+  }
+  async runTransaction<T>(fn: (tx: FakeTx) => Promise<T>): Promise<T> {
+    if (this.abortNext) {
+      this.abortNext = false;
+      throw Object.assign(new Error('ABORTED: cross-transaction contention'), { code: 10 });
+    }
+    if (this.rerunOnce) {
+      this.rerunOnce = false;
+      await fn(new FakeTx(this)); // discarded attempt
+    }
+    const tx = new FakeTx(this);
+    const result = await fn(tx);
+    for (const [path, data] of tx.writes) this.docs.set(path, data);
+    return result;
+  }
+  async terminate() {}
+}
+
+const ctx = { now: 1_700_000_000_000 };
+
+function seeded() {
+  const fake = new FakeFirestore();
+  fake.docs.set('users/u1', { creditCents: 0, debtCents: 300 });
+  fake.docs.set('beachCodes/K7F2QX', { beachId: 'b1' });
+  fake.docs.set('beaches/b1', {
+    name: 'Store Tester',
+    beach_name: 'Exemplar',
+    owner_id: 'u1',
+    code: 'K7F2QX',
+    created_at: String(ctx.now),
+    location: null,
+    updated_at: null,
+    version: 3,
+    on_shore: true,
+    saved: true,
+    pier: false,
+    sections: null,
+    rating_count: 2,
+    rating_avg: 4.5,
+  });
+  return { fake, store: createFirestoreStore(fake as unknown as Firestore) };
+}
+
+describe('Firestore BeechStore exemplars', () => {
+  it('beaches.byCode resolves the sentinel, normalizes, misses cleanly', async () => {
+    const { fake, store } = seeded();
+    const row = await store.beaches.byCode(ctx, { code: 'k7f 2qx' });
+    expect(row).toMatchObject({ id: 'b1', code: 'K7F2QX', owner_id: 'u1', beach_name: 'Exemplar', version: 3 });
+    expect(await store.beaches.byCode(ctx, { code: 'short' })).toBeNull();
+    expect(await store.beaches.byCode(ctx, { code: 'ZZZZZZ' })).toBeNull();
+    fake.docs.set('beachCodes/DANGLE', { beachId: 'gone' });
+    expect(await store.beaches.byCode(ctx, { code: 'DANGLE' })).toBeNull();
+  });
+
+  it('money.credit pays debt first, logs delta, receipt makes replay idempotent', async () => {
+    const { fake, store } = seeded();
+    const c = { ...ctx, requestId: 'req-1' };
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 0, debtCents: 300 });
+    expect(await store.money.credit(c, { userId: 'u1', cents: 500, kind: 'pack', ref: 'r1' })).toBe(200);
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 200, debtCents: 0 });
+    // Replay: same requestId + payload returns stored delta, no re-apply.
+    expect(await store.money.credit(c, { userId: 'u1', cents: 500, kind: 'pack', ref: 'r1' })).toBe(200);
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 200, debtCents: 0 });
+    const ledger = [...fake.docs.keys()].filter((p) => p.startsWith('users/u1/creditLedger/'));
+    expect(ledger).toHaveLength(1);
+    expect(fake.docs.get(ledger[0])).toMatchObject({ kind: 'pack', amountCents: 200, ref: 'r1' });
+    // Same requestId, different payload: conflict, never silent re-apply.
+    await expect(store.money.credit(c, { userId: 'u1', cents: 600, kind: 'pack', ref: 'r1' })).rejects.toBeInstanceOf(
+      StoreError,
+    );
+    // Non-positive is a no-op, same as Postgres.
+    expect(await store.money.credit(ctx, { userId: 'u1', cents: 0, kind: 'pack', ref: 'r2' })).toBe(0);
+  });
+
+  it('missing user: balance 0/0, credit 0, no receipt suppresses a later credit', async () => {
+    const { fake, store } = seeded();
+    const c = { ...ctx, requestId: 'req-ghost' };
+    expect(await store.money.balance(ctx, { userId: 'ghost' })).toEqual({ creditCents: 0, debtCents: 0 });
+    expect(await store.money.credit(c, { userId: 'ghost', cents: 500, kind: 'pack', ref: 'g' })).toBe(0);
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('users/ghost'))).toHaveLength(0);
+    fake.docs.set('users/ghost', { creditCents: 0, debtCents: 0 });
+    expect(await store.money.credit(c, { userId: 'ghost', cents: 500, kind: 'pack', ref: 'g' })).toBe(500);
+  });
+
+  it('transact composes exemplars, rolls back on throw, survives callback re-run', async () => {
+    const { fake, store } = seeded();
+    fake.rerunOnce = true; // contention retry: first attempt discarded
+    const credited = await store.transact(async (uow) => {
+      const n = await uow.money.credit(
+        { ...ctx, requestId: 'req-tx' },
+        { userId: 'u1', cents: 400, kind: 'pack', ref: 'tx' },
+      );
+      return n;
+    });
+    expect(credited).toBe(100);
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 100, debtCents: 0 });
+    expect([...fake.docs.keys()].filter((p) => p.includes('creditLedger'))).toHaveLength(1);
+
+    await expect(
+      store.transact(async (uow) => {
+        await uow.money.credit(ctx, { userId: 'u1', cents: 100, kind: 'pack', ref: 'tx2' });
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect((await store.money.balance(ctx, { userId: 'u1' })).creditCents).toBe(100);
+  });
+
+  it('contention exhaustion maps to StoreError retryable, not a domain conflict', async () => {
+    const { fake, store } = seeded();
+    fake.abortNext = true;
+    const err = await store
+      .money.credit({ ...ctx, requestId: 'req-abort' }, { userId: 'u1', cents: 100, kind: 'pack', ref: 'a' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StoreError);
+    expect((err as StoreError).kind).toBe('retryable');
+  });
+
+  it('every tracked command throws NotImplementedError on Firestore too', async () => {
+    const { store } = seeded();
+    const s = store as unknown as Record<string, Record<string, () => Promise<unknown>>>;
+    for (const cmd of NOT_IMPLEMENTED_COMMANDS) {
+      const [area, name] = cmd.split('.');
+      await expect(s[area][name](), cmd).rejects.toBeInstanceOf(NotImplementedError);
+    }
+  });
+});

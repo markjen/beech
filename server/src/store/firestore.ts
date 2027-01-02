@@ -1,0 +1,197 @@
+// Firestore BeechStore exemplars (plan §12 Stage 1, tracking issue #330):
+// the same three commands as pg.ts — beaches.byCode (shore read),
+// money.balance, money.credit (debt-first credit + ledger) — implemented
+// against real Firestore document shapes from plan §4, everything else a
+// tracked NotImplemented. No call sites use this yet; it exists to prove
+// feasibility (parity, worst-case fan-out, contention, latency) on the
+// disposable staging database before any aggregate is extracted.
+//
+// Document shapes (plan §4.1/§4.2):
+// - beaches/{beachId}: the NodeRow projection fields, owner name
+//   denormalized (`name`), sand never on this doc. Lookup by shore code
+//   goes through the sentinel beachCodes/{code} -> { beachId }, so code
+//   uniqueness is a doc ID, not a query.
+// - users/{userId}: { creditCents, debtCents } — the money mutex doc.
+// - users/{userId}/creditLedger/{createdAtMs padded}_{hash}: append log,
+//   ID-ordered scans chronological (plan §4.1).
+// - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
+//   written in the same transaction as the balance/ledger mutation when
+//   the caller supplies ctx.requestId, bound to a payload digest
+//   (plan §3.1). Replay returns the stored delta without re-applying;
+//   same requestId with a different payload is a conflict. Without a
+//   requestId, credit has exactly Postgres' semantics today: no
+//   idempotency beyond the transaction itself.
+//
+// Transaction contract (store.ts): command bodies are pure given
+// CommandContext — the one generated value (ledger doc id when no
+// requestId) is minted before runTransaction, so a callback re-run
+// rewrites the same doc instead of duplicating it. Reads all precede
+// writes. `transact` composes exemplars in one runTransaction; nested
+// transact joins the ambient transaction, matching pg.ts.
+
+import { createHash, randomUUID } from 'node:crypto';
+import type { DocumentReference, Firestore, Transaction } from '@google-cloud/firestore';
+import { normalizeCode, type NodeRow } from '../shore.js';
+import { stubArea } from './stubs.js';
+import { StoreError } from './types.js';
+import type { BeechStore, UnitOfWork } from './store.js';
+
+const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
+
+/** Append-log doc id: zero-padded epoch ms so ID order is chronological. */
+const logId = (now: number, unique: string): string =>
+  `${String(now).padStart(15, '0')}_${sha256(unique).slice(0, 32)}`;
+
+interface UserMoney {
+  creditCents?: number;
+  debtCents?: number;
+}
+
+export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): BeechStore {
+  const userRef = (userId: string): DocumentReference => db.collection('users').doc(userId);
+
+  const get = async (ref: DocumentReference) => (ambientTx ? ambientTx.get(ref) : ref.get());
+
+  const store: BeechStore = {
+    accounts: stubArea('accounts') as unknown as BeechStore['accounts'],
+    beaches: {
+      ...stubArea('beaches'),
+      // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads,
+      // no query, no composite index. Missing sentinel or dangling
+      // sentinel (beach deleted) reads as null, matching PG's JOIN.
+      byCode: async (_ctx, { code: raw }) => {
+        const code = normalizeCode(raw ?? '');
+        if (code.length !== 6) return null;
+        const sentinel = await get(db.collection('beachCodes').doc(code));
+        const beachId = sentinel.data()?.beachId as string | undefined;
+        if (!beachId) return null;
+        const doc = await get(db.collection('beaches').doc(beachId));
+        if (!doc.exists) return null;
+        const d = doc.data() as Record<string, unknown>;
+        const row: NodeRow = {
+          id: doc.id,
+          name: String(d.name ?? ''),
+          beach_name: String(d.beach_name ?? ''),
+          owner_id: String(d.owner_id ?? ''),
+          code: String(d.code ?? code),
+          created_at: String(d.created_at ?? ''),
+          location: (d.location as string | null) ?? null,
+          updated_at: (d.updated_at as string | null) ?? null,
+          version: (d.version as string | number) ?? 0,
+          on_shore: Boolean(d.on_shore),
+          saved: Boolean(d.saved),
+          pier: Boolean(d.pier),
+          sections: (d.sections as string | null) ?? null,
+          rating_count: (d.rating_count as string | number) ?? 0,
+          rating_avg: (d.rating_avg as string | number | null) ?? null,
+        };
+        return row;
+      },
+    } as BeechStore['beaches'],
+    economy: stubArea('economy') as unknown as BeechStore['economy'],
+    money: {
+      ...stubArea('money'),
+      // Missing user -> {0, 0}: deliberate contract, see store.ts.
+      balance: async (_ctx, { userId }) => {
+        const doc = await get(userRef(userId));
+        const d = (doc.data() ?? {}) as UserMoney;
+        return { creditCents: Number(d.creditCents ?? 0), debtCents: Number(d.debtCents ?? 0) };
+      },
+      // Debt first, credit the rest, log the credited delta — the
+      // bucksDb.creditBalance semantics. Write set: user doc + <=1 ledger
+      // doc + <=1 receipt doc. Missing user -> 0, no writes (receipt
+      // included, so a later real credit with the same requestId is not
+      // suppressed). Non-positive cents -> 0, no writes.
+      credit: async (ctx, { userId, cents, kind, ref }) => {
+        if (cents <= 0) return 0;
+        if (!Number.isInteger(cents)) {
+          throw new StoreError('conflict', `money.credit cents must be integer cents, got ${cents}`);
+        }
+        const payloadDigest = sha256(JSON.stringify({ op: 'money.credit', userId, cents, kind, ref }));
+        const receiptRef = ctx.requestId
+          ? userRef(userId).collection('receipts').doc(sha256(ctx.requestId))
+          : null;
+        // Minted before the transaction so callback re-runs are stable.
+        const ledgerRef = userRef(userId)
+          .collection('creditLedger')
+          .doc(logId(ctx.now, ctx.requestId ?? randomUUID()));
+
+        const apply = async (tx: Transaction): Promise<number> => {
+          const [userDoc, receiptDoc] = receiptRef
+            ? await tx.getAll(userRef(userId), receiptRef)
+            : [await tx.get(userRef(userId)), null];
+          if (receiptDoc?.exists) {
+            const r = receiptDoc.data() as { payloadDigest?: string; delta?: number };
+            if (r.payloadDigest !== payloadDigest) {
+              throw new StoreError('conflict', 'money.credit requestId replayed with a different payload');
+            }
+            return Number(r.delta ?? 0);
+          }
+          if (!userDoc.exists) return 0;
+          const d = userDoc.data() as UserMoney;
+          const creditCents = Number(d.creditCents ?? 0);
+          const debtCents = Number(d.debtCents ?? 0);
+          const recovered = Math.min(debtCents, cents);
+          const delta = cents - recovered;
+          tx.update(userRef(userId), {
+            creditCents: creditCents + delta,
+            debtCents: debtCents - recovered,
+          });
+          if (delta > 0) {
+            tx.set(ledgerRef, { kind, amountCents: delta, ref, createdAt: ctx.now });
+          }
+          if (receiptRef) {
+            tx.set(receiptRef, {
+              op: 'money.credit',
+              payloadDigest,
+              delta,
+              cents,
+              kind,
+              ref,
+              createdAt: ctx.now,
+            });
+          }
+          return delta;
+        };
+        if (ambientTx) return apply(ambientTx);
+        try {
+          return await db.runTransaction(apply);
+        } catch (e) {
+          // Contention exhaustion is retryable, never a domain conflict
+          // (types.ts). Firestore ABORTED = gRPC code 10.
+          if ((e as { code?: number }).code === 10) {
+            throw new StoreError('retryable', 'money.credit aborted under contention; safe to retry with the same requestId');
+          }
+          throw e;
+        }
+      },
+    } as BeechStore['money'],
+    merch: stubArea('merch') as unknown as BeechStore['merch'],
+    pets: stubArea('pets') as unknown as BeechStore['pets'],
+    comms: stubArea('comms') as unknown as BeechStore['comms'],
+    readModels: stubArea('readModels') as unknown as BeechStore['readModels'],
+    admin: stubArea('admin') as unknown as BeechStore['admin'],
+    // One runTransaction; the callback may re-run under contention, so it
+    // obeys the purity contract in store.ts. Nested transact joins the
+    // ambient transaction (pg.ts semantics).
+    transact: <T>(fn: (uow: UnitOfWork) => Promise<T>): Promise<T> =>
+      ambientTx ? fn(store) : db.runTransaction((tx) => fn(createFirestoreStore(db, tx))),
+    close: () => db.terminate(),
+  };
+  return store;
+}
+
+/** Open a Firestore client from explicit env. Only called when
+    DATA_BACKEND=firestore (factory.ts lazy-imports this module), so the
+    Postgres boot path never loads the Firestore/gRPC stack. */
+export async function openFirestoreFromEnv(env: NodeJS.ProcessEnv): Promise<Firestore> {
+  const projectId = env.FIRESTORE_PROJECT_ID ?? env.GOOGLE_CLOUD_PROJECT;
+  const databaseId = env.FIRESTORE_DATABASE_ID;
+  if (!projectId || !databaseId) {
+    throw new Error(
+      'DATA_BACKEND=firestore requires FIRESTORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) and FIRESTORE_DATABASE_ID',
+    );
+  }
+  const { Firestore } = await import('@google-cloud/firestore');
+  return new Firestore({ projectId, databaseId });
+}
