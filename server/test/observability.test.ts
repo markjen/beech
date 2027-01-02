@@ -229,6 +229,9 @@ describe('transaction-size metrics', () => {
     // Garbage / non-positive values fall back instead of disabling the log.
     expect(txThresholdsFromEnv({ DB_TX_LOG_STATEMENTS: 'nope', DB_TX_LOG_MS: '0', DB_TX_LOG_WRITES: '-1' }))
       .toEqual({ statements: 50, durationMs: 250, writes: 500 });
+    // Fractional values are config typos: fall back, don't accept.
+    expect(txThresholdsFromEnv({ DB_TX_LOG_STATEMENTS: '10.5', DB_TX_LOG_MS: '99.9', DB_TX_LOG_WRITES: '0.5' }))
+      .toEqual({ statements: 50, durationMs: 250, writes: 500 });
   });
 
   it('sanitizes labels to low-cardinality or unlabeled', () => {
@@ -236,6 +239,9 @@ describe('transaction-size metrics', () => {
     expect(sanitizeTxLabel(undefined)).toBe('unlabeled');
     expect(sanitizeTxLabel('user 12345')).toBe('unlabeled');
     expect(sanitizeTxLabel('x'.repeat(65))).toBe('unlabeled');
+    // Reserved for the overflow bucket: a literal '__other__' label must
+    // not collide with it.
+    expect(sanitizeTxLabel('__other__')).toBe('unlabeled');
   });
 
   it('logs db_large_transaction only over a threshold', () => {
@@ -282,6 +288,25 @@ describe('transaction-size metrics', () => {
     const labels = stats.snapshot().tx_by_label;
     expect(Object.keys(labels)).toHaveLength(65); // 64 + __other__
     expect(labels['__other__'].count).toBe(6);
+  });
+
+  it("a literal '__other__' label lands in 'unlabeled', not the overflow bucket", () => {
+    const stats = createDbStats(undefined, { statements: 1000, durationMs: 100000, writes: 100000 });
+    stats.recordTx(sample({ label: '__other__' }));
+    const labels = stats.snapshot().tx_by_label;
+    expect(labels['__other__']).toBeUndefined();
+    expect(labels['unlabeled'].count).toBe(1);
+  });
+
+  it('snapshot copies per-label stats instead of sharing live objects', () => {
+    const stats = createDbStats(undefined, { statements: 1000, durationMs: 100000, writes: 100000 });
+    stats.recordTx(sample());
+    const snap = stats.snapshot();
+    snap.tx_by_label['tradein.buy'].count = 999; // consumer mutation
+    stats.recordTx(sample()); // aggregator keeps counting from its own state
+    const snap2 = stats.snapshot();
+    expect(snap2.tx_by_label['tradein.buy'].count).toBe(2);
+    expect(snap.tx_by_label['tradein.buy'].count).toBe(999); // first snapshot unchanged by later records
   });
 });
 

@@ -69,6 +69,13 @@ const WRITE_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
  * inspection: the driver already reports the command tag and row count
  * (pg: command/rowCount; PGlite: command/affectedRows). BEGIN/COMMIT/
  * ROLLBACK are not counted as statements. Exported for unit tests.
+ *
+ * Known undercount: the command tag is the top-level statement's, so
+ * writes inside a data-modifying CTE are invisible — e.g. the
+ * neighbor-link CTE (app.ts, WITH l1 AS (INSERT ...) SELECT ...) and the
+ * favorites star CTE report SELECT and contribute 0 to rowsAffected /
+ * writeStatements. Bounded (a few rows per such statement) and accepted
+ * for the Stage 0 measurement; rows_affected is a floor, not exact.
  */
 export interface TxCounters {
   label(): string;
@@ -119,6 +126,29 @@ export function createTxCounters(label: string | undefined): TxCounters {
       };
     },
   };
+}
+
+let txMetricsErrorLogged = false;
+
+/**
+ * Record one transaction's metrics sample, then release the pooled
+ * client. Metrics must never change the transaction's outcome or leak
+ * the client: a throw from recording (sample building, aggregation, the
+ * large-transaction log line) is swallowed — logged once so a persistent
+ * failure is visible without spamming — and release always runs.
+ * Exported for unit tests.
+ */
+export function finishTransactionMetrics(record: () => void, release?: () => void): void {
+  try {
+    record();
+  } catch {
+    if (!txMetricsErrorLogged) {
+      txMetricsErrorLogged = true;
+      logEvent('db_tx_metrics_error', {}, 'WARNING');
+    }
+  } finally {
+    release?.();
+  }
 }
 
 export interface PoolErrorSource {
@@ -318,9 +348,14 @@ export function createPgDb(cfg: PgConfig): Db {
         throw e;
       } finally {
         // One aggregate sample per transaction; recordTx logs a line only
-        // over threshold, so the common case is counters only.
-        if (began) stats.recordTx(counters.sample(performance.now() - txStart, committed));
-        guard.release();
+        // over threshold, so the common case is counters only. Guarded:
+        // a metrics throw must not mask the outcome or leak the client.
+        finishTransactionMetrics(
+          () => {
+            if (began) stats.recordTx(counters.sample(performance.now() - txStart, committed));
+          },
+          () => guard.release(),
+        );
       }
     },
     close: () => pool.end(),
@@ -379,7 +414,9 @@ export async function createPgliteDb(dataDir?: string): Promise<Db> {
         committed = true;
         return result;
       } finally {
-        stats.recordTx(counters.sample(performance.now() - txStart, committed));
+        finishTransactionMetrics(() =>
+          stats.recordTx(counters.sample(performance.now() - txStart, committed)),
+        );
       }
     },
     close: () => db.close(),

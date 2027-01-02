@@ -155,7 +155,9 @@ export interface TxThresholds {
 export function txThresholdsFromEnv(env: Record<string, string | undefined> = process.env): TxThresholds {
   const num = (v: string | undefined, dflt: number): number => {
     const n = Number(v);
-    return v !== undefined && Number.isFinite(n) && n > 0 ? n : dflt;
+    // Positive integers only: a fractional threshold is a config typo,
+    // not a tuning choice — fall back rather than silently accept it.
+    return v !== undefined && Number.isInteger(n) && n > 0 ? n : dflt;
   };
   return {
     statements: num(env.DB_TX_LOG_STATEMENTS, 50),
@@ -165,9 +167,13 @@ export function txThresholdsFromEnv(env: Record<string, string | undefined> = pr
 }
 
 const TX_LABEL_RE = /^[a-z0-9_.-]{1,64}$/i;
-/** Labels are metric dimensions: low-cardinality or 'unlabeled', never user data. */
+/** Overflow bucket for labels past the distinct-label cap; reserved. */
+export const TX_OTHER_LABEL = '__other__';
+/** Labels are metric dimensions: low-cardinality or 'unlabeled', never user data.
+    '__other__' is reserved for the overflow bucket, so a literal label
+    with that name is rejected to 'unlabeled' instead of colliding. */
 export function sanitizeTxLabel(label: string | undefined): string {
-  return label !== undefined && TX_LABEL_RE.test(label) ? label : 'unlabeled';
+  return label !== undefined && label !== TX_OTHER_LABEL && TX_LABEL_RE.test(label) ? label : 'unlabeled';
 }
 
 export interface DbStats {
@@ -248,7 +254,7 @@ export function createDbStats(
         sample.rowsAffected > txThresholds.writes;
       // Cap distinct labels so a stray dynamic label can't grow the map
       // (or the db_summary line) without bound.
-      const key = txByLabel.has(label) || txByLabel.size < 64 ? label : '__other__';
+      const key = txByLabel.has(label) || txByLabel.size < 64 ? label : TX_OTHER_LABEL;
       const per = txByLabel.get(key) ?? { count: 0, large: 0, max_statements: 0, max_writes: 0 };
       per.count++;
       if (large) per.large++;
@@ -309,7 +315,10 @@ export function createDbStats(
         tx_max_statements: txMaxStatements,
         tx_max_writes: txMaxWrites,
         tx_max_duration_ms: Math.round(txMaxDurationMs),
-        tx_by_label: Object.fromEntries(txByLabel),
+        // Copy per-label stats: sharing the live objects would let a
+        // snapshot consumer mutate (or observe later updates to) the
+        // aggregator's own counters.
+        tx_by_label: Object.fromEntries([...txByLabel].map(([k, v]) => [k, { ...v }])),
       };
     },
   };

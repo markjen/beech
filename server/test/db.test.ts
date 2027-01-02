@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { createTxCounters, type Db } from '../src/db.js';
+import { createTxCounters, finishTransactionMetrics, type Db } from '../src/db.js';
 import { openTestDb } from './testDb.js';
 
 describe('Db.withTransaction', () => {
@@ -119,5 +119,34 @@ describe('createTxCounters', () => {
     c.adoptLabel('other.label');
     expect(c.label()).toBe('merge.apply'); // outer/first label wins
     expect(createTxCounters('ok.label').label()).toBe('ok.label');
+  });
+});
+
+describe('finishTransactionMetrics', () => {
+  it('a throwing recordTx neither changes the outcome nor skips release', async () => {
+    let releases = 0;
+    const record = () => { throw new Error('metrics boom'); };
+    const release = () => { releases++; };
+    // Success path: result survives a metrics throw in the finally.
+    const run = async (fail: boolean) => {
+      try {
+        if (fail) throw new Error('tx boom');
+        return 'committed';
+      } finally {
+        finishTransactionMetrics(record, release);
+      }
+    };
+    await expect(run(false)).resolves.toBe('committed');
+    // Failure path: the transaction's own error is not masked.
+    await expect(run(true)).rejects.toThrow('tx boom');
+    expect(releases).toBe(2); // client released both times, no leak
+  });
+
+  it('records normally and releases when recording succeeds', () => {
+    let recorded = 0;
+    let releases = 0;
+    finishTransactionMetrics(() => { recorded++; }, () => { releases++; });
+    expect(recorded).toBe(1);
+    expect(releases).toBe(1);
   });
 });
