@@ -5,7 +5,7 @@
 // never a seq scan of sessions/merch_orders, which is what the ticks did
 // every minute (~3.9M tuples/day examined returning ~0 rows).
 import { describe, expect, it } from 'vitest';
-import { PUSH_TICK_CANDIDATES_SQL } from '../src/push.js';
+import { PUSH_KINDS, PUSH_TICK_CANDIDATES_SQL } from '../src/push.js';
 import {
   MERCH_TICK_PAID_QUEUE_SQL,
   MERCH_TICK_RECOVER_SQL,
@@ -37,12 +37,72 @@ describe('tick query plans', () => {
       SELECT md5((i + 1)::text)::uuid, 'gift', ${NOW} FROM generate_series(1, 40) i;
       ANALYZE sessions; ANALYZE push_subscriptions; ANALYZE inbox; ANALYZE push_state;
     `);
-    const plan = await explain(db, PUSH_TICK_CANDIDATES_SQL, [['gift'], NOW, NOW - 3600_000, 500]);
+    // Explain with the exact production kind array, not a stand-in.
+    const kinds = Object.keys(PUSH_KINDS);
+    const plan = await explain(db, PUSH_TICK_CANDIDATES_SQL, [kinds, NOW, NOW - 3600_000, 500]);
     expect(plan).not.toMatch(/Seq Scan on sessions/);
     expect(plan).toMatch(/Index Scan.*sessions_pkey|Index Only Scan.*sessions_pkey/);
     // Semantics spot-check: all 40 subscribed users are candidates.
-    const rows = await db.query<{ user_id: string }>(PUSH_TICK_CANDIDATES_SQL, [['gift'], NOW, NOW - 3600_000, 500]);
+    const rows = await db.query<{ user_id: string }>(PUSH_TICK_CANDIDATES_SQL, [kinds, NOW, NOW - 3600_000, 500]);
     expect(rows).toHaveLength(40);
+  });
+
+  it('push candidates exclude ineligible users, matching the old plain-join query', async () => {
+    const db = await openTestDb();
+    // Seven otherwise-eligible users; only 1 (control) and 7 (duplicate
+    // subscriptions, must appear once) qualify. 2: expired-only session.
+    // 3: subscription pointing at user 1's session. 4: pushed recently
+    // (push_state inside the window). 5: inbox already pushed. 6: only a
+    // non-push kind ('star') unpushed.
+    await db.exec(`
+      INSERT INTO users (id, provider, provider_sub, neighbor_code, created_at)
+      SELECT md5('neg' || i)::uuid, 'dev', 'neg' || i, 'neg' || i, ${NOW} FROM generate_series(1, 7) i;
+      INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES
+        ('s1', md5('neg1')::uuid, ${NOW}, ${NOW + 60_000}),
+        ('s2', md5('neg2')::uuid, ${NOW}, ${NOW - 1}),
+        ('s3', md5('neg3')::uuid, ${NOW}, ${NOW + 60_000}),
+        ('s4', md5('neg4')::uuid, ${NOW}, ${NOW + 60_000}),
+        ('s5', md5('neg5')::uuid, ${NOW}, ${NOW + 60_000}),
+        ('s6', md5('neg6')::uuid, ${NOW}, ${NOW + 60_000}),
+        ('s7', md5('neg7')::uuid, ${NOW}, ${NOW + 60_000}),
+        ('s7b', md5('neg7')::uuid, ${NOW}, ${NOW + 60_000});
+      INSERT INTO push_subscriptions (user_id, session_hash, platform, endpoint, created_at) VALUES
+        (md5('neg1')::uuid, 's1', 'web', 'https://push.example/neg1', ${NOW}),
+        (md5('neg2')::uuid, 's2', 'web', 'https://push.example/neg2', ${NOW}),
+        (md5('neg3')::uuid, 's1', 'web', 'https://push.example/neg3', ${NOW}),
+        (md5('neg4')::uuid, 's4', 'web', 'https://push.example/neg4', ${NOW}),
+        (md5('neg5')::uuid, 's5', 'web', 'https://push.example/neg5', ${NOW}),
+        (md5('neg6')::uuid, 's6', 'web', 'https://push.example/neg6', ${NOW}),
+        (md5('neg7')::uuid, 's7', 'web', 'https://push.example/neg7a', ${NOW}),
+        (md5('neg7')::uuid, 's7', 'web', 'https://push.example/neg7b', ${NOW}),
+        (md5('neg7')::uuid, 's7b', 'web', 'https://push.example/neg7c', ${NOW});
+      INSERT INTO inbox (user_id, kind, created_at, pushed_at) VALUES
+        (md5('neg1')::uuid, 'gift', ${NOW}, NULL),
+        (md5('neg2')::uuid, 'gift', ${NOW}, NULL),
+        (md5('neg3')::uuid, 'gift', ${NOW}, NULL),
+        (md5('neg4')::uuid, 'gift', ${NOW}, NULL),
+        (md5('neg5')::uuid, 'gift', ${NOW}, ${NOW}),
+        (md5('neg6')::uuid, 'star', ${NOW}, NULL),
+        (md5('neg7')::uuid, 'gift', ${NOW}, NULL);
+      INSERT INTO push_state (user_id, last_push_at) VALUES (md5('neg4')::uuid, ${NOW});
+    `);
+    const params = [Object.keys(PUSH_KINDS), NOW, NOW - 3600_000, 500];
+    const rows = await db.query<{ user_id: string }>(PUSH_TICK_CANDIDATES_SQL, params);
+    const got = rows.map((r) => r.user_id).sort();
+    const want = await db.query<{ id: string }>(
+      `SELECT id FROM users WHERE provider_sub IN ('neg1', 'neg7') ORDER BY id`,
+    );
+    expect(got).toEqual(want.map((r) => r.id));
+    // Equivalence with the pre-#336 plain-join formulation on the same data.
+    const OLD_SQL = `
+      SELECT DISTINCT p.user_id
+        FROM push_subscriptions p
+        JOIN sessions s ON s.token_hash = p.session_hash AND s.user_id = p.user_id AND s.expires_at > $2
+       WHERE EXISTS (SELECT 1 FROM inbox i WHERE i.user_id = p.user_id AND i.pushed_at IS NULL AND i.kind = ANY($1::text[]))
+         AND NOT EXISTS (SELECT 1 FROM push_state ps WHERE ps.user_id = p.user_id AND ps.last_push_at > $3)
+       LIMIT $4`;
+    const old = await db.query<{ user_id: string }>(OLD_SQL, params);
+    expect(old.map((r) => r.user_id).sort()).toEqual(got);
   });
 
   it('merch tick queues use their partial indexes, no seq scan', async () => {
