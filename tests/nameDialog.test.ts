@@ -18,7 +18,8 @@ describe('naming dialogs (Steam/Electron)', () => {
         e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : [],
       );
     for (const file of walk(path.join(ROOT, 'src'))) {
-      const src = readFileSync(file, 'utf8');
+      // strip comments: explaining why prompt is banned may name it
+      const src = readFileSync(file, 'utf8').replace(/\/\/.*$/gm, '');
       expect(src, path.relative(ROOT, file)).not.toMatch(/(^|[^\w.])prompt\s*\(/);
     }
   });
