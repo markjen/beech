@@ -54,11 +54,14 @@ export interface Accounts {
   claimEditSession(ctx: CommandContext, a: { userId: UserId; token: string }): Promise<{ wasEditing: boolean }>;
   planMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number }): Promise<Dto>;
   executeMerge(ctx: CommandContext, a: { plan: Dto; linkCodeHash: string }): Promise<'merged' | 'in-progress' | 'code-gone' | 'blocked'>;
-  deleteAccount(ctx: CommandContext, a: { userId: UserId }): Promise<WithEffects<{ deleted: boolean }>>;
+  /** Saga on Firestore (unbounded cascade, plan §5): may return
+      'in-progress' while deletion steps drain; Postgres never does. */
+  deleteAccount(ctx: CommandContext, a: { userId: UserId }): Promise<WithEffects<{ deleted: boolean }> | 'in-progress'>;
 }
 
 export interface Beaches {
-  /** Shore read exemplar (pg.ts): beach node by its 6-char shore code. */
+  /** Shore read exemplar (pg.ts): beach node by its 6-char shore code.
+      Write-set bound: 0 writes; reads ≤1 beach. */
   byCode(ctx: CommandContext, a: { code: string }): Promise<NodeRow | null>;
   byId(ctx: CommandContext, a: { beachId: BeachId }): Promise<NodeRow | null>;
   loadSand(ctx: CommandContext, a: { beachId: BeachId }): Promise<Dto | null>;
@@ -79,24 +82,37 @@ export interface Economy {
   claimPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<'granted' | 'cooling-down'>;
   claimPaidPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<Dto>;
   recordDigFind(ctx: CommandContext, a: { userId: UserId; beachId?: BeachId; found: string | null; meterM: number }): Promise<Dto>;
+  /** Extraction must make ctx.requestId mandatory here, bound to actor +
+      operation + payload digest (plan §3.1); optional in the skeleton only
+      because no call site is migrated yet. */
   giftItem(ctx: CommandContext, a: { from: UserId; toCode: string; item: string }): Promise<'sent' | 'not-owned' | 'blocked' | 'no-such-code'>;
+  /** Extraction must make ctx.requestId mandatory here, bound to actor +
+      operation + payload digest (plan §3.1); see giftItem. */
   tradeIn(ctx: CommandContext, a: { userId: UserId; lines: { item: string; quantity: number }[] }): Promise<{ creditedCents: number } | 'short-line'>;
   guideStep(ctx: CommandContext, a: { userId: UserId; step: string }): Promise<{ isNew: boolean; gift: string | null }>;
   claimReferral(ctx: CommandContext, a: { userId: UserId; code: string }): Promise<'claimed' | 'already' | 'cap' | 'own-code' | 'no-such-code'>;
 }
 
 export interface Money {
-  /** Balance read exemplar (pg.ts): credit + creator-credit debt, in cents. */
+  /** Balance read exemplar (pg.ts): credit + creator-credit debt, in cents.
+      Write-set bound: 0 writes; reads ≤1 user. Missing user reads as
+      {0, 0} — deliberate contract (absent/deleted account has no balance),
+      matching today's callers; not an error. */
   balance(ctx: CommandContext, a: { userId: UserId }): Promise<{ creditCents: number; debtCents: number }>;
   ledger(ctx: CommandContext, a: { userId: UserId; page: Page }): Promise<PageResult<Dto>>;
   /** Credit exemplar (pg.ts): debt-first credit + ledger, one statement.
-      Returns cents actually credited (the rest recovered debt). */
+      Returns cents actually credited (the rest recovered debt).
+      Write-set bound: ≤2 writes (user row + ≤1 ledger entry); reads 1 user
+      (locked). Missing user credits 0 and writes nothing — deliberate
+      contract, same as bucksDb.creditBalance today. */
   credit(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<number>;
   clawBack(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<void>;
   settleStorePurchase(ctx: CommandContext, a: { userId: UserId; store: string; transactionId: string; productId: string; promoCode?: string }): Promise<'granted' | 'already' | 'refunded'>;
   settleWebOrder(ctx: CommandContext, a: { orderId: string; provider: 'xsolla' | 'stripe' }): Promise<'granted' | 'already' | 'refunded'>;
   revokePurchase(ctx: CommandContext, a: { store: string; transactionId: string }): Promise<'revoked' | 'in-progress' | 'unknown'>;
   redeemGiftCard(ctx: CommandContext, a: { userId: UserId; codeHash: string }): Promise<{ creditedCents: number } | 'invalid' | 'spent' | 'expired'>;
+  /** Extraction must make ctx.requestId mandatory here, bound to actor +
+      operation + payload digest (plan §3.1); see economy.giftItem. */
   claimCreditPurchase(ctx: CommandContext, a: { userId: UserId; lines: { item: string; quantity: number }[] }): Promise<'granted' | 'already' | 'insufficient'>;
   issueGiftCard(ctx: CommandContext, a: { id: string; codeHash: string; amountCents: number; expiresAt: number | null; note: string }): Promise<'issued' | 'hash-collision'>;
 }

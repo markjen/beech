@@ -12,7 +12,9 @@ export type BeachId = string;
 export interface CommandContext {
   now: number;
   /** Client-persisted idempotency key where the flow has one; bound by the
-      implementation to actor + operation + payload digest (plan §3.1). */
+      implementation to actor + operation + payload digest (plan §3.1).
+      Optional in the skeleton; extraction of gift/trade/buy commands must
+      make it mandatory for those flows (noted on their signatures). */
   requestId?: string;
 }
 

@@ -79,6 +79,7 @@ export function createPgStore(db: Db): BeechStore {
     economy: stubArea('economy') as unknown as BeechStore['economy'],
     money: {
       ...stubArea('money'),
+      // Missing user -> {0, 0}: deliberate contract, see store.ts.
       balance: async (_ctx, { userId }) => {
         const rows = await db.query<{ credit_cents: number; creator_credit_debt_cents: number }>(
           'SELECT credit_cents, creator_credit_debt_cents FROM users WHERE id = $1',
@@ -92,6 +93,7 @@ export function createPgStore(db: Db): BeechStore {
       },
       // Verbatim from bucksDb.creditBalance (bucksDb.ts): pay debt first,
       // credit the rest, log it — one statement, player row locked.
+      // Missing user -> 0, no writes: deliberate contract, see store.ts.
       credit: async (ctx, { userId, cents, kind, ref }) => {
         if (cents <= 0) return 0;
         const rows = await db.query<{ delta: number }>(

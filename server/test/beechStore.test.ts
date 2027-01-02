@@ -3,6 +3,7 @@
 // everything else is a tracked NotImplemented, DATA_BACKEND parsing fails
 // fast, and the raw-SQL ratchet holds its baseline.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Db } from '../src/db.js';
 import { creditBalance } from '../src/bucksDb.js';
@@ -74,6 +75,16 @@ describe('BeechStore exemplars (Postgres)', () => {
     expect(await store.money.balance(ctx, { userId: twin })).toEqual({ creditCents: 200, debtCents: 0 });
   });
 
+  it('missing user: balance reads 0/0 and credit is a no-op (deliberate contract)', async () => {
+    const store = createPgStore(db);
+    const ghost = randomUUID();
+    expect(await store.money.balance(ctx, { userId: ghost })).toEqual({ creditCents: 0, debtCents: 0 });
+    expect(await store.money.credit(ctx, { userId: ghost, cents: 500, kind: 'pack', ref: 'ghost' })).toBe(0);
+    expect(await store.money.balance(ctx, { userId: ghost })).toEqual({ creditCents: 0, debtCents: 0 });
+    const ledger = await db.query('SELECT 1 FROM credit_ledger WHERE user_id = $1', [ghost]);
+    expect(ledger).toEqual([]);
+  });
+
   it('transact composes exemplars atomically and rolls back on throw', async () => {
     const store = createPgStore(db);
     const user = await seedUser();
@@ -96,7 +107,26 @@ describe('BeechStore exemplars (Postgres)', () => {
 
   it('every tracked command throws NotImplementedError; exemplars are not tracked', async () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBeGreaterThan(50);
+    // Completeness derived from the interface itself: every command declared
+    // in store.ts is either an implemented exemplar or tracked here, so a
+    // declared-but-untracked command fails this test. 77 declared - 3
+    // exemplars = 74 tracked; update the exact count as extraction lands.
+    const areaOf: Record<string, string> = {
+      Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
+      MerchStore: 'merch', Pets: 'pets', Comms: 'comms', ReadModels: 'readModels',
+      AdminQueries: 'admin',
+    };
+    const src = readFileSync(new URL('../src/store/store.ts', import.meta.url), 'utf8');
+    const declared: string[] = [];
+    for (const [iface, area] of Object.entries(areaOf)) {
+      const block = src.match(new RegExp(`export interface ${iface} \\{([\\s\\S]*?)\\n\\}`))?.[1] ?? '';
+      for (const m of block.matchAll(/^ {2}(\w+)\(/gm)) declared.push(`${area}.${m[1]}`);
+    }
+    expect(declared.length).toBe(77);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(74);
+    expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
+      declared.filter((c) => !['beaches.byCode', 'money.balance', 'money.credit'].includes(c)).sort(),
+    );
     for (const cmd of NOT_IMPLEMENTED_COMMANDS) {
       const [area, name] = cmd.split('.');
       await expect(store[area][name](), cmd).rejects.toBeInstanceOf(NotImplementedError);
@@ -123,8 +153,10 @@ describe('DATA_BACKEND parsing', () => {
 });
 
 describe('raw-SQL ratchet', () => {
-  it('count outside db.ts + store/ does not exceed the baseline', () => {
+  it('count outside db.ts + store/ equals the baseline exactly', () => {
+    // Exact, not <=: below baseline means extraction landed without lowering
+    // BASELINE in the same PR, leaving room for regrowth.
     const { total } = countRawSqlSites() as { total: number };
-    expect(total).toBeLessThanOrEqual(BASELINE);
+    expect(total).toBe(BASELINE);
   });
 });

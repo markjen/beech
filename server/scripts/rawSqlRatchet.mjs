@@ -1,6 +1,8 @@
 // Raw-SQL ratchet (Firestore migration plan §3.1, #330): count database
 // query call expressions in server/src outside db.ts and store/ — the code
-// still to extract behind BeechStore. The count may only fall.
+// still to extract behind BeechStore. The count must equal BASELINE
+// exactly: above means regrowth, below means extraction landed without
+// lowering the baseline in the same PR (which would let it regrow).
 //
 // Counting is AST-based (TypeScript compiler API), not grep: a call counts
 // when it is `something.query(...)` where the receiver is not `*.req`
@@ -60,5 +62,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     for (const [file, n] of [...perFile].sort((a, b) => b[1] - a[1]).slice(0, 10)) console.error(`  ${file}: ${n}`);
     process.exit(1);
   }
-  if (total < BASELINE) console.log(`Below baseline — lower BASELINE to ${total} in scripts/rawSqlRatchet.mjs.`);
+  if (total < BASELINE) {
+    console.error(`Ratchet failed: count ${total} is below baseline ${BASELINE}. Lower BASELINE to ${total} in scripts/rawSqlRatchet.mjs in the same PR that extracted the SQL, so the count cannot regrow into the gap.`);
+    process.exit(1);
+  }
 }
