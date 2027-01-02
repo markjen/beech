@@ -12,6 +12,8 @@ export interface GuideStep {
   icon: IconName;
   /** what to do, as a short imperative ("Dig in the sand") */
   title: string;
+  /** where it lives in the UI, so the step can be found (#346) */
+  hint: string;
   /** needs an account (and the server) to do at all */
   needsAccount: boolean;
   /** what the server gives for it (server/src/referrals.ts), shown in the list */
@@ -19,25 +21,25 @@ export interface GuideStep {
 }
 
 export const GUIDE: GuideStep[] = [
-  { id: 'dig', icon: 'dig', title: 'Dig in the sand', needsAccount: false, gift: 'conch' },
-  { id: 'pile', icon: 'build', title: 'Build a mound', needsAccount: false, gift: 'sanddollar' },
-  { id: 'undo', icon: 'undo', title: 'Take it back', needsAccount: false, gift: 'conch' },
-  { id: 'place', icon: 'bag', title: 'Put something on the sand', needsAccount: false, gift: 'sanddollar' },
-  { id: 'chair', icon: 'chair', title: 'Sit on the beach', needsAccount: false, gift: 'conch' },
-  { id: 'clear', icon: 'dozer', title: 'Clear some sand away', needsAccount: false, gift: 'sanddollar' },
-  { id: 'calm', icon: 'calm', title: 'Calm the waves', needsAccount: false, gift: 'conch' },
-  { id: 'claw', icon: 'claw', title: 'Play the claw machine', needsAccount: true, gift: null },
-  { id: 'vending', icon: 'vending', title: 'Try the vending machine', needsAccount: true, gift: null },
-  { id: 'visit', icon: 'trophy', title: 'Visit someone’s beach', needsAccount: true, gift: 'sanddollar' },
-  { id: 'star', icon: 'starfish', title: 'Star a beach you like', needsAccount: true, gift: 'conch' },
-  { id: 'checkpoint', icon: 'flag', title: 'Save a checkpoint', needsAccount: true, gift: 'sanddollar' },
-  { id: 'invite', icon: 'gift', title: 'Invite a friend', needsAccount: true, gift: null },
+  { id: 'dig', icon: 'dig', title: 'Dig in the sand', hint: 'Palm → Dirt → Dig, then drag on the sand', needsAccount: false, gift: 'conch' },
+  { id: 'pile', icon: 'build', title: 'Build a mound', hint: 'Palm → Dirt → Build up, then drag on the sand', needsAccount: false, gift: 'sanddollar' },
+  { id: 'undo', icon: 'undo', title: 'Take it back', hint: 'Palm → Undo', needsAccount: false, gift: 'conch' },
+  { id: 'place', icon: 'bag', title: 'Put something on the sand', hint: 'Palm → Bag, pick something, tap the sand', needsAccount: false, gift: 'sanddollar' },
+  { id: 'chair', icon: 'chair', title: 'Sit on the beach', hint: 'Palm → View, tap until it says Chair', needsAccount: false, gift: 'conch' },
+  { id: 'clear', icon: 'dozer', title: 'Clear some sand away', hint: 'Palm → Dirt → Bulldozer, then drag on the sand', needsAccount: false, gift: 'sanddollar' },
+  { id: 'calm', icon: 'calm', title: 'Calm the waves', hint: 'Palm → Manage → Settings → waves: calm', needsAccount: false, gift: 'conch' },
+  { id: 'claw', icon: 'claw', title: 'Play the claw machine', hint: 'Palm → Bag → Claw machine', needsAccount: true, gift: null },
+  { id: 'vending', icon: 'vending', title: 'Try the vending machine', hint: 'Palm → Bag → Item capsule', needsAccount: true, gift: null },
+  { id: 'visit', icon: 'trophy', title: 'Visit someone’s beach', hint: 'Drag along the shore past your neighbors', needsAccount: true, gift: 'sanddollar' },
+  { id: 'star', icon: 'starfish', title: 'Star a beach you like', hint: 'On someone’s beach, tap ☆ at the top', needsAccount: true, gift: 'conch' },
+  { id: 'checkpoint', icon: 'flag', title: 'Save a checkpoint', hint: 'Palm → Manage → Checkpoints → save a checkpoint', needsAccount: true, gift: 'sanddollar' },
+  { id: 'invite', icon: 'gift', title: 'Invite a friend', hint: 'Tap invite to share your link', needsAccount: true, gift: null },
   // notifications: not a mechanic either — offered, with a skip, after the
   // invite; it doesn't count toward the Starfish bonus (server/src/referrals.ts)
-  { id: 'notify', icon: 'bell', title: 'Turn on notifications', needsAccount: true, gift: 'conch' },
+  { id: 'notify', icon: 'bell', title: 'Turn on notifications', hint: 'Tap turn on here, or Manage → Settings', needsAccount: true, gift: 'conch' },
   // last: the community, not a mechanic — joining needs no account, and it
   // doesn't count toward the Starfish bonus (server/src/referrals.ts)
-  { id: 'discord', icon: 'mail', title: 'Join the Discord', needsAccount: false, gift: 'conch' },
+  { id: 'discord', icon: 'mail', title: 'Join the Discord', hint: 'Tap join to open the Discord', needsAccount: false, gift: 'conch' },
 ];
 
 /** finishing every step but `invite`, `notify` and `discord` also gives this */

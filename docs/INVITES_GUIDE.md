@@ -20,8 +20,11 @@ longer holds. State machine: [`specs/tla/Invites.tla`](../specs/tla/Invites.tla)
 `bonus_bucks` NULL) still finish on the ladder below when the friend settles
 in.
 
-**Updated 2026-11-24:** the game now shows no explanations (CLAUDE.md). The
-coach card and the checklist show each step's name only, and the invite
+**Updated 2027-01-01 (#346):** the coach card and the checklist show each
+step's name plus a short hint saying where it lives in the UI (e.g. chair:
+"Palm → View, tap until it says Chair"; calm: "Palm → Manage → Settings →
+waves: calm") — Mark's Steam playtest couldn't find those two from the name
+alone. The invite
 panel shows no blurb. Each has a "how it works" link to the web guide,
 which has a Beach guide and an Invites section (`server/src/guide.ts`,
 generated from `server/src/referrals.ts`, which now holds each step's
