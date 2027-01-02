@@ -66,7 +66,7 @@ import {
   normalizePromoCode,
 } from './giftCards.js';
 import { appleRefund, googleVoided, verifyAppleTransaction, verifyGoogleOidc, verifyGooglePurchase, type VerifiedPurchase } from './store.js';
-import { NOTIFY_PREFS, PUSH_DEVICES, lockPush, makeSender, pushTick, validEndpoint, validTz, type NotifyPref, type PushConfig, type PushSender } from './push.js';
+import { NOTIFY_PREFS, PUSH_DEVICES, makeSender, pushTick, validEndpoint, validTz, type NotifyPref, type PushConfig, type PushSender } from './push.js';
 import { POOLS, GRAB_CHANCE, COOLDOWN_MAX_MS, COOLDOWN_MIN_MS, cooldownAfter, cryptoRandom, draw, grab, pullDay, starterPrize, STARTER, type Rarity } from './pulls.js';
 import { currentSet, drawVending, nextUtcMidnight } from './vending.js';
 import { CLAW_EXTRA_GO_BUCKS, VENDING_EXTRA_BALL_BUCKS, claimPaidPull, paidTryPrice } from './paidPulls.js';
@@ -4306,18 +4306,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // one row per endpoint: a device that signs in as someone else moves to
     // them; every rebind bumps generation so a stale claim's 410 cleanup
     // can never delete the rebound subscription (migration 58)
-    await db.query(
-      `INSERT INTO push_subscriptions (user_id, session_hash, platform, endpoint, p256dh, auth, tz, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT (endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, session_hash = EXCLUDED.session_hash,
-         platform = EXCLUDED.platform, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, tz = EXCLUDED.tz, created_at = EXCLUDED.created_at,
-         generation = push_subscriptions.generation + 1`,
-      [me, c.get('tokenHash'), platform, b.endpoint, platform === 'web' ? b.keys!.p256dh : null, platform === 'web' ? b.keys!.auth : null, tz, clock()],
-    );
-    await db.query(
-      `DELETE FROM push_subscriptions WHERE user_id = $1 AND id NOT IN (SELECT id FROM push_subscriptions WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2)`,
-      [me, PUSH_DEVICES],
-    );
+    await store.comms.subscribePush(sctx(), {
+      userId: me, sessionHash: c.get('tokenHash'), platform,
+      endpoint: b.endpoint as string, // validated by validEndpoint above
+      p256dh: platform === 'web' ? (b.keys!.p256dh as string) : null,
+      auth: platform === 'web' ? (b.keys!.auth as string) : null,
+      tz, maxDevices: PUSH_DEVICES,
+    });
     return c.body(null, 204);
   });
 
@@ -4328,15 +4323,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.delete('/push/subscribe', requireUser, async (c) => {
     const { endpoint } = await body<{ endpoint?: unknown }>(c);
     if (typeof endpoint !== 'string') fail(400, 'which endpoint?');
-    await db.query('DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2', [c.get('user').id, endpoint]);
+    await store.comms.unsubscribePush(sctx(), { userId: c.get('user').id, endpoint: endpoint as string });
     return c.body(null, 204);
   });
 
-  const prefsOf = async (user: string, conn = db) => {
-    const r = (await conn.query<Record<NotifyPref, boolean>>('SELECT gifts, neighbors, invites, beach, news FROM notify_prefs WHERE user_id = $1', [user]))[0];
-    return { gifts: r?.gifts ?? true, neighbors: r?.neighbors ?? true, invites: r?.invites ?? true, beach: r?.beach ?? true, news: r?.news ?? true };
-  };
-  app.get('/notify-prefs', requireUser, async (c) => c.json(await prefsOf(c.get('user').id)));
+  app.get('/notify-prefs', requireUser, async (c) =>
+    c.json(await store.comms.notifyPrefs(sctx(), { userId: c.get('user').id })));
 
   // PUT /notify-prefs { gifts?, neighbors?, invites?, beach?, news? }: under
   // the push lock, serializing against claim/recheck (in-flight may complete)
@@ -4350,16 +4342,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       if (typeof value !== 'boolean') fail(400, `${k} is true or false`);
       patch[k] = value as boolean;
     }
-    const next = await db.withTransaction(async (tx) => {
-      await lockPush(tx, me);
-      const prefs = { ...(await prefsOf(me, tx)), ...patch };
-      await tx.query(
-        `INSERT INTO notify_prefs (user_id, gifts, neighbors, invites, beach, news) VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (user_id) DO UPDATE SET gifts = EXCLUDED.gifts, neighbors = EXCLUDED.neighbors, invites = EXCLUDED.invites, beach = EXCLUDED.beach, news = EXCLUDED.news`,
-        [me, prefs.gifts, prefs.neighbors, prefs.invites, prefs.beach, prefs.news],
-      );
-      return prefs;
-    });
+    const next = await store.comms.setNotifyPrefs(sctx(), { userId: me, patch });
     return c.json(next);
   });
 

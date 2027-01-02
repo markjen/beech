@@ -18,11 +18,6 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'economy.recordDigFind',
   'economy.guideStep', 'economy.claimReferral',
   'money.ledger',
-  'comms.subscribePush', 'comms.unsubscribePush',
-  'comms.notifyPrefs', 'comms.setNotifyPrefs', 'comms.claimPush',
-  'comms.completePush', 'comms.pushCandidates',
-  'readModels.shoreList',
-  'readModels.searchBeaches',
   'admin.stats',
 ];
 

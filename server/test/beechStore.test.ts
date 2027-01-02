@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 178 declared - 155
-    // implemented = 23 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 194 declared - 180
+    // implemented = 14 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -232,9 +232,19 @@ describe('BeechStore exemplars (Postgres)', () => {
       'pets.setHome', 'pets.recentFeeders', 'pets.hasVisitorFedToday',
       'pets.countConsumable', 'pets.consumeItem', 'pets.grantBonusTreat',
       'readModels.leaderboard',
+      'comms.subscribePush', 'comms.unsubscribePush', 'comms.notifyPrefs',
+      'comms.setNotifyPrefs', 'comms.claimPush', 'comms.recheckPush',
+      'comms.completePush', 'comms.pushCandidates',
+      'beaches.liveState', 'beaches.markSimulated', 'beaches.applyCatchUp',
+      'beaches.here', 'beaches.viewed', 'beaches.liveStatus',
+      'beaches.codeExists', 'beaches.copyInfo', 'beaches.shareMeta',
+      'readModels.shoreList', 'readModels.searchBeaches',
+      'readModels.shoreBeach', 'readModels.shoreCounts',
+      'readModels.publicBeachSand', 'readModels.randomPublicCode',
+      'readModels.sitemapBeaches', 'readModels.uniqueFinders',
     ];
-    expect(declared.length).toBe(178);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(23);
+    expect(declared.length).toBe(194);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(14);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -1584,5 +1594,317 @@ describe('BeechStore wave 6 gameplay: pets + leaderboard (Postgres)', () => {
     const risingMine = rising.filter((e) => [fresh, stale, hidden].includes(e.node.id));
     expect(risingMine.map((e) => e.node.id)).toEqual([fresh]);
     expect(risingMine[0]).toMatchObject({ stars: 2, recent: 2, velocity: 1.5, starred: true });
+  });
+});
+
+describe('BeechStore wave 7 push + live + shore (Postgres)', () => {
+  const HOUR = 3_600_000;
+  // Midday UTC: outside quiet hours for the UTC subscriptions below
+  // (the shared ctx is 22:13 UTC, inside them).
+  const pctx = { now: Date.UTC(2023, 10, 14, 17) };
+  async function seedPushUser(): Promise<{ user: string; sessionHash: string }> {
+    const user = await seedUser();
+    const sessionHash = `sess-${user}`;
+    await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
+      sessionHash, user, pctx.now, pctx.now + 86_400_000,
+    ]);
+    return { user, sessionHash };
+  }
+  async function seedVisit(user: string, actor: string, at: number): Promise<void> {
+    await db.query(
+      "INSERT INTO inbox (user_id, kind, actor_id, beach_id, payload, created_at) VALUES ($1, 'visit', $2, NULL, '{}'::jsonb, $3)",
+      [user, actor, at],
+    );
+  }
+  const sub = (user: string, sessionHash: string, endpoint: string) => ({
+    userId: user, sessionHash, platform: 'web', endpoint,
+    p256dh: 'pk', auth: 'au', tz: 'UTC', maxDevices: 8,
+  });
+
+  it('subscribe rebind bumps generation and moves the endpoint; prune past maxDevices; unsubscribe is owner-only', async () => {
+    const store = createPgStore(db);
+    const a = await seedPushUser();
+    const b = await seedPushUser();
+    await store.comms.subscribePush(pctx, sub(a.user, a.sessionHash, 'https://push.example/1'));
+    // Rebind the same endpoint to b: generation 0 -> 1, owner moves.
+    await store.comms.subscribePush(pctx, sub(b.user, b.sessionHash, 'https://push.example/1'));
+    const rows = await db.query<{ user_id: string; generation: string | number }>(
+      'SELECT user_id, generation FROM push_subscriptions WHERE endpoint = $1', ['https://push.example/1']);
+    // Real PG returns bigint as string, PGlite as number.
+    expect(rows.map((r) => ({ user_id: r.user_id, generation: Number(r.generation) })))
+      .toEqual([{ user_id: b.user, generation: 1 }]);
+    // a cannot unsubscribe b's endpoint; b can.
+    await store.comms.unsubscribePush(pctx, { userId: a.user, endpoint: 'https://push.example/1' });
+    expect((await db.query('SELECT 1 FROM push_subscriptions WHERE endpoint = $1', ['https://push.example/1'])).length).toBe(1);
+    await store.comms.unsubscribePush(pctx, { userId: b.user, endpoint: 'https://push.example/1' });
+    expect((await db.query('SELECT 1 FROM push_subscriptions WHERE endpoint = $1', ['https://push.example/1'])).length).toBe(0);
+    // Prune: maxDevices 2 keeps the two newest.
+    for (const n of [2, 3, 4]) {
+      await store.comms.subscribePush({ now: pctx.now + n }, { ...sub(a.user, a.sessionHash, `https://push.example/${n}`), maxDevices: 2 });
+    }
+    const kept = await db.query<{ endpoint: string }>(
+      'SELECT endpoint FROM push_subscriptions WHERE user_id = $1 ORDER BY endpoint', [a.user]);
+    expect(kept.map((r) => r.endpoint)).toEqual(['https://push.example/3', 'https://push.example/4']);
+  });
+
+  it('notify prefs default all-true and patch-merge', async () => {
+    const store = createPgStore(db);
+    const { user } = await seedPushUser();
+    expect(await store.comms.notifyPrefs(pctx, { userId: user })).toEqual({
+      gifts: true, neighbors: true, invites: true, beach: true, news: true,
+    });
+    expect(await store.comms.setNotifyPrefs(pctx, { userId: user, patch: { beach: false } })).toEqual({
+      gifts: true, neighbors: true, invites: true, beach: false, news: true,
+    });
+    expect((await store.comms.notifyPrefs(pctx, { userId: user })).beach).toBe(false);
+  });
+
+  it('claim -> recheck dispatch -> complete done; due rows marked once', async () => {
+    const store = createPgStore(db);
+    const { user, sessionHash } = await seedPushUser();
+    const actor = await seedUser();
+    await store.comms.subscribePush(pctx, sub(user, sessionHash, 'https://push.example/claim'));
+    await seedVisit(user, actor, pctx.now - 1000);
+    const claimId = randomUUID();
+    const claimed = await store.comms.claimPush(pctx, { userId: user, claimId });
+    expect(claimed.claim?.id).toBe(claimId);
+    expect(claimed.claim!.ids.length).toBe(1);
+    const recheck = await store.comms.recheckPush(pctx, {
+      userId: user, claimId, claimAt: claimed.claim!.at, ids: claimed.claim!.ids,
+    });
+    expect(recheck.status).toBe('dispatch');
+    if (recheck.status !== 'dispatch') throw new Error('unreachable');
+    expect(recheck.targets).toHaveLength(1);
+    expect(recheck.targets[0].generation).toBe(0);
+    expect(recheck.rows).toEqual([{ kind: 'visit', name: 'Store Tester' }]);
+    await store.comms.completePush(pctx, {
+      userId: user, claimId,
+      counts: { submitted: 1, gone: 0, failed: 0, unknown: 0 }, goneTargets: [],
+    });
+    const [claim] = await db.query<{ state: string; targets: unknown }>(
+      'SELECT state, targets FROM push_claims WHERE id = $1', [claimId]);
+    expect(claim.state).toBe('done');
+    expect(claim.targets).toEqual([]);
+    // Hourly gate: nothing new due, and no second claim.
+    const again = await store.comms.claimPush({ now: pctx.now + 1000 }, { userId: user, claimId: randomUUID() });
+    expect(again.claim).toBeNull();
+  });
+
+  it('D1: block, mute, or unsubscribe between claim and recheck abandons with no dispatch', async () => {
+    const store = createPgStore(db);
+    for (const mode of ['block', 'mute', 'unsubscribe'] as const) {
+      const { user, sessionHash } = await seedPushUser();
+      const actor = await seedUser();
+      const endpoint = `https://push.example/d1-${mode}`;
+      await store.comms.subscribePush(pctx, sub(user, sessionHash, endpoint));
+      await seedVisit(user, actor, pctx.now - 1000);
+      const claimId = randomUUID();
+      const claimed = await store.comms.claimPush(pctx, { userId: user, claimId });
+      expect(claimed.claim).not.toBeNull();
+      if (mode === 'block') await store.comms.block(pctx, { userId: user, blockedId: actor });
+      if (mode === 'mute') await store.comms.setNotifyPrefs(pctx, { userId: user, patch: { gifts: false } });
+      if (mode === 'unsubscribe') await store.comms.unsubscribePush(pctx, { userId: user, endpoint });
+      const recheck = await store.comms.recheckPush(pctx, {
+        userId: user, claimId, claimAt: claimed.claim!.at, ids: claimed.claim!.ids,
+      });
+      expect(recheck).toEqual({ status: 'abandoned', transitioned: true });
+      const [state] = await db.query<{ claim_id: string | null }>(
+        'SELECT claim_id FROM push_state WHERE user_id = $1', [user]);
+      expect(state.claim_id).toBeNull();
+    }
+  });
+
+  it('stale claim recovered as lost exactly once; gone cleanup is generation-bound', async () => {
+    const store = createPgStore(db);
+    const { user, sessionHash } = await seedPushUser();
+    const actor = await seedUser();
+    const endpoint = 'https://push.example/stale';
+    await store.comms.subscribePush(pctx, sub(user, sessionHash, endpoint));
+    await seedVisit(user, actor, pctx.now - 1000);
+    const staleId = randomUUID();
+    const claimed = await store.comms.claimPush(pctx, { userId: user, claimId: staleId });
+    expect(claimed.claim).not.toBeNull();
+    // Two hours later a new visit is due; claiming recovers the stale
+    // claim as lost (counted once) and claims the new row.
+    await seedVisit(user, actor, pctx.now + 2 * HOUR - 1000);
+    const next = await store.comms.claimPush(
+      { now: pctx.now + 2 * HOUR }, { userId: user, claimId: randomUUID() });
+    expect(next.recoveredClaimId).toBe(staleId);
+    expect(next.lost).toBe(1);
+    expect(next.claim).not.toBeNull();
+    const recheck = await store.comms.recheckPush({ now: pctx.now + 2 * HOUR }, {
+      userId: user, claimId: next.claim!.id, claimAt: next.claim!.at, ids: next.claim!.ids,
+    });
+    if (recheck.status !== 'dispatch') throw new Error('expected dispatch');
+    // Endpoint rebound (generation bump) before complete: the gone
+    // cleanup for the dispatched generation must not delete it.
+    const other = await seedPushUser();
+    await store.comms.subscribePush({ now: pctx.now + 2 * HOUR }, sub(other.user, other.sessionHash, endpoint));
+    await store.comms.completePush({ now: pctx.now + 2 * HOUR }, {
+      userId: user, claimId: next.claim!.id,
+      counts: { submitted: 0, gone: 1, failed: 0, unknown: 0 },
+      goneTargets: recheck.targets,
+    });
+    const rows = await db.query<{ user_id: string }>(
+      'SELECT user_id FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+    expect(rows).toEqual([{ user_id: other.user }]);
+  });
+
+  it('pushCandidates: stale-claim users first, then due + live-session + hourly-eligible', async () => {
+    const store = createPgStore(db);
+    const actor = await seedUser();
+    const due = await seedPushUser();
+    await store.comms.subscribePush(pctx, sub(due.user, due.sessionHash, 'https://push.example/cand-due'));
+    await seedVisit(due.user, actor, pctx.now - 1000);
+    const stale = await seedPushUser();
+    await store.comms.subscribePush(pctx, sub(stale.user, stale.sessionHash, 'https://push.example/cand-stale'));
+    await seedVisit(stale.user, actor, pctx.now - 1000);
+    await store.comms.claimPush({ now: pctx.now - 2 * HOUR }, { userId: stale.user, claimId: randomUUID() });
+    const candidates = await store.comms.pushCandidates(pctx, { limit: 50 });
+    expect(candidates.indexOf(stale.user)).toBeGreaterThanOrEqual(0);
+    expect(candidates.indexOf(due.user)).toBeGreaterThan(candidates.indexOf(stale.user));
+  });
+
+  async function seedShoreBeach(owner: string, code: string, opts: {
+    onShore?: boolean; saved?: boolean; location?: string | null;
+    updatedAt?: number | null; name?: string; copiedFrom?: string | null;
+  } = {}): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      `INSERT INTO beach (id, owner_id, code, name, home, created_at, on_shore, sand, nx, ny, location, updated_at, version, copied_from)
+       VALUES ($1, $2, $3, $4, false, $5, $6, $7, 4, 4, $8, $9, 3, $10)`,
+      [
+        id, owner, code, opts.name ?? 'Wave Seven', ctx.now,
+        opts.onShore ?? true,
+        opts.saved === false ? null : Buffer.from([1, 2, 3, 4]),
+        opts.location === undefined ? 'cove' : opts.location,
+        opts.updatedAt === undefined ? ctx.now : opts.updatedAt,
+        opts.copiedFrom ?? null,
+      ],
+    );
+    return id;
+  }
+  const windows = { risingWindowMs: 7 * 86_400_000, risingHalfLifeMs: 2 * 86_400_000 };
+
+  it('live commands: state/markSimulated CAS/applyCatchUp/here/viewed/status', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beachId = await seedShoreBeach(owner, 'W7LIVE');
+    const state = await store.beaches.liveState(ctx, { beachId });
+    expect(state?.ownerId).toBe(owner);
+    expect(state?.version).toBe(3);
+    expect([...state!.sand]).toEqual([1, 2, 3, 4]);
+    expect(await store.beaches.liveState(ctx, { beachId: randomUUID() })).toBeNull();
+    // markSimulated CAS: wrong version writes nothing.
+    await store.beaches.markSimulated(ctx, { beachId, version: 99, until: ctx.now });
+    expect((await store.beaches.liveState(ctx, { beachId }))?.simulatedUntil).toBeNull();
+    await store.beaches.markSimulated(ctx, { beachId, version: 3, until: ctx.now });
+    expect((await store.beaches.liveState(ctx, { beachId }))?.simulatedUntil).toBe(ctx.now);
+    // applyCatchUp raced version: nothing written.
+    const cpId = randomUUID();
+    const apply = (version: number) => store.beaches.applyCatchUp(ctx, {
+      beachId, version, sand: Buffer.from([9, 9]), nx: 2, ny: 2, items: {},
+      until: ctx.now + 1000,
+      checkpoint: {
+        id: cpId, ownerId: owner, name: 'Before the tide', beachName: 'Wave Seven',
+        location: 'cove', nx: 4, ny: 4, sand: Buffer.from([1, 2, 3, 4]), items: {}, objects: 0,
+      },
+      keepBefore: true, ownerSeenAt: 0,
+      event: { from: ctx.now, tides: 2, sandMoved: 5, lost: 1, brought: 0 },
+      day: '2023-11-14', pruneEventsBefore: ctx.now - 1000,
+    });
+    expect(await apply(99)).toBeNull();
+    expect(await apply(3)).toEqual({ version: 4 });
+    const after = await store.beaches.liveState(ctx, { beachId });
+    expect(after?.version).toBe(4);
+    expect([...after!.sand]).toEqual([9, 9]);
+    const events = await db.query('SELECT 1 FROM beach_events WHERE beach_id = $1', [beachId]);
+    expect(events.length).toBe(1);
+    const fold = await db.query<{ payload: { tides: number; checkpoint: string } }>(
+      "SELECT payload FROM inbox WHERE user_id = $1 AND kind = 'tide'", [owner]);
+    expect(fold[0].payload.tides).toBe(2);
+    expect(fold[0].payload.checkpoint).toBe(cpId);
+    // here/viewed/status + lease renew-or-take.
+    const here = await store.beaches.here(ctx, { beachId, holder: 'holder-1', hereMs: 60_000, leaseTtlMs: 60_000 });
+    expect(here?.leased).toBe(true);
+    expect(here?.watched).toBe(false);
+    await store.beaches.viewed(ctx, { beachId, viewMs: 60_000 });
+    const here2 = await store.beaches.here(ctx, { beachId, holder: 'holder-2', hereMs: 60_000, leaseTtlMs: 60_000 });
+    expect(here2?.leased).toBe(false);
+    expect(here2?.watched).toBe(true);
+    expect(await store.beaches.liveStatus(ctx, { beachId })).toEqual({
+      version: 4, updatedAt: ctx.now, hereUntil: ctx.now + 60_000,
+    });
+    expect(await store.beaches.here(ctx, { beachId: randomUUID(), hereMs: 1, leaseTtlMs: 1 })).toBeNull();
+  });
+
+  it('shore reads: list sorts, search, one, counts, sand, codeExists, random, sitemap, copyInfo, shareMeta', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const fan = await seedUser();
+    const popular = await seedShoreBeach(owner, 'W7POP1', { name: 'Popular Cove', updatedAt: ctx.now - 1000 });
+    const fresh = await seedShoreBeach(owner, 'W7NEW1', { name: 'Fresh Cove', updatedAt: ctx.now });
+    const hidden = await seedShoreBeach(owner, 'W7HID1', { onShore: false, name: 'Hidden' });
+    const unsaved = await seedShoreBeach(owner, 'W7UNS1', { saved: false, name: 'Unsaved' });
+    for (const [user, beach, at] of [
+      [fan, popular, ctx.now - 1000],
+      [owner, popular, ctx.now - 1000], // self-star excluded from score
+    ] as const) {
+      await db.query('INSERT INTO favorites (user_id, beach_id, created_at) VALUES ($1, $2, $3)', [user, beach, at]);
+      await db.query('INSERT INTO star_first (user_id, beach_id, at) VALUES ($1, $2, $3)', [user, beach, at]);
+    }
+    const top = await store.readModels.shoreList(ctx, { sort: 'top', limit: 50, offset: 0, place: 'cove', ...windows });
+    const topCodes = top.map((r) => r.code);
+    expect(topCodes).toContain('W7POP1');
+    expect(topCodes).not.toContain('W7HID1');
+    expect(topCodes).not.toContain('W7UNS1');
+    expect(top.find((r) => r.code === 'W7POP1')?.stars).toBe(1);
+    const rising = await store.readModels.shoreList(ctx, { sort: 'rising', limit: 50, offset: 0, place: 'cove', ...windows });
+    expect(rising.map((r) => r.code)).toContain('W7POP1');
+    expect(rising.map((r) => r.code)).not.toContain('W7NEW1');
+    const searched = await store.readModels.searchBeaches(ctx, { query: 'popular', limit: 10, ...windows });
+    expect(searched.map((r) => r.code)).toContain('W7POP1');
+    expect((await store.readModels.shoreBeach(ctx, { code: 'w7pop1', ...windows }))?.id).toBe(popular);
+    expect(await store.readModels.shoreBeach(ctx, { code: 'W7HID1', ...windows })).toBeNull();
+    const counts = await store.readModels.shoreCounts(ctx);
+    expect(counts.places.cove).toBeGreaterThanOrEqual(2);
+    const sand = await store.readModels.publicBeachSand(ctx, { code: 'W7POP1' });
+    expect([...sand!.sand]).toEqual([1, 2, 3, 4]);
+    expect(await store.readModels.publicBeachSand(ctx, { code: 'W7HID1' })).toBeNull();
+    expect(await store.beaches.codeExists(ctx, { code: 'W7HID1' })).toBe(true);
+    expect(await store.beaches.codeExists(ctx, { code: 'ZZZZZZ' })).toBe(false);
+    expect(await store.readModels.randomPublicCode(ctx, { pick: 0.5 })).not.toBeNull();
+    const sitemap = await store.readModels.sitemapBeaches(ctx, { limit: 5000 });
+    expect(sitemap.map((r) => r.code)).toContain('W7NEW1');
+    expect(sitemap.map((r) => r.code)).not.toContain('W7HID1');
+    // copyInfo: public source named, private source hidden.
+    const copier = await seedUser();
+    const copy = await seedShoreBeach(copier, 'W7CPY1', { copiedFrom: popular });
+    await db.query('INSERT INTO beach_copies (source_beach, copier, first_at) VALUES ($1, $2, $3)', [popular, copier, ctx.now]);
+    expect(await store.beaches.copyInfo(ctx, { beachId: copy })).toEqual({
+      copies: 0, fromCode: 'W7POP1', fromName: 'Popular Cove',
+    });
+    expect((await store.beaches.copyInfo(ctx, { beachId: popular })).copies).toBe(1);
+    const privateCopy = await seedShoreBeach(copier, 'W7CPY2', { copiedFrom: hidden });
+    expect(await store.beaches.copyInfo(ctx, { beachId: privateCopy })).toEqual({
+      copies: 0, fromCode: null, fromName: null,
+    });
+    // shareMeta: saved only, on-shore flag carried.
+    expect((await store.beaches.shareMeta(ctx, { code: 'W7POP1' }))?.beachName).toBe('Popular Cove');
+    expect((await store.beaches.shareMeta(ctx, { code: 'W7HID1' }))?.onShore).toBe(false);
+    expect(await store.beaches.shareMeta(ctx, { code: 'W7UNS1' })).toBeNull();
+    void fresh; void unsaved;
+  });
+
+  it('uniqueFinders returns owned items only', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    await db.query(
+      "INSERT INTO unique_items (item_id, owner_id, found_by, found_at) VALUES ('w7-owned', $1, 'Finder', $2), ('w7-unowned', NULL, 'Nobody', $2)",
+      [owner, ctx.now],
+    );
+    const finders = await store.readModels.uniqueFinders(ctx);
+    expect(finders['w7-owned']).toBe('Finder');
+    expect(finders['w7-unowned']).toBeUndefined();
   });
 });

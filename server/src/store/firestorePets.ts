@@ -53,8 +53,8 @@ type Doc = Record<string, unknown>;
 export interface FirestorePetsDeps {
   runTx: <T>(what: string, apply: (tx: Transaction) => Promise<T>) => Promise<T>;
   get: (ref: DocumentReference) => Promise<{ exists: boolean; data: () => unknown }>;
-  queryGet: (q: { get: () => Promise<{ docs: { id: string; data: () => unknown }[] }> }) =>
-    Promise<{ docs: { id: string; data: () => unknown }[] }>;
+  queryGet: (q: { get: () => Promise<{ docs: { id: string; ref: DocumentReference; data: () => unknown }[] }> }) =>
+    Promise<{ docs: { id: string; ref: DocumentReference; data: () => unknown }[] }>;
   userRef: (userId: string) => DocumentReference;
   beachRef: (beachId: string) => DocumentReference;
   validId: (id: string) => boolean;

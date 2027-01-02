@@ -121,7 +121,10 @@
 // legacyId desc), merchOrders(status, paidAt) for the paid queue,
 // merchOrders(status, claimedAt) for stale-claim recovery,
 // merchOrders(status, confirmedAt, sentAt) for unconfirmed sends,
-// notes(fromId, hiddenAt) for suspension hide; inbox(seq desc) and
+// notes(fromId, hiddenAt) for suspension hide,
+// pushSubscriptions(userId, createdAt), CG inbox(pushedAt, kind),
+// CG private(claimId, claimedAt), inbox(pushedAt, seq) for push
+// claim/recheck/candidates; inbox(seq desc) and
 // notes(legacyId) are single-field. Emulator/fake
 // tests do not enforce indexes — fresh indexed staging DB proves them
 // (plan §10).
@@ -196,6 +199,24 @@
 //   {feederId}, snack/current; users/{id}/petBag/{legacyId} +
 //   users/{id}.petBagNextId counter (wave 6 pets; firestorePets.ts
 //   header has the full shape + bagTotals maintenance rule).
+// - pushSubscriptions/{hash(endpoint)} { userId, sessionHash,
+//   platform, endpoint, p256dh, auth, tz, createdAt, generation },
+//   users/{id}/private/pushState { lastPushAt, claimId, claimedAt }
+//   (the push lock doc claim/recheck/block/setPrefs serialize on),
+//   users/{id}/private/notifyPrefs, users/{id}/pushClaims/{claimId}
+//   (claim-token record; targets cleared on terminal transitions) —
+//   wave 7, shapes in firestorePush.ts. Inbox pushedAt must be an
+//   explicit null on every entry or due/candidate queries miss it.
+// - Wave 7 live + shore: beach doc here_until/viewed_until/
+//   owner_seen_at/copied_from (explicit nulls), events subcollection
+//   beaches/{id}/events/{logId} { fromAt, toAt, tides, sandMoved,
+//   lost, brought, checkpoint, createdAt } (30d prune in applyCatchUp,
+//   TTL backstop), tide checkpoint via checkpointSlots/{beachId}_tide
+//   sentinel -> users/{owner}/checkpoints/{id} + sand subdoc. Shore
+//   reads scan publicEligible beaches + collection-group starFirst
+//   where active == true (owner self-star subtracted in app; index
+//   CG starFirst(active, at)); uniqueItems.ownerId explicit null
+//   when unowned or the guide finder query misses the doc.
 // - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
 //   written in the same transaction as the balance/ledger mutation when
 //   the caller supplies ctx.requestId, bound to actor + operation +
@@ -219,10 +240,11 @@ import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { firestorePayments } from './firestorePayments.js';
 import { firestorePets } from './firestorePets.js';
+import { firestorePush } from './firestorePush.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
 import { SECTION_ROWS } from '../sections.js';
-import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, InventoryRow, MerchLineRow, MerchOrderRow, MerchStatus, MyBeach, SandSave, UnitOfWork } from './store.js';
+import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, InventoryRow, MerchLineRow, MerchOrderRow, MerchStatus, MyBeach, SandSave, ShoreListRow, UnitOfWork } from './store.js';
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
@@ -274,8 +296,10 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       Both parts are immutable, so writers never maintain it after create. */
   const stretchKeyOf = (createdAt: string | number, id: string) =>
     `${String(Number(createdAt)).padStart(15, '0')}_${id}`;
-  const queryGet = async (q: { get: () => Promise<{ docs: { id: string; data: () => unknown }[] }> }) =>
-    ambientTx ? ambientTx.get(q as never) : q.get();
+  const queryGet = async (
+    q: { get: () => Promise<{ docs: { id: string; ref: DocumentReference; data: () => unknown }[] }> },
+  ): Promise<{ docs: { id: string; ref: DocumentReference; data: () => unknown }[] }> =>
+    ambientTx ? (ambientTx.get(q as never) as Promise<{ docs: { id: string; ref: DocumentReference; data: () => unknown }[] }>) : q.get();
 
   /** Neighbor point-get via the beach doc's denorm (plan §4.6). A
       dangling denorm (neighbor deleted, saga not yet swept) reads as
@@ -455,6 +479,77 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } catch (e) {
       throw mapAborted(e, what);
     }
+  };
+
+  // --- live + shore helpers (wave 7) ---
+  /** Public beaches (publicEligible denorm = on_shore AND saved).
+      Privacy-authoritative: PG-served until cutover; this scan is the
+      shape proof; read cost is this public set plus every active
+      starFirst doc in starScores below (plan §4.6). */
+  const publicBeaches = async (): Promise<{ id: string; data: Doc }[]> => {
+    const snap = await queryGet(db.collection('beaches').where('publicEligible', '==', true));
+    return snap.docs.map((d) => ({ id: d.id, data: d.data() as Doc }));
+  };
+  /** Star scores from active starFirst docs (collection group;
+      Appendix C index starFirst(active, at)): owner self-stars
+      excluded, recent/velocity decayed at read time. The beach doc
+      `stars` counter is not used — it includes self-stars and cannot
+      derive recent/velocity. */
+  const starScores = async (
+    now: number, windowMs: number, halfLifeMs: number,
+  ): Promise<Map<string, { stars: number; recent: number; velocity: number; perUser: Map<string, number> }>> => {
+    const snap = await queryGet(db.collectionGroup('starFirst').where('active', '==', true));
+    const byBeach = new Map<string, { stars: number; recent: number; velocity: number; perUser: Map<string, number> }>();
+    for (const d of snap.docs) {
+      const parts = d.ref.path.split('/');
+      const userId = parts[1];
+      const beachId = d.id;
+      const at = Number((d.data() as Doc).at ?? 0);
+      let entry = byBeach.get(beachId);
+      if (!entry) {
+        entry = { stars: 0, recent: 0, velocity: 0, perUser: new Map() };
+        byBeach.set(beachId, entry);
+      }
+      // Owner exclusion needs the beach's owner; record per-user
+      // contributions and subtract the owner's in shoreRowOf.
+      entry.perUser.set(userId, at);
+      entry.stars += 1;
+      if (at > now - windowMs) {
+        entry.recent += 1;
+        entry.velocity += Math.pow(0.5, Math.max(0, now - at) / halfLifeMs);
+      }
+    }
+    return byBeach;
+  };
+  const shoreRowOf = (
+    id: string, d: Doc,
+    scores: Map<string, { stars: number; recent: number; velocity: number; perUser: Map<string, number> }>,
+    now: number, windowMs: number, halfLifeMs: number,
+  ): ShoreListRow => {
+    const entry = scores.get(id);
+    let { stars, recent, velocity } = entry ?? { stars: 0, recent: 0, velocity: 0 };
+    const ownerAt = entry?.perUser?.get(String(d.owner_id ?? ''));
+    if (ownerAt !== undefined) {
+      stars -= 1;
+      if (ownerAt > now - windowMs) {
+        recent -= 1;
+        velocity -= Math.pow(0.5, Math.max(0, now - ownerAt) / halfLifeMs);
+      }
+    }
+    return {
+      ...beachRow(id, d),
+      // PIER_SHOWN parity: attached and on a pier site.
+      pier: Boolean(d.pier_attached) && Boolean(d.pier_site),
+      stars, recent, velocity,
+    };
+  };
+  const byIdAsc = (x: { id: string }, y: { id: string }) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
+  // PG `ORDER BY b.updated_at DESC` (shoreList/search) puts nulls
+  // FIRST; only sitemap says NULLS LAST (handled there, not here).
+  const updatedDesc = (x: ShoreListRow, y: ShoreListRow) => {
+    if (x.updated_at === null) return y.updated_at === null ? 0 : -1;
+    if (y.updated_at === null) return 1;
+    return Number(y.updated_at) - Number(x.updated_at);
   };
 
 
@@ -1406,6 +1501,250 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return { holder: String(d.holder ?? ''), expiresAt: Number(d.expiresAt ?? 0) };
       },
       linkedNeighbor: async (_ctx, { beachId, side }) => linkedFs(beachId, side),
+      // Beach doc + sand/current, saved only (live-sim catch-up input).
+      liveState: async (_ctx, { beachId }) => {
+        if (!validId(beachId)) return null;
+        const readBoth = async (txGet: typeof get) => {
+          const beach = await txGet(beachRef(beachId));
+          const sand = beach.exists ? await txGet(sandRef(beachId)) : null;
+          return { beach, sand };
+        };
+        const { beach, sand } = ambientTx
+          ? await readBoth(get)
+          : await db.runTransaction((tx) => readBoth((ref) => tx.get(ref)), { readOnly: true });
+        if (!beach.exists) return null;
+        const d = beach.data() as Doc;
+        if (!d.saved || !sand?.exists) return null;
+        const bytes = sandBytes((sand.data() as Doc).sand);
+        if (!bytes) return null;
+        return {
+          ownerId: String(d.owner_id ?? ''),
+          name: String(d.beach_name ?? ''),
+          location: (d.location as string | null) ?? null,
+          version: Number(d.version ?? 0),
+          updatedAt: d.updated_at == null ? null : Number(d.updated_at),
+          simulatedUntil: d.simulated_until == null ? null : Number(d.simulated_until),
+          hereUntil: d.here_until == null ? null : Number(d.here_until),
+          ownerSeenAt: d.owner_seen_at == null ? null : Number(d.owner_seen_at),
+          sand: bytes,
+        };
+      },
+      markSimulated: async (_ctx, { beachId, version, until }) => {
+        if (!validId(beachId)) return;
+        await runTx('beaches.markSimulated', async (tx) => {
+          const beach = await tx.get(beachRef(beachId));
+          if (beach.exists && Number((beach.data() as Doc).version ?? 0) === version) {
+            tx.update(beachRef(beachId), { simulated_until: until });
+          }
+        });
+      },
+      // One tx under the version CAS: beach + sand/current, the tide
+      // checkpoint slot (checkpointSlots/{beachId}_tide sentinel ->
+      // users/{owner}/checkpoints/{id} + sand subdoc; never overwrite
+      // one kept after ownerSeenAt), the beach event
+      // (beaches/{id}/events/{logId}), and the owner's day-folded
+      // tide inbox row (accumulated payload, pushedAt preserved by
+      // planInboxWrite). The expired-event prune set is pre-read
+      // (<=490) in the same tx; non-ambient remainder loops <=499.
+      applyCatchUp: async (_ctx, a) => {
+        if (!validId(a.beachId) || !validId(a.checkpoint.ownerId)) return null;
+        const cp = a.checkpoint;
+        const slotRef = db.collection('checkpointSlots').doc(`${a.beachId}_tide`);
+        const eventsCol = beachRef(a.beachId).collection('events');
+        const applied = await runTx('beaches.applyCatchUp', async (tx) => {
+          // Prune set pre-read in the read phase (real Firestore:
+          // reads before writes), capped so prune deletes + the
+          // apply writes stay within the 500-write tx bound.
+          const [beach, slot, owner, expired] = await Promise.all([
+            tx.get(beachRef(a.beachId)),
+            tx.get(slotRef),
+            tx.get(userRef(cp.ownerId)),
+            tx.get(eventsCol.where('createdAt', '<', a.pruneEventsBefore).limit(490)),
+          ]);
+          if (!beach.exists) return null;
+          const d = beach.data() as Doc;
+          if (!d.saved || Number(d.version ?? 0) !== a.version) return null;
+          const slotOwner = slot.exists ? String((slot.data() as Doc).owner ?? '') : '';
+          const existingCp = slotOwner && validId(slotOwner)
+            ? await tx.get(userRef(cp.ownerId).collection('checkpoints').doc(slotOwner))
+            : null;
+          const foldRef = inboxCol(cp.ownerId).doc(foldId('tide', a.beachId, a.day));
+          const [fold, blocked] = await Promise.all([tx.get(foldRef), blockedSet(cp.ownerId, tx)]);
+          const keepCheckpoint =
+            a.keepBefore &&
+            !(existingCp?.exists && Number((existingCp.data() as Doc).createdAt ?? 0) > a.ownerSeenAt);
+          const checkpointId = keepCheckpoint ? cp.id : null;
+          const version = a.version + 1;
+          tx.update(beachRef(a.beachId), {
+            nx: a.nx, ny: a.ny, items: a.items, version,
+            epoch: Number(d.epoch ?? 0) + 1, simulated_until: a.until,
+          });
+          tx.set(sandRef(a.beachId), {
+            sand: Buffer.from(a.sand.buffer, a.sand.byteOffset, a.sand.byteLength),
+          });
+          if (keepCheckpoint) {
+            const cpRef = userRef(cp.ownerId).collection('checkpoints').doc(cp.id);
+            tx.set(cpRef, {
+              name: cp.name, kind: 'tide', source: 'beach',
+              fromBeach: a.beachId, fromName: cp.beachName, location: cp.location,
+              nx: cp.nx, ny: cp.ny, bytes: cp.sand.byteLength,
+              items: cp.items, objects: cp.objects, createdAt: a.until,
+              originBeachId: a.beachId,
+            });
+            tx.set(cpRef.collection('sand').doc('current'), {
+              sand: Buffer.from(cp.sand.buffer, cp.sand.byteOffset, cp.sand.byteLength),
+            });
+            tx.set(slotRef, { owner: cp.id });
+            // Delete the superseded checkpoint doc + sand in the same
+            // tx (PG updates its single tide row in place; leaving the
+            // old doc orphans a "Before the tide" + sand bytes per
+            // kept catch-up). Only on replacement: when the
+            // after-ownerSeenAt guard keeps the old checkpoint,
+            // keepCheckpoint is false and nothing here runs. The two
+            // deletes fit the write bound: 490 prune + ~9 apply.
+            if (slotOwner && validId(slotOwner) && slotOwner !== cp.id) {
+              const oldRef = userRef(cp.ownerId).collection('checkpoints').doc(slotOwner);
+              tx.delete(oldRef.collection('sand').doc('current'));
+              tx.delete(oldRef);
+            }
+          }
+          tx.set(beachRef(a.beachId).collection('events').doc(logId(a.until, randomUUID())), {
+            fromAt: a.event.from, toAt: a.until, tides: a.event.tides,
+            sandMoved: a.event.sandMoved, lost: a.event.lost, brought: a.event.brought,
+            checkpoint: checkpointId, createdAt: a.until,
+          });
+          const foldData = fold.exists ? (fold.data() as Doc) : null;
+          const prev = (foldData?.payload as Doc | undefined) ?? {};
+          planInboxWrite({
+            userId: cp.ownerId,
+            userData: (owner.data() ?? {}) as Doc,
+            existing: foldData,
+            ref: foldRef,
+            fields: {
+              kind: 'tide', beachId: a.beachId, day: a.day,
+              payload: {
+                tides: Number(prev.tides ?? 0) + a.event.tides,
+                lost: Number(prev.lost ?? 0) + a.event.lost,
+                brought: Number(prev.brought ?? 0) + a.event.brought,
+                checkpoint: checkpointId ?? ((prev.checkpoint as string | null) ?? null),
+              },
+            },
+            actorId: null,
+            blocked,
+            now: a.until,
+          }).apply(tx);
+          for (const doc of expired.docs) tx.delete(doc.ref);
+          return { version, pruned: expired.docs.length };
+        });
+        if (!applied) return null;
+        // Event prune remainder (30d; registry TTL is the backstop).
+        // Ambient composition already pruned its one bounded batch
+        // inside the apply tx; only non-ambient calls loop.
+        if (!ambientTx && applied.pruned >= 490) {
+          for (;;) {
+            const n = await runTx('beaches.applyCatchUp', async (tx) => {
+              const snap = await tx.get(eventsCol.where('createdAt', '<', a.pruneEventsBefore).limit(499));
+              for (const doc of snap.docs) tx.delete(doc.ref);
+              return snap.docs.length;
+            });
+            if (n < 499) break;
+          }
+        }
+        return { version: applied.version };
+      },
+      // here_until stamp + lease renew-or-take in one tx.
+      here: async (ctx, { beachId, holder, hereMs, leaseTtlMs }) => {
+        if (!validId(beachId)) return null;
+        return runTx('beaches.here', async (tx) => {
+          const [beach, lease] = await tx.getAll(beachRef(beachId), leaseRef(beachId));
+          if (!beach.exists) return null;
+          const d = beach.data() as Doc;
+          tx.update(beachRef(beachId), { here_until: ctx.now + hereMs });
+          let leased: boolean | undefined;
+          if (holder) {
+            const cur = lease.exists ? (lease.data() as Doc) : null;
+            const mine = cur?.holder === holder && Number(cur.expiresAt ?? 0) > ctx.now;
+            const free = !cur || Number(cur.expiresAt ?? 0) <= ctx.now || cur.holder === holder;
+            leased = mine || free;
+            if (leased) tx.set(leaseRef(beachId), { holder, expiresAt: ctx.now + leaseTtlMs });
+          }
+          return {
+            epoch: Number(d.epoch ?? 0),
+            watched: d.viewed_until != null && Number(d.viewed_until) > ctx.now,
+            ...(leased === undefined ? {} : { leased }),
+          };
+        });
+      },
+      viewed: async (ctx, { beachId, viewMs }) => {
+        if (!validId(beachId)) return;
+        await runTx('beaches.viewed', async (tx) => {
+          const beach = await tx.get(beachRef(beachId));
+          if (beach.exists) tx.update(beachRef(beachId), { viewed_until: ctx.now + viewMs });
+        });
+      },
+      liveStatus: async (_ctx, { beachId }) => {
+        if (!validId(beachId)) return null;
+        const doc = await get(beachRef(beachId));
+        if (!doc.exists) return null;
+        const d = doc.data() as Doc;
+        if (!d.saved) return null;
+        return {
+          version: Number(d.version ?? 0),
+          updatedAt: d.updated_at == null ? null : Number(d.updated_at),
+          hereUntil: d.here_until == null ? null : Number(d.here_until),
+        };
+      },
+      codeExists: async (_ctx, { code }) => {
+        const c = normalizeCode(code);
+        if (!validId(c)) return false;
+        const sentinel = await get(db.collection('beachCodes').doc(c));
+        if (!sentinel.exists) return false;
+        const beachId = String((sentinel.data() as Doc).beachId ?? '');
+        if (!validId(beachId)) return false;
+        return (await get(beachRef(beachId))).exists;
+      },
+      copyInfo: async (_ctx, { beachId }) => {
+        if (!validId(beachId)) return { copies: 0, fromCode: null, fromName: null };
+        const [beach, copiesSnap] = await Promise.all([
+          get(beachRef(beachId)),
+          queryGet(beachRef(beachId).collection('copies')),
+        ]);
+        const copiedFrom = beach.exists ? ((beach.data() as Doc).copied_from as string | null) : null;
+        let fromCode: string | null = null;
+        let fromName: string | null = null;
+        if (copiedFrom && validId(copiedFrom)) {
+          const src = await get(beachRef(copiedFrom));
+          if (src.exists) {
+            const sd = src.data() as Doc;
+            if (sd.publicEligible) {
+              fromCode = String(sd.code ?? '');
+              fromName = String(sd.beach_name ?? '') || String(sd.name ?? '');
+            }
+          }
+        }
+        return { copies: copiesSnap.docs.length, fromCode, fromName };
+      },
+      shareMeta: async (_ctx, { code }) => {
+        const c = normalizeCode(code);
+        if (!validId(c)) return null;
+        const sentinel = await get(db.collection('beachCodes').doc(c));
+        if (!sentinel.exists) return null;
+        const beachId = String((sentinel.data() as Doc).beachId ?? '');
+        if (!validId(beachId)) return null;
+        const doc = await get(beachRef(beachId));
+        if (!doc.exists) return null;
+        const d = doc.data() as Doc;
+        if (!d.saved) return null;
+        return {
+          name: String(d.name ?? ''),
+          beachName: String(d.beach_name ?? ''),
+          location: (d.location as string | null) ?? null,
+          onShore: Boolean(d.on_shore),
+          updatedAt: d.updated_at == null ? null : Number(d.updated_at),
+          version: Number(d.version ?? 0),
+          pier: Boolean(d.pier_attached) && Boolean(d.pier_site),
+        };
+      },
     } as BeechStore['beaches'],
     economy: {
       ...stubArea('economy', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
@@ -2032,6 +2371,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         if (!validId(userId) || !validId(actorId)) return false;
         return (await get(blocksCol(userId).doc(actorId))).exists;
       },
+      // Wave 7 push/tick (firestorePush.ts): subscriptions, prefs,
+      // claim/recheck/complete, candidates.
+      ...firestorePush(db, { ambientTx, runTx, get, userRef, sha256, blockedSet, inboxCol, validId }),
     } as BeechStore['comms'],
 
     catalog: {
@@ -2252,6 +2594,106 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           mine = rating.exists ? Number((rating.data() as Doc).shells) : null;
         }
         return { count, average: ratingShown(count, (d.rating_avg as number | null) ?? null)?.average ?? null, mine };
+      },
+      // Public-shore reads (wave 7): publicEligible scan + active
+      // starFirst scores, sorted/filtered in app. Bounded by the
+      // public set + active stars (plan §4.6); PG-served until
+      // cutover (privacy-authoritative visibility).
+      shoreList: async (ctx: CommandContext, a: Parameters<BeechStore['readModels']['shoreList']>[1]) => {
+        const [beaches, scores] = await Promise.all([
+          publicBeaches(), starScores(ctx.now, a.risingWindowMs, a.risingHalfLifeMs),
+        ]);
+        let rows = beaches
+          .filter((b) => !a.place || b.data.location === a.place)
+          .map((b) => shoreRowOf(b.id, b.data, scores, ctx.now, a.risingWindowMs, a.risingHalfLifeMs));
+        if (a.sort === 'rising') rows = rows.filter((r) => r.recent > 0);
+        rows.sort((x, y) => {
+          const primary =
+            a.sort === 'top'
+              ? y.stars - x.stars || y.velocity - x.velocity || updatedDesc(x, y)
+              : a.sort === 'rising'
+                ? y.velocity - x.velocity || y.stars - x.stars
+                : updatedDesc(x, y);
+          return primary || byIdAsc(x, y);
+        });
+        return rows.slice(a.offset, a.offset + a.limit);
+      },
+      searchBeaches: async (ctx: CommandContext, a: Parameters<BeechStore['readModels']['searchBeaches']>[1]) => {
+        const [beaches, scores] = await Promise.all([
+          publicBeaches(), starScores(ctx.now, a.risingWindowMs, a.risingHalfLifeMs),
+        ]);
+        const q = a.query.toLowerCase();
+        return beaches
+          .filter((b) =>
+            String(b.data.beach_name ?? '').toLowerCase().includes(q) ||
+            String(b.data.name ?? '').toLowerCase().includes(q))
+          .map((b) => shoreRowOf(b.id, b.data, scores, ctx.now, a.risingWindowMs, a.risingHalfLifeMs))
+          .sort((x, y) => y.stars - x.stars || updatedDesc(x, y) || byIdAsc(x, y))
+          .slice(0, a.limit);
+      },
+      shoreBeach: async (ctx: CommandContext, a: Parameters<BeechStore['readModels']['shoreBeach']>[1]) => {
+        const c = normalizeCode(a.code);
+        if (c.length !== 6) return null;
+        const sentinel = await get(db.collection('beachCodes').doc(c));
+        const beachId = sentinel.data()?.beachId as string | undefined;
+        if (!beachId || !validId(beachId)) return null;
+        const [doc, scores] = await Promise.all([
+          get(beachRef(beachId)), starScores(ctx.now, a.risingWindowMs, a.risingHalfLifeMs),
+        ]);
+        if (!doc.exists) return null;
+        const d = doc.data() as Doc;
+        if (!d.publicEligible) return null;
+        return shoreRowOf(doc.id, d, scores, ctx.now, a.risingWindowMs, a.risingHalfLifeMs);
+      },
+      shoreCounts: async () => {
+        const beaches = await publicBeaches();
+        const places: Record<string, number> = {};
+        for (const b of beaches) {
+          const loc = b.data.location as string | null;
+          if (loc) places[loc] = (places[loc] ?? 0) + 1;
+        }
+        return { beaches: beaches.length, places };
+      },
+      publicBeachSand: async (_ctx: CommandContext, { code }: { code: string }) => {
+        const c = normalizeCode(code);
+        if (!validId(c)) return null;
+        const sentinel = await get(db.collection('beachCodes').doc(c));
+        const beachId = sentinel.data()?.beachId as string | undefined;
+        if (!beachId || !validId(beachId)) return null;
+        const [doc, sand] = await Promise.all([get(beachRef(beachId)), get(sandRef(beachId))]);
+        if (!doc.exists || !sand.exists) return null;
+        const d = doc.data() as Doc;
+        if (!d.publicEligible) return null;
+        const bytes = sandBytes((sand.data() as Doc).sand);
+        if (!bytes) return null;
+        return {
+          ...beachRow(doc.id, d, c),
+          pier: Boolean(d.pier_attached) && Boolean(d.pier_site),
+          sand: bytes,
+        };
+      },
+      randomPublicCode: async (_ctx: CommandContext, { pick }: { pick: number }) => {
+        const beaches = await publicBeaches();
+        if (!beaches.length) return null;
+        const codes = beaches.map((b) => String(b.data.code ?? '')).filter(Boolean).sort();
+        if (!codes.length) return null;
+        return codes[Math.min(codes.length - 1, Math.floor(pick * codes.length))];
+      },
+      sitemapBeaches: async (_ctx: CommandContext, { limit }: { limit: number }) => {
+        const beaches = await publicBeaches();
+        return beaches
+          .map((b) => ({
+            code: String(b.data.code ?? ''),
+            updatedAt: b.data.updated_at == null ? null : Number(b.data.updated_at),
+          }))
+          .sort((x, y) => (y.updatedAt ?? -Infinity) - (x.updatedAt ?? -Infinity))
+          .slice(0, limit);
+      },
+      uniqueFinders: async () => {
+        const snap = await queryGet(db.collection('uniqueItems').where('ownerId', '!=', null));
+        return Object.fromEntries(
+          snap.docs.map((d) => [d.id, String((d.data() as Doc).foundBy ?? '')]),
+        );
       },
     } as unknown as BeechStore['readModels'],
     admin: {

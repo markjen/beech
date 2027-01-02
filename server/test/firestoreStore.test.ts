@@ -41,33 +41,51 @@ class FakeQuery {
     private max?: number,
     private cursorId?: string,
     private filters: { field: string; op: string; value: unknown }[] = [],
+    private group = false,
   ) {}
   orderBy(field: string | FieldPath, dir: 'asc' | 'desc' = 'asc') {
     // FieldPath.documentId() is the only FieldPath the exemplars use.
     const name = typeof field === 'string' ? field : '__name__';
-    return new FakeQuery(this.db, this.path, [...this.orders, { field: name, dir }], this.max, this.cursorId, this.filters);
+    return new FakeQuery(this.db, this.path, [...this.orders, { field: name, dir }], this.max, this.cursorId, this.filters, this.group);
   }
   where(field: string, op: string, value: unknown) {
+    // Real Firestore rejects inequality filters on two fields in one
+    // query (wave 7 candidates bug) — model it so it cannot regress.
+    const inequality = ['!=', '<', '<=', '>', '>='].includes(op);
+    if (inequality && this.filters.some(
+      (f) => f.field !== field && ['!=', '<', '<=', '>', '>='].includes(f.op))) {
+      throw new Error(`fake: inequality filters on two fields (${field}) — real Firestore rejects this query`);
+    }
     return new FakeQuery(this.db, this.path, this.orders, this.max, this.cursorId, [
       ...this.filters,
       { field, op, value },
-    ]);
+    ], this.group);
   }
   limit(n: number) {
-    return new FakeQuery(this.db, this.path, this.orders, n, this.cursorId, this.filters);
+    return new FakeQuery(this.db, this.path, this.orders, n, this.cursorId, this.filters, this.group);
   }
   startAfter(doc: { id: string }) {
-    return new FakeQuery(this.db, this.path, this.orders, this.max, doc.id, this.filters);
+    return new FakeQuery(this.db, this.path, this.orders, this.max, doc.id, this.filters, this.group);
   }
   async get() {
     const prefix = `${this.path}/`;
     let docs = [...this.db.docs.entries()]
-      .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
+      // Collection group: docs whose parent collection segment is the
+      // group name, at any depth (users/{id}/inbox/{doc} etc.).
+      .filter(([p]) => this.group
+        ? p.split('/').length % 2 === 0 && p.split('/').at(-2) === this.path
+        : p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
       .map(([p]) => this.db.snapshot(p))
       .filter((d) =>
         this.filters.every(({ field, op, value }) => {
+          // Fake-only divergence: a missing field reads as null here,
+          // while real Firestore where() excludes docs missing the
+          // field (even for == null / !=). Seed explicit nulls; don't
+          // write a test that relies on missing-field matching.
           const v = d.data()?.[field] ?? null;
           if (op === '==') return v === value;
+          if (op === '!=') return v !== value;
+          if (op === 'in') return Array.isArray(value) && value.includes(v);
           if (typeof v === 'string' || typeof value === 'string') {
             if (op === '<') return String(v) < String(value);
             if (op === '<=') return String(v) <= String(value);
@@ -129,21 +147,40 @@ class FakeCollectionRef extends FakeQuery {
 class FakeTx {
   writes = new Map<string, Data>();
   deletes = new Set<string>();
+  // Real Firestore transaction rules the exemplars must obey: every
+  // read precedes the first write, and a tx caps at 500 writes.
+  private wrote = false;
+  private writeCount = 0;
   constructor(private db: FakeFirestore) {}
+  private readGuard() {
+    if (this.wrote) {
+      throw new Error('Firestore transactions require all reads to be executed before all writes');
+    }
+  }
+  private writeGuard() {
+    this.wrote = true;
+    this.writeCount += 1;
+    if (this.writeCount > 500) throw new Error('Firestore transaction write limit exceeded (500)');
+  }
   async get(ref: FakeDocRef | FakeQuery) {
+    this.readGuard();
     return ref instanceof FakeQuery ? ref.get() : this.db.snapshot(ref.path);
   }
   delete(ref: FakeDocRef) {
+    this.writeGuard();
     this.writes.delete(ref.path);
     this.deletes.add(ref.path);
   }
   async getAll(...refs: FakeDocRef[]) {
+    this.readGuard();
     return refs.map((r) => this.db.snapshot(r.path));
   }
   set(ref: FakeDocRef, data: Data) {
+    this.writeGuard();
     this.writes.set(ref.path, { ...data });
   }
   update(ref: FakeDocRef, data: Data) {
+    this.writeGuard();
     const cur = this.writes.get(ref.path) ?? this.db.docs.get(ref.path);
     if (!cur) throw new Error(`update on missing doc ${ref.path}`);
     this.writes.set(ref.path, { ...cur, ...data });
@@ -163,6 +200,9 @@ class FakeFirestore {
   txCount = 0;
   collection(name: string): FakeCollectionRef {
     return new FakeCollectionRef(this, name);
+  }
+  collectionGroup(name: string): FakeQuery {
+    return new FakeQuery(this, name, [], undefined, undefined, [], true);
   }
   async getAll(...refs: FakeDocRef[]) {
     return refs.map((r) => this.snapshot(r.path));
@@ -299,6 +339,16 @@ describe('Firestore BeechStore exemplars', () => {
       }),
     ).rejects.toThrow('boom');
     expect((await store.money.balance(ctx, { userId: 'u1' })).creditCents).toBe(100);
+  });
+
+  it('fake enforces real Firestore reads-before-writes in a transaction', async () => {
+    const { store } = seeded();
+    await expect(
+      store.transact(async (uow) => {
+        await uow.money.credit(ctx, { userId: 'u1', cents: 100, kind: 'pack', ref: 'order' });
+        return uow.money.balance(ctx, { userId: 'u1' });
+      }),
+    ).rejects.toThrow(/all reads to be executed before all writes/);
   });
 
   it('contention exhaustion maps to StoreError retryable, not a domain conflict', async () => {
@@ -1547,5 +1597,322 @@ describe('Firestore BeechStore wave 6 gameplay: pets', () => {
     const { store } = petSeeded();
     await expect(store.readModels.leaderboard(ctx, { board: 'all', limit: 50, viewerId: 'u1' }))
       .rejects.toThrow(/leaderboard/);
+  });
+});
+
+describe('Firestore wave 7 push + live + shore', () => {
+  // Midday UTC: outside quiet hours (shared ctx is 22:13 UTC).
+  const pctx = { now: Date.UTC(2023, 10, 14, 17) };
+  const HOUR = 3_600_000;
+
+  function pushSeeded() {
+    const fake = new FakeFirestore();
+    fake.docs.set('users/u1', { name: 'Uma', inboxSeq: 1, unreadInboxCount: 1 });
+    fake.docs.set('users/u2', { name: 'Vic', inboxSeq: 0, unreadInboxCount: 0 });
+    fake.docs.set('sessions/hash1', { userId: 'u1', expiresAt: pctx.now + 86_400_000 });
+    fake.docs.set('sessions/hash2', { userId: 'u2', expiresAt: pctx.now + 86_400_000 });
+    // Explicit null pushedAt: real Firestore where('pushedAt','==',null)
+    // excludes docs missing the field (field-presence obligation).
+    fake.docs.set('users/u1/inbox/e1', {
+      kind: 'visit', actorId: 'u2', beachId: null, day: null, payload: {},
+      seq: 1, count: 1, createdAt: pctx.now - 1000, readAt: null, pushedAt: null,
+    });
+    return { fake, store: createFirestoreStore(fake as unknown as Firestore) };
+  }
+  const sub = (userId: string, sessionHash: string, endpoint: string) => ({
+    userId, sessionHash, platform: 'web', endpoint,
+    p256dh: 'pk', auth: 'au', tz: 'UTC', maxDevices: 8,
+  });
+
+  it('subscribe generation 0 then rebind bump; prefs; claim/recheck/complete', async () => {
+    const { fake, store } = pushSeeded();
+    await store.comms.subscribePush(pctx, sub('u1', 'hash1', 'https://push.example/1'));
+    const [path] = [...fake.docs.keys()].filter((p) => p.startsWith('pushSubscriptions/'));
+    expect(fake.docs.get(path)?.generation).toBe(0);
+    await store.comms.subscribePush(pctx, sub('u2', 'hash2', 'https://push.example/1'));
+    expect(fake.docs.get(path)?.generation).toBe(1);
+    expect(fake.docs.get(path)?.userId).toBe('u2');
+    await store.comms.subscribePush(pctx, sub('u1', 'hash1', 'https://push.example/2'));
+    expect(await store.comms.notifyPrefs(pctx, { userId: 'u1' })).toEqual({
+      gifts: true, neighbors: true, invites: true, beach: true, news: true,
+    });
+    await store.comms.setNotifyPrefs(pctx, { userId: 'u1', patch: { beach: false } });
+    expect((await store.comms.notifyPrefs(pctx, { userId: 'u1' })).beach).toBe(false);
+    expect(fake.docs.has('users/u1/private/pushState')).toBe(true);
+    const claimed = await store.comms.claimPush(pctx, { userId: 'u1', claimId: 'claim-1' });
+    expect(claimed.claim?.ids).toEqual(['1']);
+    expect(fake.docs.get('users/u1/inbox/e1')?.pushedAt).toBe(pctx.now);
+    const recheck = await store.comms.recheckPush(pctx, {
+      userId: 'u1', claimId: 'claim-1', claimAt: claimed.claim!.at, ids: claimed.claim!.ids,
+    });
+    expect(recheck.status).toBe('dispatch');
+    if (recheck.status !== 'dispatch') throw new Error('unreachable');
+    expect(recheck.targets).toHaveLength(1);
+    expect(recheck.rows).toEqual([{ kind: 'visit', name: 'Vic' }]);
+    await store.comms.completePush(pctx, {
+      userId: 'u1', claimId: 'claim-1',
+      counts: { submitted: 1, gone: 0, failed: 0, unknown: 0 }, goneTargets: [],
+    });
+    expect(fake.docs.get('users/u1/pushClaims/claim-1')?.state).toBe('done');
+    expect(fake.docs.get('users/u1/pushClaims/claim-1')?.targets).toEqual([]);
+    expect(fake.docs.get('users/u1/private/pushState')?.claimId).toBeNull();
+  });
+
+  it('D1: block, mute, or unsubscribe between claim and recheck abandons', async () => {
+    for (const mode of ['block', 'mute', 'unsubscribe'] as const) {
+      const { fake, store } = pushSeeded();
+      await store.comms.subscribePush(pctx, sub('u1', 'hash1', 'https://push.example/d1'));
+      const claimed = await store.comms.claimPush(pctx, { userId: 'u1', claimId: 'claim-d1' });
+      expect(claimed.claim).not.toBeNull();
+      if (mode === 'block') await store.comms.block(pctx, { userId: 'u1', blockedId: 'u2' });
+      if (mode === 'mute') await store.comms.setNotifyPrefs(pctx, { userId: 'u1', patch: { gifts: false } });
+      if (mode === 'unsubscribe') {
+        await store.comms.unsubscribePush(pctx, { userId: 'u1', endpoint: 'https://push.example/d1' });
+      }
+      const recheck = await store.comms.recheckPush(pctx, {
+        userId: 'u1', claimId: 'claim-d1', claimAt: claimed.claim!.at, ids: claimed.claim!.ids,
+      });
+      expect(recheck).toEqual({ status: 'abandoned', transitioned: true });
+      expect(fake.docs.get('users/u1/private/pushState')?.claimId).toBeNull();
+      expect(fake.docs.get('users/u1/pushClaims/claim-d1')?.state).toBe('abandoned');
+    }
+  });
+
+  it('stale recovery once, generation-bound gone cleanup, candidates stale-first', async () => {
+    const { fake, store } = pushSeeded();
+    await store.comms.subscribePush(pctx, sub('u1', 'hash1', 'https://push.example/stale'));
+    const first = await store.comms.claimPush(pctx, { userId: 'u1', claimId: 'claim-old' });
+    expect(first.claim).not.toBeNull();
+    fake.docs.set('users/u1/inbox/e2', {
+      kind: 'visit', actorId: 'u2', beachId: null, day: null, payload: {},
+      seq: 2, count: 1, createdAt: pctx.now + 2 * HOUR - 1000, readAt: null, pushedAt: null,
+    });
+    fake.docs.set('users/u1', { ...fake.docs.get('users/u1'), inboxSeq: 2 });
+    const candidates = await store.comms.pushCandidates({ now: pctx.now + 2 * HOUR }, { limit: 10 });
+    expect(candidates[0]).toBe('u1');
+    const next = await store.comms.claimPush(
+      { now: pctx.now + 2 * HOUR }, { userId: 'u1', claimId: 'claim-new' });
+    expect(next.recoveredClaimId).toBe('claim-old');
+    expect(next.lost).toBe(1);
+    expect(fake.docs.get('users/u1/pushClaims/claim-old')?.state).toBe('lost');
+    const recheck = await store.comms.recheckPush({ now: pctx.now + 2 * HOUR }, {
+      userId: 'u1', claimId: 'claim-new', claimAt: next.claim!.at, ids: next.claim!.ids,
+    });
+    if (recheck.status !== 'dispatch') throw new Error('expected dispatch');
+    // Rebind before complete: gone cleanup at the old generation spares it.
+    await store.comms.subscribePush({ now: pctx.now + 2 * HOUR }, sub('u2', 'hash2', 'https://push.example/stale'));
+    await store.comms.completePush({ now: pctx.now + 2 * HOUR }, {
+      userId: 'u1', claimId: 'claim-new',
+      counts: { submitted: 0, gone: 1, failed: 0, unknown: 0 }, goneTargets: recheck.targets,
+    });
+    const subs = [...fake.docs.values()].filter((d) => d.endpoint === 'https://push.example/stale');
+    expect(subs).toHaveLength(1);
+    expect(subs[0].userId).toBe('u2');
+    // Delete + recreate resets generation to 0 under the same doc
+    // id; the stale gone target's createdAt incarnation spares it.
+    await store.comms.unsubscribePush(
+      { now: pctx.now + 2 * HOUR }, { userId: 'u2', endpoint: 'https://push.example/stale' });
+    await store.comms.subscribePush(
+      { now: pctx.now + 3 * HOUR }, sub('u1', 'hash1', 'https://push.example/stale'));
+    await store.comms.completePush({ now: pctx.now + 3 * HOUR }, {
+      userId: 'u1', claimId: 'claim-new',
+      counts: { submitted: 0, gone: 1, failed: 0, unknown: 0 }, goneTargets: recheck.targets,
+    });
+    const recreated = [...fake.docs.values()].filter((d) => d.endpoint === 'https://push.example/stale');
+    expect(recreated).toHaveLength(1);
+    expect(recreated[0].generation).toBe(0);
+    expect(recreated[0].userId).toBe('u1');
+  });
+
+  it('claim drain bound accounts for a prior claim; ambient claim past the bound fails retryable', async () => {
+    const seedDue = (fake: FakeFirestore, n: number) => {
+      for (let seq = 2; seq <= n; seq++) {
+        fake.docs.set(`users/u1/inbox/e${seq}`, {
+          kind: 'visit', actorId: 'u2', beachId: null, day: null, payload: {},
+          seq, count: 1, createdAt: pctx.now - 1000, readAt: null, pushedAt: null,
+        });
+      }
+      fake.docs.set('users/u1', { ...fake.docs.get('users/u1'), inboxSeq: n });
+    };
+    // 499 due + a stale prior claim: drain to 497 so marks + claim
+    // doc + pushState + stale transition stay within 500 writes
+    // (the fake enforces the cap).
+    const { fake, store } = pushSeeded();
+    await store.comms.subscribePush(pctx, sub('u1', 'hash1', 'https://push.example/drain'));
+    const first = await store.comms.claimPush(pctx, { userId: 'u1', claimId: 'claim-drain-old' });
+    expect(first.claim).not.toBeNull();
+    seedDue(fake, 500); // seq 2..500 due (499 rows), e1 already marked
+    const next = await store.comms.claimPush(
+      { now: pctx.now + 2 * HOUR }, { userId: 'u1', claimId: 'claim-drain-new' });
+    expect(next.lost).toBe(1);
+    expect(next.claim).not.toBeNull();
+    const unmarked = [...fake.docs.entries()]
+      .filter(([p, d]) => p.startsWith('users/u1/inbox/') && d.pushedAt === null);
+    expect(unmarked).toHaveLength(0);
+    // Ambient composition cannot drain: 499 due fails explicitly.
+    const amb = pushSeeded();
+    await amb.store.comms.subscribePush(pctx, sub('u1', 'hash1', 'https://push.example/amb'));
+    seedDue(amb.fake, 499);
+    await expect(
+      amb.store.transact(async (uow) =>
+        uow.comms.claimPush(pctx, { userId: 'u1', claimId: 'claim-amb' })),
+    ).rejects.toThrow(/ambient composition cannot mark 499 due rows/);
+  });
+
+  function shoreSeeded() {
+    const fake = new FakeFirestore();
+    const beach = (id: string, over: Data) => fake.docs.set(`beaches/${id}`, {
+      name: 'Uma', beach_name: 'Wave Seven', owner_id: 'u1', code: id.toUpperCase(),
+      created_at: pctx.now, location: 'cove', updated_at: pctx.now, version: 3,
+      on_shore: true, saved: true, publicEligible: true,
+      pier_attached: false, pier_site: false, sections: null,
+      rating_count: 0, rating_avg: null, stars: 0, epoch: 0,
+      simulated_until: null, here_until: null, viewed_until: null,
+      owner_seen_at: null, copied_from: null, nx: 4, ny: 4, items: {},
+      ...over,
+    });
+    beach('w7pop1', { beach_name: 'Popular Cove', updated_at: pctx.now - 1000 });
+    beach('w7new1', { beach_name: 'Fresh Cove' });
+    beach('w7hid1', { beach_name: 'Hidden', on_shore: false, publicEligible: false });
+    for (const [id, code] of [['w7pop1', 'W7POP1'], ['w7new1', 'W7NEW1'], ['w7hid1', 'W7HID1']] as const) {
+      fake.docs.set(`beachCodes/${code}`, { beachId: id });
+      fake.docs.set(`beaches/${id}/sand/current`, { sand: Buffer.from([1, 2, 3, 4]) });
+    }
+    fake.docs.set('users/u1', { name: 'Uma', inboxSeq: 0, unreadInboxCount: 0 });
+    // Fan star + owner self-star (excluded from score), both active.
+    fake.docs.set('users/u2/starFirst/w7pop1', { at: pctx.now - 1000, active: true });
+    fake.docs.set('users/u1/starFirst/w7pop1', { at: pctx.now - 1000, active: true });
+    fake.docs.set('users/u3/starFirst/w7new1', { at: pctx.now - 1000, active: false });
+    return { fake, store: createFirestoreStore(fake as unknown as Firestore) };
+  }
+  const windows = { risingWindowMs: 7 * 86_400_000, risingHalfLifeMs: 2 * 86_400_000 };
+
+  it('shore reads: list/search/one/counts/sand/codeExists/random/sitemap/copyInfo/shareMeta/uniqueFinders', async () => {
+    const { fake, store } = shoreSeeded();
+    const top = await store.readModels.shoreList(pctx, { sort: 'top', limit: 10, offset: 0, place: 'cove', ...windows });
+    expect(top.map((r) => r.code)).toEqual(['W7POP1', 'W7NEW1']);
+    expect(top[0].stars).toBe(1);
+    expect(top[0].recent).toBe(1);
+    const rising = await store.readModels.shoreList(pctx, { sort: 'rising', limit: 10, offset: 0, ...windows });
+    expect(rising.map((r) => r.code)).toEqual(['W7POP1']);
+    const searched = await store.readModels.searchBeaches(pctx, { query: 'popular', limit: 10, ...windows });
+    expect(searched.map((r) => r.code)).toEqual(['W7POP1']);
+    expect((await store.readModels.shoreBeach(pctx, { code: 'w7pop1', ...windows }))?.id).toBe('w7pop1');
+    expect(await store.readModels.shoreBeach(pctx, { code: 'W7HID1', ...windows })).toBeNull();
+    expect(await store.readModels.shoreCounts(pctx)).toEqual({ beaches: 2, places: { cove: 2 } });
+    expect([...(await store.readModels.publicBeachSand(pctx, { code: 'W7POP1' }))!.sand]).toEqual([1, 2, 3, 4]);
+    expect(await store.readModels.publicBeachSand(pctx, { code: 'W7HID1' })).toBeNull();
+    expect(await store.beaches.codeExists(pctx, { code: 'W7HID1' })).toBe(true);
+    expect(await store.beaches.codeExists(pctx, { code: 'ZZZZZZ' })).toBe(false);
+    expect(await store.readModels.randomPublicCode(pctx, { pick: 0 })).toBe('W7NEW1');
+    expect((await store.readModels.sitemapBeaches(pctx, { limit: 10 })).map((r) => r.code))
+      .toEqual(['W7NEW1', 'W7POP1']);
+    fake.docs.set('beaches/w7cpy1', {
+      ...fake.docs.get('beaches/w7new1'), code: 'W7CPY1', copied_from: 'w7pop1',
+    });
+    fake.docs.set('beaches/w7pop1/copies/u9', { firstAt: pctx.now });
+    expect(await store.beaches.copyInfo(pctx, { beachId: 'w7cpy1' })).toEqual({
+      copies: 0, fromCode: 'W7POP1', fromName: 'Popular Cove',
+    });
+    expect((await store.beaches.copyInfo(pctx, { beachId: 'w7pop1' })).copies).toBe(1);
+    expect((await store.beaches.shareMeta(pctx, { code: 'W7POP1' }))?.beachName).toBe('Popular Cove');
+    expect((await store.beaches.shareMeta(pctx, { code: 'W7HID1' }))?.onShore).toBe(false);
+    fake.docs.set('uniqueItems/w7-owned', { ownerId: 'u1', foundBy: 'Finder', foundAt: pctx.now });
+    fake.docs.set('uniqueItems/w7-unowned', { ownerId: null, foundBy: 'Nobody', foundAt: pctx.now });
+    expect(await store.readModels.uniqueFinders(pctx)).toEqual({ 'w7-owned': 'Finder' });
+  });
+
+  it('live commands: state/CAS apply with checkpoint+event+fold, here/viewed/status', async () => {
+    const { fake, store } = shoreSeeded();
+    const state = await store.beaches.liveState(pctx, { beachId: 'w7pop1' });
+    expect(state?.ownerId).toBe('u1');
+    expect([...state!.sand]).toEqual([1, 2, 3, 4]);
+    await store.beaches.markSimulated(pctx, { beachId: 'w7pop1', version: 99, until: pctx.now });
+    expect(fake.docs.get('beaches/w7pop1')?.simulated_until).toBeNull();
+    const apply = (version: number, id = 'cp-1', until = pctx.now + 1000, ownerSeenAt = 0) =>
+      store.beaches.applyCatchUp(pctx, {
+      beachId: 'w7pop1', version, sand: Buffer.from([9, 9]), nx: 2, ny: 2, items: {},
+      until,
+      checkpoint: {
+        id, ownerId: 'u1', name: 'Before the tide', beachName: 'Popular Cove',
+        location: 'cove', nx: 4, ny: 4, sand: Buffer.from([1, 2, 3, 4]), items: {}, objects: 0,
+      },
+      keepBefore: true, ownerSeenAt,
+      event: { from: pctx.now, tides: 2, sandMoved: 5, lost: 1, brought: 0 },
+      day: '2023-11-14', pruneEventsBefore: pctx.now - 1000,
+    });
+    fake.docs.set('beaches/w7pop1/events/old1', { createdAt: pctx.now - 5000 });
+    fake.docs.set('beaches/w7pop1/events/old2', { createdAt: pctx.now - 4000 });
+    fake.docs.set('beaches/w7pop1/events/recent', { createdAt: pctx.now });
+    expect(await apply(99)).toBeNull();
+    expect(fake.docs.has('beaches/w7pop1/events/old1')).toBe(true);
+    expect(await apply(3)).toEqual({ version: 4 });
+    // Expired events pruned in the apply tx; recent + new survive.
+    expect(fake.docs.has('beaches/w7pop1/events/old1')).toBe(false);
+    expect(fake.docs.has('beaches/w7pop1/events/old2')).toBe(false);
+    expect(fake.docs.has('beaches/w7pop1/events/recent')).toBe(true);
+    expect(fake.docs.get('beaches/w7pop1')?.version).toBe(4);
+    expect(fake.docs.get('checkpointSlots/w7pop1_tide')?.owner).toBe('cp-1');
+    expect(fake.docs.has('users/u1/checkpoints/cp-1')).toBe(true);
+    const events = [...fake.docs.keys()].filter((p) => p.startsWith('beaches/w7pop1/events/'));
+    expect(events).toHaveLength(2); // recent seed + the catch-up event
+    const fold = fake.docs.get('users/u1/inbox/fold_tide_w7pop1_2023-11-14');
+    expect((fold?.payload as Data).tides).toBe(2);
+    expect((fold?.payload as Data).checkpoint).toBe('cp-1');
+    expect(fold?.pushedAt).toBeNull();
+    // Second kept catch-up replaces the tide checkpoint: the
+    // superseded doc + sand are deleted in the same tx, not orphaned.
+    expect(await apply(4, 'cp-2', pctx.now + 3000, pctx.now + 2000)).toEqual({ version: 5 });
+    expect(fake.docs.get('checkpointSlots/w7pop1_tide')?.owner).toBe('cp-2');
+    expect(fake.docs.has('users/u1/checkpoints/cp-1')).toBe(false);
+    expect(fake.docs.has('users/u1/checkpoints/cp-1/sand/current')).toBe(false);
+    expect([...fake.docs.keys()].filter((p) => /^users\/u1\/checkpoints\/[^/]+$/.test(p)))
+      .toEqual(['users/u1/checkpoints/cp-2']);
+    // Guard-kept checkpoint (created after ownerSeenAt) is NOT
+    // deleted and no new checkpoint doc is written.
+    expect(await apply(5, 'cp-3', pctx.now + 4000, 0)).toEqual({ version: 6 });
+    expect(fake.docs.get('checkpointSlots/w7pop1_tide')?.owner).toBe('cp-2');
+    expect(fake.docs.has('users/u1/checkpoints/cp-2')).toBe(true);
+    expect(fake.docs.has('users/u1/checkpoints/cp-3')).toBe(false);
+    const here = await store.beaches.here(pctx, { beachId: 'w7pop1', holder: 'h1', hereMs: 60_000, leaseTtlMs: 60_000 });
+    expect(here?.leased).toBe(true);
+    await store.beaches.viewed(pctx, { beachId: 'w7pop1', viewMs: 60_000 });
+    const here2 = await store.beaches.here(pctx, { beachId: 'w7pop1', holder: 'h2', hereMs: 60_000, leaseTtlMs: 60_000 });
+    expect(here2?.leased).toBe(false);
+    expect(here2?.watched).toBe(true);
+    expect(await store.beaches.liveStatus(pctx, { beachId: 'w7pop1' })).toEqual({
+      version: 6, updatedAt: pctx.now - 1000, hereUntil: pctx.now + 60_000,
+    });
+  });
+
+  it('subscribe guards: maxDevices 0 keeps none, nonexistent user writes no orphans', async () => {
+    const { fake, store } = pushSeeded();
+    await store.comms.subscribePush(pctx, { ...sub('u1', 'hash1', 'https://push.example/zero'), maxDevices: 0 });
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('pushSubscriptions/'))).toEqual([]);
+    await store.comms.subscribePush(pctx, sub('ghost', 'hash1', 'https://push.example/ghost'));
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('pushSubscriptions/'))).toEqual([]);
+    await store.comms.setNotifyPrefs(pctx, { userId: 'ghost', patch: { news: false } });
+    expect(fake.docs.has('users/ghost/private/pushState')).toBe(false);
+    expect(fake.docs.has('users/ghost/private/notifyPrefs')).toBe(false);
+  });
+
+  it('candidates: a fresh (non-stale) claim is not a stale candidate', async () => {
+    const { fake, store } = pushSeeded();
+    fake.docs.set('users/u2/private/pushState', {
+      lastPushAt: pctx.now, claimId: 'claim-fresh', claimedAt: pctx.now,
+    });
+    expect(await store.comms.pushCandidates(pctx, { limit: 10 })).not.toContain('u2');
+  });
+
+  it('shore null updated_at: first in list (PG DESC), last in sitemap (NULLS LAST)', async () => {
+    const { fake, store } = shoreSeeded();
+    fake.docs.set('beaches/w7nul1', {
+      ...fake.docs.get('beaches/w7new1'), code: 'W7NUL1',
+      beach_name: 'Null Cove', updated_at: null,
+    });
+    const fresh = await store.readModels.shoreList(pctx, { sort: 'new', limit: 10, offset: 0, ...windows });
+    expect(fresh[0].code).toBe('W7NUL1');
+    const sitemap = await store.readModels.sitemapBeaches(pctx, { limit: 10 });
+    expect(sitemap.at(-1)?.code).toBe('W7NUL1');
   });
 });

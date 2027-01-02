@@ -112,7 +112,11 @@ export const MAPPERS: TableMapper[] = [
       'shape commitment (wave 5 save): beach doc also carries nx, ny, epoch, ' +
       'simulated_until, saved and the items count map (distinct ids bounded by ' +
       'the 2,000-object save cap), sand bytes in beaches/{id}/sand/current ' +
-      '(<=768 KiB) written in the same tx as the metadata by beaches.saveSand',
+      '(<=768 KiB) written in the same tx as the metadata by beaches.saveSand; ' +
+      'shape commitment (wave 7 live/shore): beach doc also carries here_until, ' +
+      'viewed_until, owner_seen_at, copied_from (all explicit nulls) — liveState/' +
+      'here/viewed/liveStatus and copyInfo read them; shore pier is ' +
+      'pier_attached && pier_site (PIER_SHOWN parity)',
   }),
   M({
     table: 'neighbors',
@@ -146,6 +150,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'star_first',
     target: 'users/{id}/starFirst/{beachId}',
     docPath: (r) => `users/${str(r, 'user_id')}/starFirst/${str(r, 'beach_id')}`,
+    notes: 'shape commitment (wave 7 shore): {at, active}; active mirrors favorite existence (star/unstar maintain it) — shore scoring scans CG starFirst(active) and subtracts the owner self-star in app',
   }),
   M({
     table: 'ratings',
@@ -181,6 +186,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'beach_copies',
     target: 'beaches/{src}/copies/{copierId}',
     docPath: (r) => `beaches/${str(r, 'source_beach')}/copies/${str(r, 'copier')}`,
+    notes: 'wave 7 copyInfo counts this subcollection; beach doc copied_from denorm (explicit null) names the source beach',
   }),
   M({
     table: 'checkpoints',
@@ -238,6 +244,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'beach_events',
     target: 'beaches/{id}/events/{ts_id} + TTL 30d',
     docPath: (r) => `beaches/${str(r, 'beach_id')}/events/${logId(r)}`,
+    notes: 'shape commitment (wave 7 live): {fromAt, toAt, tides, sandMoved, lost, brought, checkpoint, createdAt}; applyCatchUp prunes createdAt past 30d, TTL is the backstop',
   }),
   M({
     table: 'inventory',
@@ -255,6 +262,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'unique_items',
     target: 'uniqueItems/{itemId} (authoritative ownership)',
     docPath: (r) => `uniqueItems/${str(r, 'item_id')}`,
+    notes: 'shape commitment (wave 7 guide): {ownerId, foundBy, foundAt}; ownerId explicit null when unowned or uniqueFinders (ownerId != null) misses owned docs lacking the field',
   }),
   M({
     table: 'pulls',
@@ -458,7 +466,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'inbox',
     target: 'users/{id}/inbox/{ts_id} + per-recipient sequence',
     docPath: (r) => `users/${str(r, 'user_id')}/inbox/${logId(r)}`,
-    notes: 'fold identity + numeric-compat sequence assigned at copy time (plan §3.3); legacy id kept as field',
+    notes: 'fold identity + numeric-compat sequence assigned at copy time (plan §3.3); legacy id kept as field; pushedAt explicit null when unpushed or push due/candidate queries miss the entry (wave 7)',
   }),
   M({
     table: 'push_subscriptions',
@@ -466,8 +474,14 @@ export const MAPPERS: TableMapper[] = [
     docPath: (r) => `pushSubscriptions/${sha256(str(r, 'endpoint'))}`,
     // endpoint is a device token on iOS/Android (push URL on web)
     secretColumns: ['endpoint', 'p256dh', 'auth'],
+    notes: 'shape commitment (wave 7 push): {userId, sessionHash, platform, endpoint, p256dh, auth, tz, createdAt, generation}; generation preserved verbatim (fresh subs start 0, rebind bumps) for generation-bound gone cleanup',
   }),
-  M({ table: 'push_state', target: 'users/{id}/private/pushState', docPath: (r) => `users/${str(r, 'user_id')}/private/pushState` }),
+  M({
+    table: 'push_state',
+    target: 'users/{id}/private/pushState',
+    docPath: (r) => `users/${str(r, 'user_id')}/private/pushState`,
+    notes: 'shape commitment (wave 7 push): {lastPushAt, claimId, claimedAt} explicit nulls; the push lock doc claim/recheck/block/setPrefs serialize on',
+  }),
   M({
     table: 'push_claims',
     target: 'users/{id}/pushClaims/{claimId}',

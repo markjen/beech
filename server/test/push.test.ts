@@ -85,7 +85,7 @@ describe('web push', () => {
       return new Response(null, { status });
     }) as unknown as typeof fetch;
     const send = makeSender({ web: { ...pair, subject: 'mailto:help@example.com' } }, fakeFetch);
-    const target: PushTarget = { id: '1', platform: 'web', endpoint: 'https://fcm.googleapis.com/fcm/send/abc', p256dh: ua.p256dh, auth: ua.auth };
+    const target: PushTarget = { id: '1', platform: 'web', endpoint: 'https://fcm.googleapis.com/fcm/send/abc', p256dh: ua.p256dh, auth: ua.auth , generation: 0 };
     const msg: PushMessage = pushMessage([{ kind: 'gift', name: 'Ben' }]);
     expect(await send(target, msg)).toBe('sent');
     const h = seen[0].init.headers as Record<string, string>;
@@ -112,7 +112,7 @@ describe('web push', () => {
       return new Response(null, { status: 201 });
     }) as unknown as typeof fetch;
     const web = makeSender({ web: { ...pair, subject: 'mailto:help@example.com' } }, counting);
-    const target: PushTarget = { id: '1', platform: 'web', endpoint: 'https://fcm.googleapis.com/fcm/send/abc', p256dh: 'AAAA', auth: ua.auth };
+    const target: PushTarget = { id: '1', platform: 'web', endpoint: 'https://fcm.googleapis.com/fcm/send/abc', p256dh: 'AAAA', auth: ua.auth , generation: 0 };
     expect(await web(target, msg)).toBe('failed');
     expect(fetches).toBe(0);
     // A thrown POST may have reached the provider: ambiguous.
@@ -122,7 +122,7 @@ describe('web push', () => {
     expect(await makeSender({ web: { ...pair, subject: 'mailto:help@example.com' } }, throwing)({ ...target, p256dh: ua.p256dh }, msg)).toBe('unknown');
     // FCM: the metadata-token fetch is pre-submit; its failure is failed,
     // while a thrown messages:send POST is unknown.
-    const android: PushTarget = { id: '2', platform: 'android', endpoint: 'tok:' + 'a'.repeat(40), p256dh: null, auth: null };
+    const android: PushTarget = { id: '2', platform: 'android', endpoint: 'tok:' + 'a'.repeat(40), p256dh: null, auth: null , generation: 0 };
     const noToken = (async (url: string) => {
       if (String(url).includes('metadata.google.internal')) throw new Error('no metadata server');
       throw new Error('must not be called');
