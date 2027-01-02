@@ -82,40 +82,53 @@ export function createPgStore(db: Db): BeechStore {
       // side taken in the meantime. Nested transact joins the ambient tx.
       linkNeighbors: async (ctx, { a, side, b }) => {
         const opposite = side === 'left' ? 'right' : 'left';
-        // 'already'/'taken' throw inside the tx (as fail(409) did) so it
-        // rolls back — returning after a unique violation would commit an
-        // aborted transaction — and map to outcomes outside.
-        const outcome = (o: 'already' | 'taken') => Object.assign(new Error(o), { outcome: o });
+        // 'already' throws inside the tx (as fail(409) did) and maps to
+        // its outcome outside; it writes nothing before the throw, so a
+        // composed ambient tx is left healthy. 'taken' is handled at the
+        // savepoint below.
+        const outcome = (o: 'already') => Object.assign(new Error(o), { outcome: o });
         try {
           return await db.withTransaction(async (tx) => {
-          for (const id of [a, b].sort()) await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [id], 'beaches.linkNeighbors');
-          const paired = await tx.query('SELECT 1 FROM neighbors WHERE beach_id = $1 AND neighbor_beach_id = $2', [a, b], 'beaches.linkNeighbors');
-          if (paired.length) throw outcome('already');
-          try {
+            for (const id of [a, b].sort()) await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [id], 'beaches.linkNeighbors');
+            const paired = await tx.query('SELECT 1 FROM neighbors WHERE beach_id = $1 AND neighbor_beach_id = $2', [a, b], 'beaches.linkNeighbors');
+            if (paired.length) throw outcome('already');
+            // Savepoint around the paired insert: a unique violation
+            // aborts the whole transaction in Postgres, so without it a
+            // 'taken' outcome swallowed under transact would leave the
+            // ambient tx poisoned (25P02 on the next query, or COMMIT
+            // silently rolling back the outer writes). Rolling back to
+            // the savepoint un-aborts it, so 'taken' returns as an
+            // outcome and outer writes survive; standalone, the tx then
+            // commits having written nothing.
+            await tx.query('SAVEPOINT beech_link_neighbors', [], 'beaches.linkNeighbors');
+            try {
+              await tx.query(
+                `WITH l1 AS (INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($1, $2, $3, $5) RETURNING 1),
+                      l2 AS (INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($3, $4, $1, $5) RETURNING 1)
+                 SELECT (SELECT COUNT(*) FROM l1) + (SELECT COUNT(*) FROM l2) AS n`,
+                [a, side, b, opposite, ctx.now],
+                'beaches.linkNeighbors',
+              );
+            } catch (e) {
+              if ((e as { code?: string }).code !== '23505') throw e;
+              await tx.query('ROLLBACK TO SAVEPOINT beech_link_neighbors', [], 'beaches.linkNeighbors');
+              await tx.query('RELEASE SAVEPOINT beech_link_neighbors', [], 'beaches.linkNeighbors');
+              return 'taken' as const;
+            }
+            await tx.query('RELEASE SAVEPOINT beech_link_neighbors', [], 'beaches.linkNeighbors');
+            // requests that can't happen any more: these two, and anyone else
+            // asking for the sides now taken
             await tx.query(
-              `WITH l1 AS (INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($1, $2, $3, $5) RETURNING 1),
-                    l2 AS (INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($3, $4, $1, $5) RETURNING 1)
-               SELECT (SELECT COUNT(*) FROM l1) + (SELECT COUNT(*) FROM l2) AS n`,
-              [a, side, b, opposite, ctx.now],
+              `DELETE FROM neighbor_requests
+                WHERE (from_beach = $1 AND (side = $2 OR to_beach = $3)) OR (from_beach = $3 AND (side = $4 OR to_beach = $1))
+                   OR (to_beach = $1 AND side = $4) OR (to_beach = $3 AND side = $2)`,
+              [a, side, b, opposite],
               'beaches.linkNeighbors',
             );
-          } catch (e) {
-            if ((e as { code?: string }).code === '23505') throw outcome('taken');
-            throw e;
-          }
-          // requests that can't happen any more: these two, and anyone else
-          // asking for the sides now taken
-          await tx.query(
-            `DELETE FROM neighbor_requests
-              WHERE (from_beach = $1 AND (side = $2 OR to_beach = $3)) OR (from_beach = $3 AND (side = $4 OR to_beach = $1))
-                 OR (to_beach = $1 AND side = $4) OR (to_beach = $3 AND side = $2)`,
-            [a, side, b, opposite],
-            'beaches.linkNeighbors',
-          );
-          return 'linked' as const;
+            return 'linked' as const;
           });
         } catch (e) {
-          const o = (e as { outcome?: 'already' | 'taken' }).outcome;
+          const o = (e as { outcome?: 'already' }).outcome;
           if (o) return o;
           throw e;
         }

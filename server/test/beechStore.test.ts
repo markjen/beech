@@ -289,6 +289,27 @@ describe('BeechStore wave 2 beaches/social (Postgres)', () => {
     expect(after).toEqual([]);
   });
 
+  it('linkNeighbors taken under transact returns the outcome and outer writes survive', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const a = await seedBeach(owner, 'LINK1A');
+    const b = await seedBeach(owner, 'LINK1B');
+    const d = await seedBeach(owner, 'LINK1D');
+    expect(await store.beaches.linkNeighbors(ctx, { a, side: 'left', b })).toBe('linked');
+    // b's right is taken by a. Composed under transact, the unique
+    // violation must not poison the ambient transaction: the outcome
+    // returns, a write before it and a write after it both commit.
+    const outcome = await store.transact(async (uow) => {
+      await uow.money.credit(ctx, { userId: owner, cents: 100, kind: 'pack', ref: 'before-taken' });
+      const o = await uow.beaches.linkNeighbors(ctx, { a: d, side: 'left', b });
+      await uow.money.credit(ctx, { userId: owner, cents: 50, kind: 'pack', ref: 'after-taken' });
+      return o;
+    });
+    expect(outcome).toBe('taken');
+    expect(await store.money.balance(ctx, { userId: owner })).toEqual({ creditCents: 150, debtCents: 0 });
+    expect(await db.query('SELECT 1 FROM neighbors WHERE beach_id = $1 OR neighbor_beach_id = $1', [d])).toEqual([]);
+  });
+
   it('vote toggle/count/myVote round-trip', async () => {
     const store = createPgStore(db);
     const user = await seedUser();

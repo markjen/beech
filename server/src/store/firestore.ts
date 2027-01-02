@@ -150,17 +150,31 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       },
       // Favorites newest-first (cap 200, as PG), beach docs batch-read in
       // favorite order; a favorite whose beach is gone is skipped (PG's
-      // JOIN drops it the same way).
+      // JOIN drops it the same way). PG applies LIMIT 200 after the JOIN,
+      // so page through favorites until 200 existing beaches are
+      // collected or favorites run out — capping the favorites read at
+      // 200 first would return fewer than PG when a gone beach sits in
+      // the newest 200.
       listFavorites: async (_ctx, { userId }) => {
         if (!userId || userId.includes('/')) return [];
-        const q = userRef(userId).collection('favorites').orderBy('createdAt', 'desc').limit(200);
-        const snap = ambientTx ? await ambientTx.get(q) : await q.get();
-        const refs = snap.docs.map((d) => db.collection('beaches').doc(d.id));
-        if (!refs.length) return [];
-        const docs = ambientTx ? await ambientTx.getAll(...refs) : await db.getAll(...refs);
-        return docs
-          .filter((d) => d.exists)
-          .map((d) => beachRow(d.id, d.data() as Record<string, unknown>));
+        const rows: NodeRow[] = [];
+        let q = userRef(userId).collection('favorites').orderBy('createdAt', 'desc').limit(200);
+        for (;;) {
+          const snap = ambientTx ? await ambientTx.get(q) : await q.get();
+          if (!snap.docs.length) break;
+          const refs = snap.docs.map((d) => db.collection('beaches').doc(d.id));
+          const docs = ambientTx ? await ambientTx.getAll(...refs) : await db.getAll(...refs);
+          for (const d of docs) {
+            if (d.exists && rows.length < 200) rows.push(beachRow(d.id, d.data() as Record<string, unknown>));
+          }
+          if (rows.length >= 200 || snap.docs.length < 200) break;
+          q = userRef(userId)
+            .collection('favorites')
+            .orderBy('createdAt', 'desc')
+            .startAfter(snap.docs[snap.docs.length - 1])
+            .limit(200);
+        }
+        return rows;
       },
     } as BeechStore['beaches'],
     economy: stubArea('economy') as unknown as BeechStore['economy'],
