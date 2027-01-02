@@ -26,6 +26,7 @@ rest of `npm test` in `server/`. No E2E, no rendering.
 | Shop orders and refunds | `ShopOrders.tla` | `shop.test.ts` | a payment granted twice, a refund that doesn't stick, a paid order left ungranted (app stores, Xsolla, Steam) |
 | Checkpoints | `Checkpoints.tla` | `checkpoints.test.ts` | more named checkpoints than the limit, the 16 MB store overfilled by two at once |
 | Sandcastle designs | `Sandcastles.tla` | `sandcastles.test.ts` | two devices saving at the limit, a design saved half-written |
+| Firestore transaction primitives | `FirestoreTx.tla`, `FirestoreSpend.tla` | — (migration plan §6; no server code yet) | a lost commit ack applying a request twice, a stale read overwriting a committed write, a retried callback repeating its side effect, two spends taking the last credit |
 
 ## How it fits together
 
