@@ -394,10 +394,15 @@ small:
    gift and store-purchase rows never fold, unique items untouched.
    Measured worst-case trade-in (20 lines × 50): 2,000 row writes
    unconsolidated → 40 as lots (`server/test/inventoryLots.test.ts`).
-2. **Royalty aggregation**: one royalty record per
-   (creator, submission, purchase) with unit count, not per unit; reversal
-   keyed by component (§5.2). History granularity changes — admin display
-   decision.
+2. **Royalty aggregation** (implemented, migration 57): one royalty record
+   per (creator, submission, purchase) with unit count, not per unit;
+   reversal keyed by component (§5.2) — per-unit rounding preserved in the
+   aggregate total, each unit's component is a deterministic function of
+   its stamped unit value, so partial trade-in/gift reversal timing and
+   amounts are unchanged. Historical per-unit rows are not folded (same
+   buyer/submission/time does not prove same purchase); they read as
+   units=1. History granularity is per purchase — one royalty row and one
+   ledger entry; sales_count still counts units.
 3. **Refund obligations**: aggregate by (beneficiary, component, source
    line) before applying (§5.2); saga overflow for the unbounded tail.
 4. **Merge/delete/system-message**: inherently unbounded — sagas (§5),

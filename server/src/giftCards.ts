@@ -150,9 +150,11 @@ export function formatCents(cents: number): string {
  *
  * Mergeable rows (no creator royalty) consolidate into an identical
  * inventory lot (inventoryLots.ts); the returned id is the lot's. Creator
- * rows stay one per unit and get royalty_ref stamped 'credit:<row id>' —
- * the ref trade-in reversal keys off — which also keeps them out of the
- * lot index. Creator rows return in grant order (ids ascend).
+ * rows carry the aggregated purchase's royalty ref (migration 57; the
+ * handler groups units of equal value into one row per ref), which keeps
+ * them out of the lot index; a creator row without a supplied ref falls
+ * back to the legacy per-row 'credit:<row id>' stamp. Creator rows return
+ * in grant order (ids ascend).
  */
 export async function claimCreditPurchase(
   db: Db,
@@ -166,6 +168,8 @@ export async function claimCreditPurchase(
     unitCents: number[];
     /** each row may consolidate into an identical lot (no creator royalty) */
     mergeable: boolean[];
+    /** aggregated royalty ref per creator row; null/absent = legacy stamp */
+    royaltyRefs?: (string | null)[];
     now: number;
   },
 ): Promise<{ id: string; item_id: string }[]> {
@@ -194,10 +198,10 @@ export async function claimCreditPurchase(
        -- with the caller's per-unit royalty pairing; unnest output order
        -- alone does not guarantee evaluation order.
        INSERT INTO inventory (id, user_id, item_id, quantity, source, acquired_at, purchase_id, unit_cents, royalty_ref)
-       SELECT g.id, $1, g.item, g.qty, 'shop', $3, NULL, g.unit, 'credit:' || g.id
-         FROM paid, (SELECT u.item, u.qty, u.unit, u.mergeable, nextval('inventory_id_seq') AS id
-                       FROM unnest($5::text[], $6::int[], $7::int[], $8::bool[])
-                         WITH ORDINALITY AS u(item, qty, unit, mergeable, ord)
+       SELECT g.id, $1, g.item, g.qty, 'shop', $3, NULL, g.unit, COALESCE(g.ref, 'credit:' || g.id)
+         FROM paid, (SELECT u.item, u.qty, u.unit, u.mergeable, u.ref, nextval('inventory_id_seq') AS id
+                       FROM unnest($5::text[], $6::int[], $7::int[], $8::bool[], $9::text[])
+                         WITH ORDINALITY AS u(item, qty, unit, mergeable, ref, ord)
                       ORDER BY u.ord
                       OFFSET 0) g
         WHERE NOT g.mergeable
@@ -206,7 +210,8 @@ export async function claimCreditPurchase(
      SELECT id, item_id FROM lots
      UNION ALL
      SELECT id, item_id FROM creator ORDER BY id`,
-    [args.userId, args.productId, args.now, args.finalCents, args.items, args.quantities, args.unitCents, args.mergeable],
+    [args.userId, args.productId, args.now, args.finalCents, args.items, args.quantities, args.unitCents, args.mergeable,
+     args.items.map((_, i) => args.royaltyRefs?.[i] ?? null)],
   );
   return rows.map((r) => ({ id: String(r.id), item_id: r.item_id }));
 }

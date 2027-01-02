@@ -1311,6 +1311,32 @@ const MIGRATIONS: string[] = [
       AND (source IN ('pull', 'reward', 'event')
            OR (source = 'shop' AND purchase_id IS NULL AND unit_cents IS NOT NULL));
   `,
+  // 57: royalty aggregation (docs/FIRESTORE_MIGRATION.md §3.4, #330). A
+  // credit-shop purchase writes ONE creator_royalties row per (creator,
+  // submission, purchase) with units + the exact sum of per-unit royalties,
+  // instead of one row per unit; inventory units share its
+  // 'credit-agg:<uuid>' royalty_ref, grouped by unit value. Reversal is
+  // component-keyed: reversed_units/reversed_cents advance per unit traded
+  // in (each unit's royalty is a deterministic function of its stamped
+  // unit_cents), refunded_at stamps when the last component reverses.
+  // Store royalties stay one unit per purchase; both unique keys
+  // (purchase_ref, store_purchase_id) are untouched. Historical per-unit
+  // rows are NOT folded: same buyer/submission/created_at does not prove
+  // same purchase, so backfill would be lossy — they read as units=1 and
+  // reverse in full exactly as before (dual-read, new shape forward).
+  // Refunded rows backfill reversed_* to full, which is lossless.
+  `
+  ALTER TABLE creator_royalties
+    ADD COLUMN units INTEGER NOT NULL DEFAULT 1,
+    ADD COLUMN reversed_units INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN reversed_cents INTEGER NOT NULL DEFAULT 0,
+    ADD CONSTRAINT creator_royalties_units_check CHECK (
+      units > 0 AND reversed_units >= 0 AND reversed_units <= units
+      AND reversed_cents >= 0 AND reversed_cents <= credit_cents);
+  UPDATE creator_royalties
+     SET reversed_units = units, reversed_cents = credit_cents
+   WHERE refunded_at IS NOT NULL;
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

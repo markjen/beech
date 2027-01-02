@@ -19,7 +19,8 @@ export const EXPECTED_CATALOG = {
   /** live application tables: all public tables except the two flagged below */
   liveTables: 59,
   foreignKeys: 89,
-  checkConstraints: 65,
+  /** 66th is creator_royalties_units_check, migration 57 — royalty aggregation, §3.4 */
+  checkConstraints: 66,
   uniqueConstraints: 18,
   /** unique indexes not backing a constraint (incl. partial unique indexes;
    *  the 7th is inventory_lot, migration 56 — lot uniqueness, §3.4) */

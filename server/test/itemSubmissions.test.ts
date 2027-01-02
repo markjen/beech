@@ -375,7 +375,7 @@ it('a gifted community item carries its royalty: trading the gift in takes it ba
   const id = await submit(creator.scoped);
   await approve(id, 'hammock', '250');
   await db.query('UPDATE users SET credit_cents = 1000 WHERE id = $1', [buyer.id]);
-  // two at once: each unit is its own row with its own royalty (25 bucks, 30% is 7.5: 8 each)
+  // two at once: one aggregated royalty, 2 units (25 bucks, 30% is 7.5: 8 each)
   const bought = await json('/store/buy', { basket: [{ product: 'item_hammock', quantity: 2 }], requestId: crypto.randomUUID() }, buyer.token);
   expect(bought.status, await bought.clone().text()).toBe(200);
   expect(await credit(creator.token)).toBe(160);
@@ -386,7 +386,7 @@ it('a gifted community item carries its royalty: trading the gift in takes it ba
   expect(traded.status, await traded.clone().text()).toBe(200);
   expect(await traded.json()).toMatchObject({ credited: 25 });
   expect(await credit(creator.token)).toBe(80);
-  // the buyer trades theirs in: the other royalty goes back
+  // the buyer trades theirs in: the other unit's component goes back
   expect((await json('/bag/trade-in', { item: 'hammock' }, buyer.token)).status).toBe(200);
   expect(await credit(creator.token)).toBe(0);
   expect(await db.query('SELECT id FROM creator_royalties WHERE submission_id = $1 AND refunded_at IS NULL', [id])).toHaveLength(0);

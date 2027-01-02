@@ -293,7 +293,7 @@ export const MAPPERS: TableMapper[] = [
       const sp = opt(r, 'store_purchase_id');
       return sp ? [{ path: `royaltyStorePurchases/${sp}`, owner: str(r, 'id') }] : [];
     },
-    notes: 'both unique keys preserved, incl. non-null store_purchase_id (plan §4.2)',
+    notes: 'both unique keys preserved, incl. non-null store_purchase_id (plan §4.2); aggregated rows carry units/reversed_units/reversed_cents, reversal component-keyed (migration 57)',
   }),
   M({
     table: 'creator_price_history',

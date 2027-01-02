@@ -59,7 +59,7 @@ import { SECTION_IDS, SECTION_ROWS, isSection } from './sections.js';
 import { BUCK, bucksToCents, centsToBucks, listBucks, roundToBuck, shareOut, tradeable, unitsOf } from './bucks.js';
 import { issueSubmissionSession, UUID_PATTERN } from './itemSubmissions.js';
 import { createMerch, type Merch } from './merch.js';
-import { awardCheckoutCreatorCredit, awardCreatorCredit, creatorOffer, creatorOffers, lockCreditUsers, nativeSalePrice, reverseCreatorCreditByRef, salePriceCents } from './creatorCredit.js';
+import { awardCheckoutCreatorCredit, awardCreatorCredit, creatorOffer, creatorOffers, lockCreditUsers, nativeSalePrice, reverseCreatorCreditByRef, reverseCreatorCreditUnits, royaltyCentsForUnit, salePriceCents } from './creatorCredit.js';
 import {
   claimCreditPurchase,
   hashGiftCode,
@@ -4178,13 +4178,29 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       const lineShares = shareOut(paid, priced.map((l) => l.cents * l.quantity));
       const units = perLine.flat();
       const values = perLine.flatMap((u, i) => shareOut(lineShares[i], u.map((item) => listBucks(item) ?? 1)));
-      const creatorItems = new Set(priced.filter((l) => l.offer).map((l) => l.product.grants[0].item));
-      const rows = new Map<string, { item: string; qty: number; unit: number; mergeable: boolean }>();
+      // One aggregated royalty per (creator, submission, purchase) — this
+      // basket — instead of one per unit (migration 57). Each unit's paid
+      // share is its stamped unit_cents, so a later trade-in reverses
+      // exactly that unit's royalty component. Units group into inventory
+      // rows by (item, unit value, royalty ref); other units consolidate
+      // into an identical inventory lot (inventoryLots.ts).
+      const unitOffers = perLine.flatMap((u, i) => u.map(() => priced[i].offer));
+      const royalties = new Map<string, { offer: NonNullable<(typeof priced)[number]['offer']>; ref: string; paidEach: number[] }>();
+      const unitRefs = units.map((item, i) => {
+        const offer = unitOffers[i];
+        if (!offer) return null;
+        let g = royalties.get(offer.id);
+        if (!g) {
+          g = { offer, ref: `credit-agg:${crypto.randomUUID()}`, paidEach: [] };
+          royalties.set(offer.id, g);
+        }
+        g.paidEach.push(values[i]);
+        return g.ref;
+      });
+      const rows = new Map<string, { item: string; qty: number; unit: number; mergeable: boolean; royaltyRef: string | null }>();
       units.forEach((item, i) => {
-        // a community item's units each get their own row: each carries its own royalty;
-        // other units consolidate into an identical inventory lot (inventoryLots.ts)
-        const key = creatorItems.has(item) ? `${item}|#${i}` : `${item}|${values[i]}`;
-        const r = rows.get(key) ?? { item, qty: 0, unit: values[i], mergeable: !creatorItems.has(item) };
+        const key = unitRefs[i] ? `${item}|${values[i]}|${unitRefs[i]}` : `${item}|${values[i]}`;
+        const r = rows.get(key) ?? { item, qty: 0, unit: values[i], mergeable: !unitRefs[i], royaltyRef: unitRefs[i] };
         r.qty++;
         rows.set(key, r);
       });
@@ -4197,18 +4213,21 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         quantities: grant.map((g) => g.qty),
         unitCents: grant.map((g) => g.unit),
         mergeable: grant.map((g) => g.mergeable),
+        royaltyRefs: grant.map((g) => g.royaltyRef),
         now,
       });
       if (!granted.length) fail(409, 'that did not go through: try again');
-      // a community item's creator earns 30% of what its units were paid
-      for (const l of priced) {
-        if (!l.offer) continue;
-        const item = l.product.grants[0].item;
-        const paidEach = units.map((u, i) => (u === item ? values[i] : -1)).filter((v) => v >= 0);
-        const own = granted.filter((r) => r.item_id === item);
-        for (let k = 0; k < own.length; k++) {
-          await awardCreatorCredit(tx, { offer: l.offer, buyer: me, purchaseRef: `credit:${own[k].id}`, paidCents: paidEach[k] ?? 0, now });
-        }
+      // a community item's creator earns 30% of what its units were paid,
+      // rounded per unit as before and summed into the one royalty row
+      for (const g of royalties.values()) {
+        const paidUnits = g.paidEach.filter((v) => v > 0);
+        if (!paidUnits.length) continue;
+        await awardCreatorCredit(tx, {
+          offer: g.offer, buyer: me, purchaseRef: g.ref, now,
+          paidCents: paidUnits.reduce((t, v) => t + v, 0),
+          units: paidUnits.length,
+          creditCents: paidUnits.reduce((t, v) => t + royaltyCentsForUnit(v), 0),
+        });
       }
       if (requestId) await tx.query(
         'UPDATE credit_shop_orders SET paid_cents = $3, discount_cents = 0 WHERE user_id = $1 AND request_id = $2',
@@ -4356,8 +4375,15 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
           await tx.query('INSERT INTO trade_ins (user_id, inventory_id, item_id, quantity, value_cents, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [
             me, r.id, item, take, unit * take, now,
           ]);
-          // a community item's creator gives back the credit it earned
-          if (take === Number(r.quantity)) await reverseCreatorCreditByRef(tx, r.royalty_ref, now);
+          // a community item's creator gives back the credit it earned:
+          // aggregated royalties reverse per unit taken (exact component,
+          // same timing as per-unit rows); legacy/store refs reverse in
+          // full only when the row is exhausted, as before
+          if (r.royalty_ref.startsWith('credit-agg:')) {
+            if (r.unit_cents !== null && Number(r.unit_cents) > 0) {
+              await reverseCreatorCreditUnits(tx, r.royalty_ref, take, take * royaltyCentsForUnit(Number(r.unit_cents)), now);
+            }
+          } else if (take === Number(r.quantity)) await reverseCreatorCreditByRef(tx, r.royalty_ref, now);
           cents += unit * take;
           left -= take;
         }

@@ -83,16 +83,21 @@ Existing balances round up to the next whole buck in the migration.
   goes back.
 - **Gifts** carry the unit's value (`unit_cents`) to the recipient, and the
   creator royalty it earned (`inventory.royalty_ref`, migration 32), so a
-  traded-in gift takes back the right royalty. A community item's units each
-  get their own bag row (and royalty) when bought, so one can be gifted or
-  traded in alone.
+  traded-in gift takes back the right royalty. A community item purchase
+  writes one aggregated royalty row (units + exact sum of per-unit
+  royalties, migration 57) and its units group into bag rows by unit value
+  under that royalty's ref, so one can still be gifted or traded in alone:
+  trading a unit reverses exactly its component. Creator/admin history
+  granularity is therefore per purchase, not per unit — one royalty row and
+  one ledger entry per purchase (sales_count still counts units).
 - `inventory.unit_cents` NULL means "its list value" (everything granted for
   free, and everything from before this change).
 - Bag rows are **lots** (migration 56): grants identical in item, source,
   expiry, purchase, unit value, and royalty ref consolidate into one row
   whose quantity sums (`server/src/inventoryLots.ts`), so a trade-in writes
-  per lot, not per unit. Creator units, gifts, and store-purchase rows keep
-  their own rows — their royalty/refund provenance is per row.
+  per lot, not per unit. Creator units group by (unit value, aggregated
+  royalty ref) within a purchase; gifts and store-purchase rows keep their
+  own rows — their royalty/refund provenance is per row.
 
 ## Old app versions
 
