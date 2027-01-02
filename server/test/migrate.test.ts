@@ -18,9 +18,11 @@ import {
   assertExpectedCatalog,
   assertStagingTarget,
   assertSweepAllowed,
+  bulkWriterShouldRetry,
   canonicalDoc,
   docHash,
   dryRun,
+  isApplierPath,
   migrateCopy,
   parseMigrateCliArgs,
   readCatalog,
@@ -464,7 +466,7 @@ describe('independent verifier (plan §8.3)', () => {
 });
 
 describe('write path rehearsal (plan §8.1/§8.3)', () => {
-  it('streaming copy to the fake verifies complete, re-runs idempotently, and redacts', async () => {
+  it('streaming copy to the fake verifies (partial §8.3), re-runs idempotently, and redacts', async () => {
     const owner = await seedUser('Rehearsal Owner', 300, 50);
     const guest = await seedUser('Rehearsal Guest', 0, 0);
     const beachId = randomUUID();
@@ -537,6 +539,53 @@ describe('write path rehearsal (plan §8.1/§8.3)', () => {
       [NOW],
     );
 
+    // Runtime-shape fixtures (PR #374 re-review): comment, submissions
+    // with/without preview, steam orders, purchase + royalty parties.
+    const commentId = randomUUID();
+    await db.query(
+      'INSERT INTO item_comments (id, item_id, user_id, body, created_at) VALUES ($1, $2, $3, $4, $5)',
+      [commentId, 'rehearsal-item', guest.id, 'nice beach', NOW],
+    );
+    const submissionWithPreview = randomUUID();
+    const submissionNoPreview = randomUUID();
+    const insertSubmission = async (id: string, slug: string, preview: Buffer | null) => {
+      await db.query(
+        `INSERT INTO item_submissions
+           (id, submitter_user_id, submitter_beach_code, name, slug, behavior, size_min, size_max,
+            proposed_price_cents, proposed_frequency,
+            asset_format, asset_filename, asset_mime, asset_bytes, asset_size,
+            preview_mime, preview_bytes, terms_accepted, terms_version, terms_accepted_at,
+            created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'fixed', 1, 2, 100, 'common',
+                 'beech-json', 'a.json', 'application/json',
+                 $6, 3, $7, $8, true, 'v1', $9, $9, $9)`,
+        [id, owner.id, owner.code, slug, slug, Buffer.from([1, 2, 3]),
+         preview ? 'image/png' : null, preview, NOW],
+      );
+    };
+    await insertSubmission(submissionWithPreview, 'rehearsal-preview', Buffer.from([7, 7]));
+    await insertSubmission(submissionNoPreview, 'rehearsal-no-preview', null);
+    await db.query(
+      `INSERT INTO steam_orders (order_id, user_id, steam_id, product_id, amount_cents, trans_id, created_at)
+       VALUES (41001, $1, 'steam-1', 'pack', 500, 'trans-rehearsal-1', $2),
+              (41002, $1, 'steam-1', 'pack', 500, NULL, $2)
+       ON CONFLICT (order_id) DO NOTHING`,
+      [owner.id, NOW],
+    );
+    const purchaseRows = await db.query<{ id: number }>(
+      `INSERT INTO purchases (user_id, store, transaction_id, product_id, environment, purchased_at, granted_at)
+       VALUES ($1, 'apple', $2, 'pack', 'prod', $3, $3) RETURNING id`,
+      [guest.id, `txn-rehearsal-${randomUUID()}`, NOW],
+    );
+    await db.query(
+      `INSERT INTO creator_royalties
+         (submission_id, creator_user_id, buyer_user_id, product_id, purchase_ref, store_purchase_id,
+          sale_price_cents, credit_cents, created_at)
+       VALUES ($1, $2, $3, 'pack', $4, $5, 500, 150, $6)`,
+      [submissionWithPreview, owner.id, guest.id, `ref-rehearsal-${randomUUID()}`,
+       purchaseRows[0].id, NOW],
+    );
+
     const target = new MemoryMigrationTarget();
     // pageSize 2 forces keyset streaming across many pages/batches.
     const first = await migrateCopy(db, target, {
@@ -590,8 +639,18 @@ describe('write path rehearsal (plan §8.1/§8.3)', () => {
     expect(target.docs.get('systemMessages/2023-11-14')).toMatchObject({
       state: 'done', cursorUserId: owner.id, recipients: 2,
     });
+    // Comment runtime shape: commentId, not just id.
+    const commentPath = `items/rehearsal-item/comments/${String(NOW).padStart(15, '0')}_${commentId}`;
+    expect(target.docs.get(commentPath)).toMatchObject({
+      commentId, userId: guest.id, body: 'nice beach', createdAt: NOW,
+    });
+    // Submission hasPreview mirrors preview_bytes presence.
+    expect(target.docs.get(`itemSubmissions/${submissionWithPreview}`)!.hasPreview).toBe(true);
+    expect(target.docs.get(`itemSubmissions/${submissionNoPreview}`)!.hasPreview).toBe(false);
+    // Steam sequence seeded past the largest migrated order_id.
+    expect(target.docs.get('meta/steamOrderSeq')).toEqual({ next: 41003 });
 
-    // Complete independent verifier passes on the copied target.
+    // Independent verifier (partial §8.3 — see verify.ts header) passes.
     const report = await verifyMigration(db, await target.scan());
     expect(report.mismatches).toEqual([]);
     expect(report.ok).toBe(true);
@@ -628,6 +687,9 @@ describe('write path rehearsal (plan §8.1/§8.3)', () => {
     drifted.get(`beachCodes/${beachCode}`)!.beachId = guest.id;
     drifted.set('users/ghost/inventory/1', { itemId: 'shell', quantity: 1 });
     drifted.get(`users/${guest.id}/starFirst/${beachId}`)!.active = false;
+    delete drifted.get(commentPath)!.commentId;
+    drifted.get(`itemSubmissions/${submissionWithPreview}`)!.hasPreview = false;
+    drifted.get('meta/steamOrderSeq')!.next = 1;
     const driftReport = await verifyMigration(db, drifted);
     expect(driftReport.ok).toBe(false);
     const kinds = new Set(driftReport.mismatches.map((m) => m.kind));
@@ -635,6 +697,13 @@ describe('write path rehearsal (plan §8.1/§8.3)', () => {
     expect(kinds.has('sentinel-owner')).toBe(true);
     expect(kinds.has('collection-count')).toBe(true);
     expect(kinds.has('orphan-reference')).toBe(true);
+    expect(kinds.has('runtime-shape')).toBe(true);
+    const shapeSubjects = driftReport.mismatches
+      .filter((m) => m.kind === 'runtime-shape')
+      .map((m) => m.subject);
+    expect(shapeSubjects).toContain(commentPath);
+    expect(shapeSubjects).toContain(`itemSubmissions/${submissionWithPreview}`);
+    expect(shapeSubjects).toContain('meta/steamOrderSeq');
   });
 
   it('run fencing: a running run refuses another token; wipe-first restarts clean', async () => {
@@ -753,6 +822,128 @@ describe('review nits: preflight, fencing claim, validation, shapes', () => {
     }
     expect(new Set(subs).size).toBe(subs.length);
     expect(subs).toEqual([...subs].sort());
+  });
+});
+
+describe('PR #374 re-review blockers', () => {
+  it('catalog/table validation runs before claim/wipe: typo + --wipe-first leaves target untouched', async () => {
+    const target = new MemoryMigrationTarget();
+    await target.set([
+      { path: '_migration/meta', data: { runId: 'prev', fencingTokenHash: 'a'.repeat(64), state: 'done' } },
+      { path: 'users/keep-me', data: { creditCents: 7 } },
+    ]);
+    await expect(
+      migrateCopy(db, target, {
+        runId: 'r-typo', fencingToken: 'tok', tables: ['usres'], wipeFirst: true,
+      }),
+    ).rejects.toThrow(/unknown table/);
+    expect(target.docs.get('users/keep-me')).toEqual({ creditCents: 7 });
+    expect(target.docs.get('_migration/meta')).toMatchObject({ runId: 'prev', state: 'done' });
+    // Schema validation is in the same pre-claim pass.
+    await expect(
+      migrateCopy(db, target, {
+        runId: 'r-schema', fencingToken: 'tok', schema: 'no_such_schema', wipeFirst: true,
+      }),
+    ).rejects.toThrow(/schema mismatch/);
+    expect(target.docs.get('users/keep-me')).toEqual({ creditCents: 7 });
+    expect(target.docs.get('_migration/meta')).toMatchObject({ runId: 'prev', state: 'done' });
+  });
+
+  it('applier docs survive full-run sweep and wipe; standalone verify does not flag them', async () => {
+    const target = new MemoryMigrationTarget();
+    await target.set([
+      { path: 'shadowMeta/stream', data: { appliedSeq: 900001, state: 'running' } },
+      { path: 'shadowReceipts/000000900001', data: { seq: 900001, digest: 'e' } },
+      { path: 'beaches/stale-sweep-me', data: { name: 'stale' } },
+    ]);
+    await migrateCopy(db, target, { runId: 'r-applier', fencingToken: 'tok-applier' });
+    // Sweep removed the stale copy doc, never the applier's.
+    expect(target.docs.has('beaches/stale-sweep-me')).toBe(false);
+    expect(target.docs.get('shadowMeta/stream')).toEqual({ appliedSeq: 900001, state: 'running' });
+    expect(target.docs.get('shadowReceipts/000000900001')).toEqual({ seq: 900001, digest: 'e' });
+    expect(target.docs.get('meta/steamOrderSeq')).toEqual({ next: 41003 });
+    // Standalone verify: applier collections are not count mismatches.
+    const report = await verifyMigration(db, await target.scan());
+    expect(report.mismatches).toEqual([]);
+    expect(report.ok).toBe(true);
+    // Wipe-first restarts the copy, not the applier.
+    await target.set([{ path: 'beaches/stale-wipe-me', data: {} }]);
+    await migrateCopy(db, target, {
+      runId: 'r-applier-wipe', fencingToken: 'tok-applier-2', tables: ['users'], wipeFirst: true,
+    });
+    expect(target.docs.has('beaches/stale-wipe-me')).toBe(false);
+    expect(target.docs.get('shadowMeta/stream')).toEqual({ appliedSeq: 900001, state: 'running' });
+    expect(target.docs.get('shadowReceipts/000000900001')).toEqual({ seq: 900001, digest: 'e' });
+    expect(target.docs.get('meta/steamOrderSeq')).toEqual({ next: 41003 });
+  });
+
+  it('orphan scan covers purchases/royalties/submissions; referencesChecked counts each ref once', async () => {
+    const base: TargetDocs = new Map([
+      ['users/creator-1', { creditCents: 0 }],
+      ['itemSubmissions/sub-1', { submitterUserId: 'ghost-submitter' }],
+      ['purchases/apple_txn', { userId: 'ghost-buyer' }],
+      ['creatorRoyalties/roy-1', {
+        creatorUserId: 'ghost-creator', buyerUserId: null, submissionId: 'ghost-submission',
+      }],
+      ['meta/steamOrderSeq', { next: 99999999 }],
+    ]);
+    const report = await verifyMigration(db, base);
+    const orphanSubjects = report.mismatches
+      .filter((m) => m.kind === 'orphan-reference')
+      .map((m) => m.subject);
+    expect(orphanSubjects).toContain('itemSubmissions/sub-1');
+    expect(orphanSubjects).toContain('purchases/apple_txn');
+    // Royalty: creator + submission refs both flagged (buyer null skipped).
+    expect(orphanSubjects.filter((x) => x === 'creatorRoyalties/roy-1')).toHaveLength(2);
+    // One added orphan reference increments referencesChecked by exactly
+    // one (orphan() used to double-increment).
+    const withOrphan: TargetDocs = new Map(base);
+    withOrphan.set('users/ghost/inventory/1', { itemId: 'shell', quantity: 1 });
+    const report2 = await verifyMigration(db, withOrphan);
+    expect(report2.referencesChecked - report.referencesChecked).toBe(1);
+  });
+
+  it('transform shapes: comment commentId, submission hasPreview', () => {
+    const comment = rowToDocs(
+      MAPPER_BY_TABLE.get('item_comments')!,
+      { id: 'c-1', item_id: 'item-1', user_id: 'u1', body: 'hi', created_at: NOW },
+      {},
+    );
+    expect(comment[0].data).toMatchObject({ commentId: 'c-1', userId: 'u1', body: 'hi', createdAt: NOW });
+    const withPreview = rowToDocs(
+      MAPPER_BY_TABLE.get('item_submissions')!,
+      { id: 's-1', preview_bytes: Buffer.from([1]) },
+      {},
+    );
+    expect(withPreview[0].data.hasPreview).toBe(true);
+    const without = rowToDocs(
+      MAPPER_BY_TABLE.get('item_submissions')!,
+      { id: 's-2', preview_bytes: null },
+      {},
+    );
+    expect(without[0].data.hasPreview).toBe(false);
+  });
+
+  it('canonicalDoc hashes object-valued secrets by content, not "[object Object]"', () => {
+    const mapper = MAPPER_BY_TABLE.get('push_claims')!;
+    const a = { id: 'c1', user_id: 'u1', targets: { a: 'endpoint-secret-1', b: 'x' } };
+    const reordered = { id: 'c1', user_id: 'u1', targets: { b: 'x', a: 'endpoint-secret-1' } };
+    const changed = { id: 'c1', user_id: 'u1', targets: { a: 'endpoint-secret-2', b: 'x' } };
+    expect(docHash(mapper, a)).toBe(docHash(mapper, reordered));
+    expect(docHash(mapper, a)).not.toBe(docHash(mapper, changed));
+    expect(JSON.stringify(canonicalDoc(mapper, a))).not.toContain('endpoint-secret-1');
+  });
+
+  it('BulkWriter retry decision and applier-path exemption', () => {
+    expect(bulkWriterShouldRetry(14)).toBe(true); // UNAVAILABLE
+    expect(bulkWriterShouldRetry(10)).toBe(true); // ABORTED
+    expect(bulkWriterShouldRetry(7)).toBe(false); // PERMISSION_DENIED
+    expect(bulkWriterShouldRetry(undefined)).toBe(false);
+    expect(isApplierPath('shadowMeta/stream')).toBe(true);
+    expect(isApplierPath('shadowReceipts/000000000001')).toBe(true);
+    expect(isApplierPath('meta/steamOrderSeq')).toBe(true);
+    expect(isApplierPath('users/abc')).toBe(false);
+    expect(isApplierPath('shadowMeta/other')).toBe(false);
   });
 });
 

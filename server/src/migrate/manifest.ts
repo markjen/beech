@@ -169,6 +169,12 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
       hashRollup: sha256(hashes.join('\n')),
     });
   }
+  if (selected.some((t) => t.name === 'steam_orders')) {
+    // Derived-pass doc the write path seeds (meta/steamOrderSeq);
+    // planned here so the dry-run manifest matches the write plan.
+    claimPath('meta/steamOrderSeq', 'steam_orders derived');
+    collections['meta'] = (collections['meta'] ?? 0) + 1;
+  }
   if (collisions.length > 0) {
     throw new Error(
       `planned doc path collisions (${collisions.length}); refusing to emit manifest:\n  ` +

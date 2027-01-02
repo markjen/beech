@@ -20,16 +20,29 @@
 // - Orphan scan is a named SUBSET of FK-turned-references (parent
 //   subcollections, beach owner, favorites/starFirst/blocks/inbox refs,
 //   identities/sessions/link-code userId, notes/gifts/referrals/tradeIns
-//   parties, merch order user, code sentinel owners) — not every FK in
-//   the catalog; collection counts + sentinel owners cover the rest
-//   only in aggregate. Do not read it as full referential proof.
+//   parties, merch order user, purchases/royalties/submissions parties,
+//   code sentinel owners) — not every FK in the catalog; collection
+//   counts + sentinel owners cover the rest only in aggregate. Do not
+//   read it as full referential proof.
 //
-// Coverage (complete §8.3 for the copy): per-account money components,
-// promo lifetime vs surviving uses (by identity), all 15 Appendix B
-// sentinel collections by owner, per-top-level-collection doc counts vs
-// source row/sentinel/subdoc counts, derived counters (beachCount,
-// inboxSeq, unreadInboxCount, bagTotals, petBagNextId, beach stars /
-// eligibility / rating denorms, submission sales counters), FK-turned-reference orphan scan (subset, below), and blob count/bytes/sha256 vs source BYTEA.
+// Coverage (PARTIAL §8.3 — a green report is NOT a §8.3 pass):
+// per-account money components, promo lifetime vs surviving uses (by
+// identity), all 15 Appendix B sentinel collections by owner,
+// per-top-level-collection doc counts vs source row/sentinel/subdoc
+// counts, derived counters (beachCount, inboxSeq, unreadInboxCount,
+// bagTotals, petBagNextId, beach stars / eligibility / rating denorms,
+// submission sales counters), named runtime-shape fields (commentId,
+// hasPreview, steamOrderSeq seed), FK-turned-reference orphan scan
+// (subset, above), and blob count/bytes/sha256 vs source BYTEA.
+// NOT yet checked (BACKLOG follow-up): the §8.3 canonical per-doc
+// hash -> per-collection rollup / field-level comparison against
+// target docs (field corruption or a wrong field name outside the
+// enumerated checks passes), per-doc blob attachment (the blob check
+// is a sha256:bytes multiset, so a blob reference on the wrong doc
+// passes), and FK references outside the orphan subset. Applier-owned
+// collections (shadowMeta, shadowReceipts, meta) are excluded from
+// count reconciliation: the migrator never copies over them, and
+// their contents are the applier's/runtime's to verify.
 // The redacted report artifact carries counts by mismatch kind and hashed
 // sample subjects only — no row values, no secrets.
 import { createHash } from 'node:crypto';
@@ -54,6 +67,7 @@ export interface Mismatch {
     | 'collection-count'
     | 'counter'
     | 'orphan-reference'
+    | 'runtime-shape'
     | 'blob-missing'
     | 'blob-extra';
   /** doc path or account/code subject; internal report, handle as prod data */
@@ -630,9 +644,11 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
   }
 
   const submissions = await db.query<{
-    id: string; sales_count: number; total_credit_earned_cents: number;
+    id: string; sales_count: number; total_credit_earned_cents: number; has_preview: boolean;
   }>(
-    'SELECT id, sales_count, total_credit_earned_cents FROM item_submissions ORDER BY id',
+    `SELECT id, sales_count, total_credit_earned_cents,
+            (preview_bytes IS NOT NULL) AS has_preview
+       FROM item_submissions ORDER BY id`,
     [],
     'migrate.verify',
   );
@@ -646,6 +662,57 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
       Number(s.total_credit_earned_cents),
       num(doc.totalCreditEarnedCents),
     );
+    // Runtime shape: reader does Boolean(d.hasPreview); absent reads as
+    // preview-less even when preview bytes migrated.
+    checked++;
+    if (Boolean(doc.hasPreview) !== Boolean(s.has_preview)) {
+      sink.push({
+        kind: 'runtime-shape',
+        subject: `itemSubmissions/${s.id}`,
+        detail: `hasPreview: source preview_bytes ${s.has_preview ? 'present' : 'absent'} != target ${String(doc.hasPreview)}`,
+      });
+    }
+  }
+
+  // Runtime shape: comment docs must carry commentId (list orderBy +
+  // delete where-clause key on it; a doc with only `id` is invisible).
+  const comments = await db.query<{ id: string; item_id: string; created_at: number }>(
+    'SELECT id, item_id, created_at FROM item_comments ORDER BY id',
+    [],
+    'migrate.verify',
+  );
+  for (const c of comments) {
+    const path = `items/${c.item_id}/comments/${String(Number(c.created_at)).padStart(15, '0')}_${c.id}`;
+    const doc = target.get(path);
+    checked++;
+    if (!doc || String(doc.commentId ?? '') !== String(c.id)) {
+      sink.push({
+        kind: 'runtime-shape',
+        subject: path,
+        detail: `commentId: source ${c.id} != target ${doc ? String(doc.commentId) : 'missing doc'}`,
+      });
+    }
+  }
+
+  // Runtime shape: meta/steamOrderSeq must be seeded past the largest
+  // migrated order_id (firestorePayments header), else the first
+  // post-migration createSteamOrder collides. next may legitimately be
+  // higher on a live target that minted orders since the copy.
+  const steamMax = num(
+    (await db.query<{ n: number }>(
+      'SELECT coalesce(max(order_id), 0)::bigint AS n FROM steam_orders',
+      [],
+      'migrate.verify',
+    ))[0].n,
+  );
+  checked++;
+  const seqDoc = target.get('meta/steamOrderSeq');
+  if (!seqDoc || num(seqDoc.next) <= steamMax) {
+    sink.push({
+      kind: 'runtime-shape',
+      subject: 'meta/steamOrderSeq',
+      detail: `next must exceed largest migrated order_id ${steamMax}, target ${seqDoc ? num(seqDoc.next) : 'missing'}`,
+    });
   }
   return checked;
 }
@@ -654,13 +721,17 @@ function verifyOrphans(target: TargetDocs, sink: MismatchSink): number {
   let checked = 0;
   const userIds = new Set<string>();
   const beachIds = new Set<string>();
+  const submissionIds = new Set<string>();
   for (const path of target.keys()) {
     const parts = path.split('/');
     if (parts[0] === 'users' && parts.length === 2) userIds.add(parts[1]);
     if (parts[0] === 'beaches' && parts.length === 2) beachIds.add(parts[1]);
+    if (parts[0] === 'itemSubmissions' && parts.length === 2) submissionIds.add(parts[1]);
   }
+  // Call sites increment `checked` once per reference examined; orphan()
+  // must not increment again (it did, inflating referencesChecked by
+  // the number of orphans found).
   const orphan = (path: string, ref: string) => {
-    checked++;
     sink.push({ kind: 'orphan-reference', subject: path, detail: `reference ${ref} does not resolve` });
   };
   for (const [path, data] of target) {
@@ -718,12 +789,21 @@ function verifyOrphans(target: TargetDocs, sink: MismatchSink): number {
       gifts: ['fromId', 'toId'],
       referrals: ['inviterId', 'inviteeId'],
       tradeIns: ['userId'],
+      purchases: ['userId'],
+      creatorRoyalties: ['creatorUserId', 'buyerUserId'],
+      itemSubmissions: ['submitterUserId'],
     };
     for (const field of userRefFields[parts[0]] ?? []) {
       const v = data[field];
       if (v !== null && v !== undefined) {
         checked++;
         if (!userIds.has(String(v))) orphan(path, `users/${String(v)} (${field})`);
+      }
+    }
+    if (parts[0] === 'creatorRoyalties' && parts.length === 2 && data.submissionId) {
+      checked++;
+      if (!submissionIds.has(String(data.submissionId))) {
+        orphan(path, `itemSubmissions/${String(data.submissionId)} (submissionId)`);
       }
     }
     if (parts[0] === 'notes' && data.beachId) {
@@ -781,6 +861,9 @@ async function verifyBlobs(db: Db, target: TargetDocs, sink: MismatchSink): Prom
   };
   for (const [path, data] of target) {
     if (path.startsWith('_migration')) continue;
+    // Applier/runtime-owned docs are not copy output (see counts).
+    const top = path.split('/')[0];
+    if (top === 'shadowMeta' || top === 'shadowReceipts' || top === 'meta') continue;
     // A sand subdoc is one blob; its blobSha256/bytes are top-level.
     collect(data);
   }
@@ -809,7 +892,7 @@ async function verifyBlobs(db: Db, target: TargetDocs, sink: MismatchSink): Prom
   return checked;
 }
 
-/** Full §8.3 reconciliation of a copied target against its source. */
+/** Partial-§8.3 reconciliation of a copied target against its source (see header for what is NOT checked). */
 export async function verifyMigration(db: Db, target: TargetDocs): Promise<VerifyReport> {
   const sink = new MismatchSink();
   const money = await verifyMoney(db, target, sink);
@@ -820,6 +903,11 @@ export async function verifyMigration(db: Db, target: TargetDocs): Promise<Verif
   for (const path of target.keys()) {
     if (path.startsWith('_migration/') || path.startsWith('_migration_runs/')) continue;
     const top = path.split('/')[0];
+    // Applier/runtime-owned collections are not copy output: shadow
+    // progress/receipts and meta counters (steamOrderSeq is shape-
+    // checked in verifyCounters) must not flag as count mismatches on
+    // a target the shadow applier has already written into.
+    if (top === 'shadowMeta' || top === 'shadowReceipts' || top === 'meta') continue;
     actualCounts.set(top, (actualCounts.get(top) ?? 0) + 1);
   }
   const collections = new Set([...expectedCounts.keys(), ...actualCounts.keys()]);

@@ -125,6 +125,30 @@ export class MemoryMigrationTarget implements MigrationTarget {
 }
 
 /**
+ * gRPC status codes BulkWriter retries by default. onWriteError's
+ * return value is the retry decision: returning false DISABLES
+ * BulkWriter's retry of retryable errors (it does not mean "already
+ * retried"), so the handler below returns true exactly for these
+ * codes and records the error only when it gives up. A fresh
+ * BulkWriter per batch is deliberate: each batch is a fencing
+ * checkpoint (assertStillOwner between batches), at the cost of
+ * re-ramping BulkWriter's rate limiter per batch.
+ */
+export const BULK_WRITER_RETRYABLE_CODES: ReadonlySet<number> = new Set([
+  1, // CANCELLED
+  2, // UNKNOWN
+  4, // DEADLINE_EXCEEDED
+  8, // RESOURCE_EXHAUSTED
+  10, // ABORTED
+  13, // INTERNAL
+  14, // UNAVAILABLE
+]);
+
+export function bulkWriterShouldRetry(code: number | undefined): boolean {
+  return code !== undefined && BULK_WRITER_RETRYABLE_CODES.has(code);
+}
+
+/**
  * Real Firestore target. Construction is the guard: there is no way to
  * build one for a non-allowlisted project. Writes go through BulkWriter;
  * a per-doc failure surfaces as a rejected close() with the first error,
@@ -161,8 +185,9 @@ export class FirestoreMigrationTarget implements MigrationTarget {
     const writer = this.db.bulkWriter();
     const errors: Error[] = [];
     writer.onWriteError((err) => {
+      if (bulkWriterShouldRetry(err.code)) return true; // BulkWriter retries retryable errors
       errors.push(err);
-      return false; // do not retry here; BulkWriter already retried transiently
+      return false;
     });
     for (const { path, data } of docs) {
       // BulkWriter.set returns a promise per doc; failures also arrive via
@@ -181,6 +206,7 @@ export class FirestoreMigrationTarget implements MigrationTarget {
     const writer = this.db.bulkWriter();
     const errors: Error[] = [];
     writer.onWriteError((err) => {
+      if (bulkWriterShouldRetry(err.code)) return true;
       errors.push(err);
       return false;
     });

@@ -20,6 +20,14 @@
 // token is generated per invocation and never printed (only its hash
 // lands in the manifest/target meta).
 //
+// --write warnings (also printed at runtime): post-copy verification
+// runs OUTSIDE the copy's REPEATABLE READ snapshot, so against a live
+// source it can report drift that is really source movement — verify
+// against the pinned snapshot. And a production snapshot copies live
+// credentials (Apple refresh tokens, push endpoints/keys, edit-session
+// tokens) into the staging database: within the plan's D13 boundary,
+// but the staging target must be handled as credential-bearing.
+//
 // Usage:
 //   npm run build
 //   node scripts/migrate-to-firestore.mjs --dry-run
@@ -74,6 +82,16 @@ try {
   } else {
     const target = await FirestoreMigrationTarget.open(args.project, args.database);
     if (args.mode === 'write') {
+      console.error(
+        'warning: --write verification runs after the copy, outside its snapshot; ' +
+          'against a live source, reported drift may be source movement — prefer a pinned SOURCE_SNAPSHOT',
+      );
+      if (process.env.DATABASE_URL) {
+        console.error(
+          'warning: copying from DATABASE_URL writes live credentials (Apple refresh tokens, ' +
+            'push endpoints/keys, edit-session tokens) into the staging target; treat it as credential-bearing (plan D13)',
+        );
+      }
       const result = await migrateCopy(db, target, {
         runId: randomUUID(),
         fencingToken: randomUUID(),

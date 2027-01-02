@@ -68,6 +68,18 @@ export interface MigrateCopyResult {
 const META_PATH = '_migration/meta';
 const isMetaPath = (p: string) => p.startsWith('_migration/') || p.startsWith('_migration_runs/');
 
+/**
+ * Docs the migrator does not own and must never delete: the shadow
+ * applier's progress/receipts (shadow tables are copy:false precisely
+ * so a copy never lands on them — a sweep or wipe deleting them would
+ * undo that) and the Steam order sequence counter (seeded by the
+ * derived pass, then advanced by the runtime). Exempt from sweep and
+ * from the wipe-first clean restart alike; the verifier likewise
+ * excludes these collections from its count reconciliation.
+ */
+export const isApplierPath = (p: string): boolean =>
+  p === 'shadowMeta/stream' || p.startsWith('shadowReceipts/') || p === 'meta/steamOrderSeq';
+
 async function claimRun(
   target: MigrationTarget,
   opts: MigrateCopyOptions,
@@ -95,7 +107,9 @@ async function claimRun(
     );
   }
   if (force) {
-    const paths = (await target.listPaths()).filter((p) => p !== META_PATH);
+    // Clean restart of the COPY, not of the applier: shadow progress/
+    // receipts and the steam sequence survive a wipe (isApplierPath).
+    const paths = (await target.listPaths()).filter((p) => p !== META_PATH && !isApplierPath(p));
     for (let i = 0; i < paths.length; i += 400) {
       await assertStillOwner(target, tokenHash);
       await target.delete(paths.slice(i, i + 400));
@@ -109,6 +123,39 @@ async function assertStillOwner(target: MigrationTarget, tokenHash: string): Pro
   if (!meta || meta.fencingTokenHash !== tokenHash) {
     throw new Error('fencing: this run no longer owns the target (stale worker); refusing to write');
   }
+}
+
+/**
+ * Catalog + table-filter validation, run BEFORE claimRun (and therefore
+ * before any wipe): a typo'd --tables name or catalog drift must error
+ * with the target untouched, not after --wipe-first destroyed it.
+ * copyFrom re-runs this inside the snapshot transaction, so the
+ * pre-claim pass (outside the snapshot) is a guard, not the authority.
+ */
+async function validateCatalogAndTables(
+  db: Db,
+  opts: MigrateCopyOptions,
+): Promise<{ catalog: Catalog; live: Catalog['tables'] }> {
+  if (opts.schema !== undefined) {
+    const current = (await db.query<{ s: string }>('SELECT current_schema() AS s', [], 'migrate.write'))[0].s;
+    if (opts.schema !== current) {
+      throw new Error(`schema mismatch: opts.schema '${opts.schema}' != connection current_schema '${current}'`);
+    }
+  }
+  const catalog: Catalog = await readCatalog(db, opts.schema);
+  assertExpectedCatalog(catalog);
+  const live = catalog.tables.filter((t) => !t.flagged);
+  const unmapped = live.filter((t) => !MAPPER_BY_TABLE.has(t.name)).map((t) => t.name);
+  if (unmapped.length > 0) {
+    throw new Error(`live tables with no mapper (Appendix A incomplete): ${unmapped.join(', ')}`);
+  }
+  if (opts.tables !== undefined) {
+    if (opts.tables.length === 0) throw new Error('tables filter is empty; omit it for a full run');
+    const liveNames = new Set(live.map((t) => t.name));
+    const unknown = [...new Set(opts.tables.filter((t) => !liveNames.has(t)))];
+    if (unknown.length > 0) throw new Error(`unknown table(s) in tables filter: ${unknown.join(', ')}`);
+  }
+  return { catalog, live };
 }
 
 export async function migrateCopy(
@@ -125,6 +172,10 @@ export async function migrateCopy(
     throw new Error(`batchDocs must be an integer in 1..500, got ${opts.batchDocs}`);
   }
   if (!opts.runId || !opts.fencingToken) throw new Error('runId and fencingToken are required');
+  // Catalog/table validation before claiming: claimRun may wipe the
+  // target (--wipe-first/--force-restart), and a validation error must
+  // never be discovered only after that destruction.
+  await validateCatalogAndTables(db, opts);
   const tokenHash = sha256(opts.fencingToken);
   await claimRun(target, opts);
   try {
@@ -180,25 +231,9 @@ async function copyFrom(
   opts: MigrateCopyOptions,
   tokenHash: string,
 ): Promise<MigrateCopyResult> {
-  if (opts.schema !== undefined) {
-    const current = (await db.query<{ s: string }>('SELECT current_schema() AS s', [], 'migrate.write'))[0].s;
-    if (opts.schema !== current) {
-      throw new Error(`schema mismatch: opts.schema '${opts.schema}' != connection current_schema '${current}'`);
-    }
-  }
-  const catalog: Catalog = await readCatalog(db, opts.schema);
-  assertExpectedCatalog(catalog);
-  const live = catalog.tables.filter((t) => !t.flagged);
-  const unmapped = live.filter((t) => !MAPPER_BY_TABLE.has(t.name)).map((t) => t.name);
-  if (unmapped.length > 0) {
-    throw new Error(`live tables with no mapper (Appendix A incomplete): ${unmapped.join(', ')}`);
-  }
-  if (opts.tables !== undefined) {
-    if (opts.tables.length === 0) throw new Error('tables filter is empty; omit it for a full run');
-    const liveNames = new Set(live.map((t) => t.name));
-    const unknown = [...new Set(opts.tables.filter((t) => !liveNames.has(t)))];
-    if (unknown.length > 0) throw new Error(`unknown table(s) in tables filter: ${unknown.join(', ')}`);
-  }
+  // Re-validated inside the snapshot (the pre-claim pass in migrateCopy
+  // ran outside it); this is the authoritative check for the copy.
+  const { catalog, live } = await validateCatalogAndTables(db, opts);
   const selected = opts.tables ? live.filter((t) => opts.tables!.includes(t.name)) : live;
   const selectedNames = new Set(selected.map((t) => t.name));
   const pageSize = opts.pageSize ?? 250;
@@ -325,6 +360,12 @@ async function copyFrom(
   };
 
   await streamTables(false);
+  if (selectedNames.has('steam_orders')) {
+    // Derived-pass doc (seeded below): planned here so collision
+    // detection and the sweep see it as this run's own doc.
+    claimPath('meta/steamOrderSeq', 'steam_orders derived');
+    collections['meta'] = (collections['meta'] ?? 0) + 1;
+  }
   if (collisions.length > 0) {
     throw new Error(
       `planned doc path collisions (${collisions.length}); copy aborted before any doc write:\n  ${collisions.join('\n  ')}`,
@@ -333,7 +374,7 @@ async function copyFrom(
   await streamTables(true);
   await flush();
 
-  const derivedDocs = await derivedPass(db, target, selectedNames, tokenHash, plannedPaths);
+  const derivedDocs = await derivedPass(db, target, selectedNames, tokenHash, plannedPaths, batchDocs);
   docsWritten += derivedDocs;
 
   // Sweep: full runs only, fencing-checked, only docs absent from this
@@ -347,7 +388,12 @@ async function copyFrom(
       liveTableCount: live.length,
     });
     const existing = await target.listPaths();
-    const extra = existing.filter((p) => !plannedPaths.has(p) && !isMetaPath(p));
+    // Applier-owned docs (shadow progress/receipts, steam sequence) are
+    // never swept: they are absent from plannedPaths by design
+    // (copy:false), not stale copy output.
+    const extra = existing.filter(
+      (p) => !plannedPaths.has(p) && !isMetaPath(p) && !isApplierPath(p),
+    );
     for (let i = 0; i < extra.length; i += 400) {
       await assertStillOwner(target, tokenHash);
       await target.delete(extra.slice(i, i + 400));
@@ -410,6 +456,7 @@ async function derivedPass(
   selected: Set<string>,
   tokenHash: string,
   plannedPaths: Map<string, string>,
+  batchDocs: number,
 ): Promise<number> {
   // Derived rows stream in keyset pages and merge batches flush as they
   // fill — no whole-table result or merge list is held. The one retained
@@ -427,7 +474,7 @@ async function derivedPass(
   const add = async (path: string, data: Record<string, unknown>) => {
     merges.push({ path, data });
     if (!plannedPaths.has(path)) plannedPaths.set(path, 'derived');
-    if (merges.length >= 400) await flushMerges();
+    if (merges.length >= batchDocs) await flushMerges();
   };
 
   if (selected.has('users')) {
@@ -618,6 +665,19 @@ async function derivedPass(
       if (trades.length < DERIVED_PAGE) break;
       lastId = Number(trades[trades.length - 1].id);
     }
+  }
+
+  if (selected.has('steam_orders')) {
+    // firestorePayments.ts header: order ids mint from the
+    // meta/steamOrderSeq counter in-tx (PG bigserial); the migrator
+    // must seed next past the largest migrated order_id, else the
+    // first post-migration createSteamOrder collides and throws.
+    const rows: { max_id: number }[] = await db.query(
+      'SELECT coalesce(max(order_id), 0)::bigint AS max_id FROM steam_orders',
+      [],
+      'migrate.derived',
+    );
+    await add('meta/steamOrderSeq', { next: Number(rows[0].max_id) + 1 });
   }
 
   await flushMerges();

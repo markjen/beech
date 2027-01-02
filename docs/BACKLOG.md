@@ -140,20 +140,38 @@ The single list of what's left to do, for the owner and for agents.
   staging database `fs-stage1-20270101` — report in
   [FIRESTORE_STAGE1.md](FIRESTORE_STAGE1.md); same-region latency/
   contention and sleepy staging-Postgres pricing still open.
-- [x] **Migrator write path + complete verifier** (plan §8, PR #374): streaming
-  keyset copy from a REPEATABLE READ snapshot to a target interface
-  (in-memory fake in CI, BulkWriter for real Firestore), run fencing via
-  `_migration/meta` token hash, clean-target restart (`--wipe-first` /
-  `--force-restart`), derived counter/denorm pass, and the complete
-  §8.3 independent verifier (money component-wise, promo lifetime vs
-  surviving uses, all 15 sentinel collections by owner, collection
-  counts, counters, orphan scan, blob count/bytes/sha256) with a
-  redacted report artifact. CLI modes are explicit
+- [x] **Migrator write path + partial-§8.3 verifier** (plan §8, PR #374;
+  review blockers fixed in the follow-up PR): streaming keyset copy
+  from a REPEATABLE READ snapshot to a target interface (in-memory fake
+  in CI, BulkWriter for real Firestore), catalog/`--tables` validated
+  before claim/wipe, run fencing via `_migration/meta` token hash,
+  clean-target restart (`--wipe-first` / `--force-restart`; applier
+  docs `shadowMeta/stream`, `shadowReceipts/*`, `meta/steamOrderSeq`
+  exempt from sweep/wipe/verify-counts), derived counter/denorm pass
+  (incl. `meta/steamOrderSeq` seeded past the largest migrated
+  `steam_orders.order_id`), and the independent verifier (money
+  component-wise, promo lifetime vs surviving uses, all 15 sentinel
+  collections by owner, collection counts, counters, named
+  runtime-shape fields, orphan-scan subset, blob count/bytes/sha256)
+  with a redacted report artifact. CLI modes are explicit
   (`--dry-run` / `--write` / `--verify`); write/verify targets are
   allowlisted to `beech-staging` named databases — `beech-prod` and
-  `(default)` refused structurally. Still open: GCS upload of non-sand
-  BYTEA (docs carry content-addressed blob references), shadow, and
-  cutover (D15).
+  `(default)` refused structurally. Still open: the §8.3 verifier
+  remainder (next item), GCS upload of non-sand BYTEA (docs carry
+  content-addressed blob references), shadow, and cutover (D15).
+- [ ] **§8.3 verifier remainder: per-doc hash rollup, per-doc blob
+  attachment, full FK orphan scan** (PR #374 re-review): the verifier
+  (`server/src/migrate/verify.ts`) has no canonical per-doc hash →
+  per-collection rollup or target-side field comparison beyond its
+  enumerated money/sentinel/counter/shape checks, so field corruption
+  or a wrong field name elsewhere passes green; blob verification is a
+  sha256:bytes multiset, so a blob reference attached to the wrong doc
+  passes; the orphan scan is a named subset of FK-turned-references
+  (header lists it), not every FK. Until this lands, a green verifier
+  report must not be read as a §8.3 pass (plan §8.3,
+  FIRESTORE_MIGRATION.md). Implement independently of the
+  registry/transform (a mapper bug must not certify its own output),
+  with seeded drift tests per check.
 - [ ] **Staging rehearsal loop** (plan §8.3/§9): runbook + gated driver
   in [FIRESTORE_REHEARSAL.md](FIRESTORE_REHEARSAL.md) /
   `server/scripts/firestore-rehearsal.mjs` — local synthetic rehearsal
