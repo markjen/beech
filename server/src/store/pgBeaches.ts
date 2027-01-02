@@ -260,14 +260,21 @@ export async function pgVisitBeach(
       // The note suspension is read here, under the same row lock the admin's
       // suspension takes (specs/tla/NoteSuspension.tla: checked before the
       // transaction, a suspension could land between the check and the note).
-      const sender = (
-        await tx.query<{ until: string | null; merge_state: string | null }>('SELECT notes_suspended_until AS until, merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE', [me], 'comms.visitBeach')
-      )[0];
+      // Sender AND owner are locked in id order: the merge fence (§5.1)
+      // below is lock serialization (on PG 'frozen' never commits), so an
+      // unlocked owner read would let a note/rating land mid-merge and be
+      // cascade-deleted with the absorbed account; id order also matches
+      // giftItem's and the merge freeze's lock order, so a visit-with-gift
+      // between the two merge parties can't deadlock against either.
+      const parties = await tx.query<{ id: string; until: string | null; merge_state: string | null }>(
+        'SELECT id, notes_suspended_until AS until, merge_state FROM users WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE',
+        [me, a.ownerId],
+        'comms.visitBeach',
+      );
+      const sender = parties.find((r) => r.id === me);
       // Merge fence (§5.1): no note/rating/gift lands on (or from) an
       // account frozen for merge; masked as gift-not-owned like blocked.
-      const owner = (
-        await tx.query<{ merge_state: string | null }>('SELECT merge_state FROM users WHERE id = $1', [a.ownerId], 'comms.visitBeach')
-      )[0];
+      const owner = parties.find((r) => r.id === a.ownerId);
       if (sender?.merge_state != null || owner?.merge_state != null) throw outcome({ status: 'gift-not-owned' });
       if (a.note !== null && sender?.until !== null && sender?.until !== undefined && Number(sender.until) > now) {
         throw outcome({ status: 'notes-suspended', until: Number(sender.until) });

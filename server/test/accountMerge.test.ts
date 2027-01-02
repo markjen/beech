@@ -719,5 +719,75 @@ describe('merge saga hardening (§5.1, migration 61)', () => {
     expect(out.status).toBe('merged');
     const beaches = await db.query('SELECT 1 FROM beach WHERE owner_id = $1', [survivor.user.id]);
     expect(beaches).toHaveLength(10);
+    // creation stays blocked while over allowance (the POST
+    // /beaches/mine path: allowance, then the counted insert)
+    const allowance = await store.beaches.allowance({ now }, { userId: survivor.user.id });
+    expect(allowance).toBeLessThan(10);
+    const created = await store.beaches.create(
+      { now },
+      { id: crypto.randomUUID(), ownerId: survivor.user.id, code: 'OVER01', name: '', location: '', allowance },
+    );
+    expect(created).toBe('no-room');
+    expect(await db.query('SELECT 1 FROM beach WHERE owner_id = $1', [survivor.user.id])).toHaveLength(10);
+  });
+
+  it('self-merge is refused at the store boundary; startSession throws for a missing user', async () => {
+    const { createPgStore } = await import('../src/store/pg.js');
+    const store = createPgStore(db);
+    const solo = await signIn('saga-solo');
+    const now = Date.now();
+    const plan = await store.accounts.planMerge({ now }, { survivorId: solo.user.id, absorbedId: solo.user.id, beachCap: 8 });
+    expect(plan.blocks.length).toBeGreaterThan(0);
+    await store.accounts.issueLinkCode({ now }, { userId: solo.user.id, codeHash: 'saga-code-self', ttlMs: 600000 });
+    const out = await store.accounts.executeMerge(
+      { now },
+      { survivorId: solo.user.id, absorbedId: solo.user.id, beachCap: 8, linkCodeHash: 'saga-code-self', confirmed: true },
+    );
+    expect(out.status).toBe('code-gone');
+    expect(await userExists(solo.user.id)).toBe(true);
+    // code unspent by the refusal
+    expect(await db.query("SELECT 1 FROM account_link_codes WHERE code_hash = 'saga-code-self'")).toHaveLength(1);
+    await expect(
+      store.accounts.startSession({ now }, { userId: crypto.randomUUID(), tokenHash: 'saga-no-user', ttlMs: 60000 }),
+    ).rejects.toThrow('accounts.startSession user does not exist');
+    expect(await db.query("SELECT 1 FROM sessions WHERE token_hash = 'saga-no-user'")).toHaveLength(0);
+  });
+
+  it('web-order settle is merge-fenced; store settle for an absorbed buyer grants the survivor', async () => {
+    const { createPgStore } = await import('../src/store/pg.js');
+    const store = createPgStore(db);
+    const buyer = await signIn('saga-web-buyer');
+    const now = Date.now();
+    const orderId = crypto.randomUUID();
+    await store.money.createWebOrder(
+      { now },
+      { id: orderId, userId: buyer.user.id, productId: 'item_parasol', amountCents: 499, sandbox: true, creatorSubmissionId: null, promoCode: null, provider: 'stripe' },
+    );
+    await db.query("UPDATE users SET merge_state = 'frozen' WHERE id = $1", [buyer.user.id]);
+    await expect(
+      store.money.settleWebOrder({ now }, { orderId, provider: 'stripe', providerOrderId: 'cs_saga_fence', testPayment: true }),
+    ).rejects.toThrow('account merge in progress');
+    await db.query('UPDATE users SET merge_state = NULL WHERE id = $1', [buyer.user.id]);
+    const settled = await store.money.settleWebOrder({ now }, { orderId, provider: 'stripe', providerOrderId: 'cs_saga_fence', testPayment: true });
+    expect(settled.status).toBe('granted');
+
+    // absorbed buyer: merge folds them away, a late settle redirects
+    const survivor = await signIn('saga-late-survivor');
+    const absorbed = await signIn('saga-late-absorbed');
+    await saveBeach(absorbed.user.id);
+    await store.accounts.issueLinkCode({ now }, { userId: survivor.user.id, codeHash: 'saga-code-late', ttlMs: 600000 });
+    const merged = await store.accounts.executeMerge(
+      { now },
+      { survivorId: survivor.user.id, absorbedId: absorbed.user.id, beachCap: 8, linkCodeHash: 'saga-code-late', confirmed: true },
+    );
+    expect(merged.status).toBe('merged');
+    const late = await store.money.settleStorePurchase(
+      { now },
+      { userId: absorbed.user.id, store: 'apple', transactionId: 'SAGA-LATE-TX', productId: 'item_parasol', environment: 'Sandbox', purchasedAt: now, awardCreator: false },
+    );
+    expect(late.status).toBe('granted');
+    expect(late.ownerId).toBe(survivor.user.id);
+    const rows = await db.query<{ user_id: string }>("SELECT user_id FROM purchases WHERE transaction_id = 'SAGA-LATE-TX'");
+    expect(rows).toEqual([{ user_id: survivor.user.id }]);
   });
 });

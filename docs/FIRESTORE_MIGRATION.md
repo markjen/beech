@@ -78,7 +78,7 @@ anyone moves hundreds of queries.
 - **63 live application tables** (59 at research time; `push_claims` migration 58 §5.3, `command_receipts` migration 59 §3.1, `refund_obligations` migration 60 §5.2, `account_merges` migration 61 §5.1) (+ `schema_migrations` + dead `beaches_v1`,
   renamed never dropped, still physically in prod — verify/archive/drop).
   `account_promo_codes` was dropped in migration 43; do not migrate it.
-  54 append-only migrations, `server/src/migrations.ts` (1,260 lines).
+  61 append-only migrations, `server/src/migrations.ts` (1,461 lines).
   Migrated-catalog counts (excluding `schema_migrations`/`beaches_v1`):
   91 FKs, 70 CHECKs (89/65 at research time; +royalty units CHECK migration 57, +push_claims FK/state CHECK migration 58, +command_receipts FK migration 59, +refund_obligations component CHECK migration 60, +account_merges state/users merge_state CHECKs migration 61), **18 unique constraints + 7 unique indexes** (6 at
   research time; `inventory_lot` added by migration 56, §3.4),

@@ -270,11 +270,31 @@ export function pgPayments(db: Db, storeFactory: StoreFactory): Partial<BeechSto
         await pgLockStoreTransaction(tx, a.store, a.transactionId);
         // Merge fence (§5.1): a webhook settling onto a frozen account
         // fails retryably (provider redelivers) rather than granting
-        // onto an account being folded away.
-        const buyer = await tx.query<{ merge_state: string | null }>(
-          'SELECT merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE', [a.userId], 'money.settleStorePurchase',
-        );
-        if (buyer[0]?.merge_state != null) throw new Error('account merge in progress');
+        // onto an account being folded away. A buyer already absorbed
+        // (row gone, merge committed) redirects to the survivor via
+        // account_merges — following the chain if the survivor was
+        // itself absorbed — instead of FK-failing every redelivery.
+        let buyerId = a.userId;
+        for (let hop = 0; ; hop++) {
+          const buyer = await tx.query<{ merge_state: string | null }>(
+            'SELECT merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE', [buyerId], 'money.settleStorePurchase',
+          );
+          if (buyer[0]) {
+            if (buyer[0].merge_state != null) throw new Error('account merge in progress');
+            break;
+          }
+          const redirect = hop < 10
+            ? await tx.query<{ survivor_id: string }>(
+                `SELECT survivor_id FROM account_merges
+                  WHERE absorbed_id = $1 AND state = 'done'
+                  ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1`,
+                [buyerId],
+                'money.settleStorePurchase',
+              )
+            : [];
+          if (!redirect[0]) throw new Error('account no longer exists');
+          buyerId = redirect[0].survivor_id;
+        }
         const known = await tx.query<{ user_id: string }>(
           'SELECT user_id FROM purchases WHERE store = $1 AND transaction_id = $2',
           [a.store, a.transactionId],
@@ -287,24 +307,24 @@ export function pgPayments(db: Db, storeFactory: StoreFactory): Partial<BeechSto
           `INSERT INTO purchases (user_id, store, transaction_id, product_id, environment, purchased_at, granted_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (store, transaction_id) DO NOTHING
            RETURNING id AS purchase_id`,
-          [a.userId, a.store, a.transactionId, product.id, a.environment, a.purchasedAt, now],
+          [buyerId, a.store, a.transactionId, product.id, a.environment, a.purchasedAt, now],
           'money.settleStorePurchase',
         );
         if (!granted.length) {
           return { status: 'already' as const, purchaseId: null, ownerId: known[0]?.user_id ?? null };
         }
-        await pgGrantPurchase(tx, { userId: a.userId, purchaseId: granted[0].purchase_id, product, now });
+        await pgGrantPurchase(tx, { userId: buyerId, purchaseId: granted[0].purchase_id, product, now });
         if (a.awardCreator) {
           const offer = await creatorOffer(storeFactory(tx), now, product, true);
           if (offer) {
             const purchaseId = granted[0].purchase_id;
             await awardCreatorCredit(tx, {
-              offer, buyer: a.userId, purchaseRef: `store:${purchaseId}`, storePurchaseId: purchaseId,
+              offer, buyer: buyerId, purchaseRef: `store:${purchaseId}`, storePurchaseId: purchaseId,
               paidCents: await nativeSalePrice(storeFactory(tx), now, offer.id, a.purchasedAt), now,
             });
           }
         }
-        return { status: 'granted' as const, purchaseId: granted[0].purchase_id, ownerId: a.userId };
+        return { status: 'granted' as const, purchaseId: granted[0].purchase_id, ownerId: buyerId };
       });
     },
     // Verbatim from grantWebOrder (app.ts).
@@ -312,8 +332,25 @@ export function pgPayments(db: Db, storeFactory: StoreFactory): Partial<BeechSto
       const now = ctx.now;
       let promoResult: string | null = null;
       const granted = await db.withTransaction(async (tx) => {
+        // Merge fence (§5.1), as settleStorePurchase: lock the buyer
+        // BEFORE the order — the merge freeze locks users, then updates
+        // web_orders, so order-then-buyer would deadlock against it.
+        // The unlocked peek only learns who the buyer is; status and
+        // owner are re-checked under both locks. A frozen or vanished
+        // buyer (absorbed: the merge moved the order to the survivor)
+        // or an owner change under us throws retryably, so the
+        // provider redelivers and the grant lands on the survivor.
+        const [peek] = await tx.query<{ user_id: string; status: string }>(
+          'SELECT user_id, status FROM web_orders WHERE id = $1', [a.orderId], 'money.settleWebOrder',
+        );
+        if (!peek || peek.status !== 'created') return [];
+        const buyer = await tx.query<{ merge_state: string | null }>(
+          'SELECT merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE', [peek.user_id], 'money.settleWebOrder',
+        );
+        if (!buyer[0] || buyer[0].merge_state != null) throw new Error('account merge in progress');
         const [order] = await tx.query<WebOrderRow>('SELECT * FROM web_orders WHERE id = $1 FOR NO KEY UPDATE', [a.orderId], 'money.settleWebOrder');
         if (!order || order.status !== 'created') return [];
+        if (order.user_id !== peek.user_id) throw new Error('account merge in progress');
         const o = toWebOrder(order);
         const product = storeProductById(o.productId)!;
         if (o.promoCode) await tx.query('SELECT 1 FROM promo_codes WHERE code = $1 FOR UPDATE', [o.promoCode], 'money.settleWebOrder');

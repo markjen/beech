@@ -7,6 +7,7 @@
 
 import type { Db } from '../db.js';
 import type { AccountProfile, CommandContext, CreateAccountResult, SessionInfo } from './store.js';
+import { StoreError } from './types.js';
 
 // Verbatim from createSession (app.ts): identity joined to its user.
 export async function pgFindByIdentity(
@@ -93,13 +94,18 @@ export async function pgStartSession(
   a: { userId: string; tokenHash: string; ttlMs: number },
 ): Promise<void> {
   // Stamp the user's current session_generation (migration 61, §5.1):
-  // a merge freeze bumps it, invalidating every earlier session.
-  await db.query(
+  // a merge freeze bumps it, invalidating every earlier session. The
+  // INSERT…SELECT inserts nothing for a missing user — RETURNING +
+  // throw (as Firestore's not-found) so no caller hands out a token
+  // with no session row behind it.
+  const rows = await db.query<{ token_hash: string }>(
     `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, session_generation)
-     SELECT $1, id, $3, $4, session_generation FROM users WHERE id = $2`,
+     SELECT $1, id, $3, $4, session_generation FROM users WHERE id = $2
+     RETURNING token_hash`,
     [a.tokenHash, a.userId, ctx.now, ctx.now + a.ttlMs],
     'accounts.startSession',
   );
+  if (!rows[0]) throw new StoreError('not-found', 'accounts.startSession user does not exist');
 }
 
 // Verbatim expired-session cleanup from createSession.

@@ -795,6 +795,34 @@ export async function pgPlanMerge(
   ctx: CommandContext,
   a: { survivorId: string; absorbedId: string; beachCap: number },
 ): Promise<MergePreview> {
+  // Store-boundary guard (app.ts also refuses self-linking): a
+  // self-merge would fold the account into itself and delete its row.
+  if (a.survivorId === a.absorbedId) {
+    const who = await userRow(db, a.survivorId);
+    if (!who) throw new Error('account not found');
+    const block = 'cannot merge an account into itself';
+    return {
+      survivor: { id: who.id, name: who.name },
+      absorbed: { id: who.id, name: who.name },
+      empty: false,
+      blocks: [block],
+      beaches: { moved: 0, survivorHas: 0, allowanceAfter: 0, overAllowance: false },
+      inventory: { rowsMerged: 0, rowsMoved: 0, quantitySummed: 0 },
+      creditCents: 0,
+      debtCents: 0,
+      purchases: 0,
+      checkpoints: 0,
+      favorites: { moved: 0, deduped: 0, discarded: 0 },
+      stars: { moved: 0, deduped: 0, discarded: 0 },
+      ratings: { moved: 0, discarded: 0 },
+      neighbors: { linksRetired: 0, requestsRetired: 0 },
+      referrals: { moved: 0, dropped: 0, reranked: 0 },
+      submissions: 0,
+      inbox: { moved: 0, folded: 0 },
+      sessionsInvalidated: 0,
+      notes: [block],
+    };
+  }
   const plan = await db.withTransaction((tx) => planAccountMerge(tx, a.survivorId, a.absorbedId, ctx.now, a.beachCap));
   return plan.preview;
 }
@@ -827,6 +855,10 @@ export async function pgExecuteMerge(
   ctx: CommandContext,
   a: { survivorId: string; absorbedId: string; beachCap: number; linkCodeHash: string; confirmed: boolean },
 ): Promise<MergeResult> {
+  // Store-boundary guard (app.ts also refuses self-linking): a
+  // self-merge would fold the account into itself and delete its row.
+  // Code-gone spends nothing, like the other refusals below.
+  if (a.survivorId === a.absorbedId) return { status: 'code-gone' } as const;
   return db.withTransaction(async (tx) => {
     const prior = await tx.query<{ state: string; survivor_id: string; absorbed_id: string }>(
       'SELECT state, survivor_id, absorbed_id FROM account_merges WHERE id = $1',
@@ -856,7 +888,8 @@ export async function pgExecuteMerge(
     await tx.query(
       `INSERT INTO account_merges (id, survivor_id, absorbed_id, state, step, created_at, updated_at)
        VALUES ($1, $2, $3, 'frozen', 'freeze', $4, $4)
-       ON CONFLICT (id) DO UPDATE SET state = 'frozen', step = 'freeze', updated_at = $4`,
+       ON CONFLICT (id) DO UPDATE SET survivor_id = EXCLUDED.survivor_id, absorbed_id = EXCLUDED.absorbed_id,
+         state = 'frozen', step = 'freeze', updated_at = $4, completed_at = NULL`,
       [a.linkCodeHash, a.survivorId, a.absorbedId, ctx.now],
       'accounts.executeMerge',
     );
