@@ -1,3 +1,4 @@
+import { askName } from './nameDialog';
 import { beachById } from '../world/locations';
 import { shoreRowOrder } from '../render/shoreSpacing';
 import { MAX_OBJECTS } from '../sim/sandCodec';
@@ -257,7 +258,7 @@ export class AccountPanel {
       add.textContent = '+ new beach';
       add.addEventListener('click', () =>
         void this.guard(async () => {
-          const name = window.prompt('Name your new beach', '') ?? '';
+          const name = (await askName('Name your new beach', '')) ?? '';
           const b = await a.createBeach(name.trim(), mine.location());
           if (a.beaches.length >= 5) unlockSteamAchievement('FIVE_BEACHES');
           this.selectedId = b.id;
@@ -325,7 +326,7 @@ export class AccountPanel {
       if (a.beaches.length > 1) {
         acts.appendChild(
           act('rename', `rename-${sel.id}`, async () => {
-            const name = window.prompt('Name this beach', sel.name);
+            const name = await askName('Name this beach', sel.name);
             if (name !== null) await a.updateBeach(sel.id, { name });
           }),
         );

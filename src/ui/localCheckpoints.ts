@@ -3,6 +3,7 @@
 // (one undo step), rename, delete, and swap them as beach files
 // (docs/BEACH_FILE.md). The sandbox has no bag: everything in it is free.
 
+import { askName } from './nameDialog';
 import { LocalCheckpoints, LOCAL_CHECKPOINTS, type LocalCheckpoint } from '../net/localStore';
 import { thumbnailCanvas } from './checkpoints';
 
@@ -71,7 +72,7 @@ export class LocalCheckpointsSection {
     buttons.append(
       this.button('save a checkpoint', 'cp-save', () =>
         this.run(async () => {
-          const name = window.prompt('Name this checkpoint', `My beach, ${new Date().toLocaleDateString()}`);
+          const name = await askName('Name this checkpoint', `My beach, ${new Date().toLocaleDateString()}`);
           if (name === null || !name.trim()) return;
           const s = await this.host.snapshot();
           await LocalCheckpoints.save(name.trim().slice(0, 40), s.bytes, s.objects, s.location);
@@ -153,7 +154,7 @@ export class LocalCheckpointsSection {
       this.button('export', `cp-export-${cp.id}`, () => this.run(async () => this.host.exportFile(cp.name, await bytesOf()))),
       this.button('rename', `cp-rename-${cp.id}`, () =>
         this.run(async () => {
-          const n = window.prompt('Name this checkpoint', cp.name);
+          const n = await askName('Name this checkpoint', cp.name);
           if (n !== null && n.trim()) await LocalCheckpoints.rename(cp.id, n.trim().slice(0, 40));
         }),
       ),
