@@ -1,14 +1,19 @@
 # Beech: Cloud SQL Postgres → Firestore migration plan
 
 **Status:** plan of record, tracking issue #330. Execution approved by
-Mark 2027-01-01 ("begin work on the entire plan"). The evidence gates in
+Mark 2027-01-01 ("begin work on the entire plan") — that approval decides
+D0; the §0/§14 recommendation is the pre-decision record. The evidence gates in
 §12 apply stage by stage; Stage 5 / D15 production cutover remains its
 own decision. Revised after external review (disposition in Appendix E).
 **Date:** 2027-01-01 · **Code baseline:** `origin/main` `e683811f5261`
-**Evidence:** four research slices in this directory (schema, transactions/TLA+,
+**Evidence:** four research slices (schema, transactions/TLA+,
 architecture/shadow/tests, live DB/logs/infra), each with `file:line` citations
-against the baseline. This plan is the synthesis; the slices are the appendices
-of record. Prior cost analysis: `~/workspace/proactivity/beech-db-firestore-analysis-jan1.md`.
+against the baseline. The slices, the external review, and the prior cost
+analysis are external working files, not in this repo:
+`~/workspace/beech-firestore-plan/research-*.md`,
+`~/workspace/user/files/beech-firestore-plan-review.md`,
+`~/workspace/proactivity/beech-db-firestore-analysis-jan1.md`. Citations to
+`research-*.md` below refer to those files. This plan is the synthesis.
 
 ## 0. Executive summary
 
@@ -1326,6 +1331,9 @@ emulator contract tests exercise every shape.
 
 ## Appendix D. Research slices (evidence of record)
 
+External working files at `~/workspace/beech-firestore-plan/`, not in this
+repo; cited by bare filename in the body.
+
 - `research-schema.md` — 59-table inventory, mapping, invariants, indexes.
 - `research-transactions-tla.md` — 53 flows, primitive mapping, saga
   designs, 19-model inventory, new model set, risk ranking.
@@ -1336,7 +1344,8 @@ emulator contract tests exercise every shape.
 
 ## Appendix E. External review disposition (2027-01-01)
 
-Review: `beech-firestore-plan-review.md`. Verified against code at
+Review: `~/workspace/user/files/beech-firestore-plan-review.md`
+(external working file, not in this repo). Verified against code at
 `e683811` before adopting (push lock, query count, health, merge cap,
 ledger/promo examples, trade-in limits all confirmed).
 
