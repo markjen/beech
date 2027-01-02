@@ -1376,6 +1376,159 @@ describe('Firestore BeechStore wave 6 gameplay: pets', () => {
       .toMatchObject({ ok: true, remaining: 3, rowId: 11 });
   });
 
+  it('bagTotals: present map moves by delta, absent map stays absent', async () => {
+    const present = petSeeded();
+    present.fake.docs.set('users/u1', {
+      creditCents: 0, debtCents: 300, bagTotals: { 'crab-treat': 2, 'pet-crab': 1 },
+    });
+    await present.store.pets.tossSnack(ctx, { beachId: 'b1', userId: 'u1', userName: 'Owner', species: 'crab' });
+    expect(present.fake.docs.get('users/u1')?.bagTotals).toEqual({ 'crab-treat': 1, 'pet-crab': 1 });
+    await present.store.pets.returnSnack({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1' });
+    expect(present.fake.docs.get('users/u1')?.bagTotals).toEqual({ 'crab-treat': 2, 'pet-crab': 1 });
+    await present.store.pets.grantBonusTreat({ now: ctx.now + 2000 }, { userId: 'u1' });
+    expect(present.fake.docs.get('users/u1')?.bagTotals).toEqual({ 'crab-treat': 3, 'pet-crab': 1 });
+    await present.store.pets.adopt({ now: ctx.now + 3000 }, { beachId: 'b1', userId: 'u1', species: 'crab', name: 'Pinch', mode: 'shop' });
+    expect(present.fake.docs.get('users/u1')?.bagTotals).toEqual({ 'crab-treat': 3, 'pet-crab': 0 });
+
+    const absent = petSeeded();
+    await absent.store.pets.tossSnack(ctx, { beachId: 'b1', userId: 'u1', userName: 'Owner', species: 'crab' });
+    await absent.store.pets.returnSnack({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1' });
+    await absent.store.pets.grantBonusTreat({ now: ctx.now + 2000 }, { userId: 'u1' });
+    await absent.store.pets.adopt({ now: ctx.now + 3000 }, { beachId: 'b1', userId: 'u1', species: 'crab', name: 'Pinch', mode: 'shop' });
+    expect(absent.fake.docs.get('users/u1')).not.toHaveProperty('bagTotals');
+  });
+
+  it('befriend adopt clears bond + snack; toss to resident pet and return undoes the feed', async () => {
+    const { fake, store } = petSeeded();
+    // crab threshold is 5: one short, befriend is refused
+    fake.docs.set('beaches/b1/wildFeed/crab', { feedCount: 4, updatedAt: ctx.now - 1000 });
+    expect(await store.pets.adopt(ctx, { beachId: 'b1', userId: 'u1', species: 'crab', name: 'Wild', mode: 'befriend' }))
+      .toMatchObject({ ok: false, status: 409 });
+    const tossed = await store.pets.tossSnack(ctx, { beachId: 'b1', userId: 'u1', userName: 'Owner', species: 'crab' });
+    expect(tossed).toMatchObject({ remaining: 1, bond: { feedCount: 5, ready: true } });
+    const adopted = await store.pets.adopt({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1', species: 'crab', name: 'Wild', mode: 'befriend' });
+    expect(adopted).toMatchObject({ ok: true, pet: { name: 'Wild', source: 'befriended', fedCount: 1, lastFedAt: ctx.now + 1000 } });
+    expect(fake.docs.has('beaches/b1/wildFeed/crab')).toBe(false);
+    expect(fake.docs.has('beaches/b1/snack/current')).toBe(false);
+    expect(await store.pets.bondProgress(ctx, { beachId: 'b1', species: 'crab' })).toMatchObject({ feedCount: 0 });
+
+    // toss to the resident pet feeds it; return undoes that feed
+    const fed = await store.pets.tossSnack({ now: ctx.now + 2000 }, { beachId: 'b1', userId: 'u1', userName: 'Owner', species: 'crab' });
+    expect(fed).toMatchObject({ remaining: 0, pet: { fedCount: 2, lastFedAt: ctx.now + 2000 } });
+    expect(fake.docs.get('beaches/b1/snack/current')).toMatchObject({ wildSpecies: null, petPrevFedAt: ctx.now + 1000 });
+    const back = await store.pets.returnSnack({ now: ctx.now + 3000 }, { beachId: 'b1', userId: 'u1' });
+    expect(back).toMatchObject({ remaining: 1, pet: { fedCount: 1, lastFedAt: ctx.now + 1000 } });
+    expect(fake.docs.has('beaches/b1/snack/current')).toBe(false);
+    expect(fake.docs.get('users/u1/inventory/11')?.quantity).toBe(1);
+    const logs = [...fake.docs.keys()].filter((p) => p.startsWith('beaches/b1/petFeedLog/'));
+    expect(logs).toHaveLength(0);
+  });
+
+  it('visitor paid feed, rename/appearance/home on beach and bag pets', async () => {
+    const { fake, store } = petSeeded();
+    await store.pets.adopt(ctx, { beachId: 'b1', userId: 'u1', species: 'crab', name: 'Pinch', mode: 'shop' });
+    const free = await store.pets.visitorFeed({ now: ctx.now + 1000 }, { beachId: 'b1', visitorId: 'u2', visitorName: 'Visitor' });
+    expect(free).toMatchObject({ ok: true, usedFood: false, pet: { fedCount: 2 } });
+    fake.docs.set('users/u2/inventory/21', {
+      itemId: 'crab-treat', quantity: 1, source: 'shop', acquiredAt: ctx.now - 1000,
+      expiresAt: null, purchaseId: null, unitCents: null, royaltyRef: null,
+    });
+    const paid = await store.pets.visitorFeed({ now: ctx.now + 2000 }, { beachId: 'b1', visitorId: 'u2', visitorName: 'Visitor' });
+    expect(paid).toMatchObject({ ok: true, usedFood: true, remaining: 0, freeUsedToday: true, pet: { fedCount: 3 } });
+    expect(fake.docs.get('users/u2/inventory/21')?.quantity).toBe(0);
+    const inbox = [...fake.docs.entries()].filter(([p]) => p.startsWith('users/u1/inbox/'));
+    expect(inbox).toHaveLength(2);
+    expect(fake.docs.get('users/u1')?.unreadInboxCount).toBe(2);
+
+    const look = { v: 1, body: 'chubby-round', face: 'short-stalks', detail: 'round-pincers', palette: 'peach' };
+    expect(await store.pets.renameBeachPet(ctx, { beachId: 'b1', name: 'Snap' })).toMatchObject({ name: 'Snap' });
+    expect(await store.pets.updateBeachAppearance(ctx, { beachId: 'b1', appearance: look }))
+      .toMatchObject({ appearance: look });
+    expect(await store.pets.setHome(ctx, { beachId: 'b1', home: { x: 1.5, z: -2 } }))
+      .toMatchObject({ home: { x: 1.5, z: -2 } });
+    expect(await store.pets.setHome(ctx, { beachId: 'b1', home: null })).toMatchObject({ home: null });
+
+    const stowed = await store.pets.stow({ now: ctx.now + 5000 }, { beachId: 'b1', userId: 'u1' });
+    expect(stowed).toMatchObject({ name: 'Snap', appearance: look, fedCount: 3 });
+    expect(await store.pets.renameBagPet(ctx, { petId: stowed!.id, userId: 'u1', name: 'Baggy' }))
+      .toMatchObject({ name: 'Baggy' });
+    const bagLook = { ...look, palette: 'dune' };
+    expect(await store.pets.updateBagAppearance(ctx, { petId: stowed!.id, userId: 'u1', appearance: bagLook }))
+      .toMatchObject({ appearance: bagLook });
+    expect(await store.pets.renameBagPet(ctx, { petId: 999, userId: 'u1', name: 'Nope' })).toBeNull();
+  });
+
+  it('return-snack shop fallback gets its own fresh lot, never consolidates', async () => {
+    const { fake, store } = petSeeded();
+    // snack's original lot is gone; an identical shop/null lot exists
+    fake.docs.set('beaches/b1/snack/current', {
+      userId: 'u1', inventoryLotId: 999, tossedAt: ctx.now, wildSpecies: 'crab', petPrevFedAt: null,
+    });
+    const back = await store.pets.returnSnack({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1' });
+    expect(back).toMatchObject({ remaining: 3 });
+    // existing lot untouched: quantity and acquiredAt preserved
+    expect(fake.docs.get('users/u1/inventory/11')).toMatchObject({ quantity: 2, acquiredAt: ctx.now - 1000 });
+    const fresh = [...fake.docs.entries()]
+      .filter(([p, d]) => p.startsWith('users/u1/inventory/lot_') && d.source === 'shop');
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0][1]).toMatchObject({ itemId: 'crab-treat', quantity: 1, acquiredAt: ctx.now + 1000, unitCents: null });
+    // a second fallback return mints another lot, not a merge into the first
+    fake.docs.set('beaches/b1/snack/current', {
+      userId: 'u1', inventoryLotId: 998, tossedAt: ctx.now + 2000, wildSpecies: 'crab', petPrevFedAt: null,
+    });
+    await store.pets.returnSnack({ now: ctx.now + 3000 }, { beachId: 'b1', userId: 'u1' });
+    const fresh2 = [...fake.docs.entries()]
+      .filter(([p, d]) => p.startsWith('users/u1/inventory/lot_') && d.source === 'shop');
+    expect(fresh2).toHaveLength(2);
+    expect(fresh2.every(([, d]) => d.quantity === 1)).toBe(true);
+  });
+
+  it('consume tie-break: migrated numeric lot before lot_… at same acquiredAt', async () => {
+    const { fake, store } = petSeeded();
+    fake.docs.set('users/u1/inventory/lot_abc', {
+      itemId: 'crab-treat', quantity: 1, source: 'pull', acquiredAt: ctx.now - 1000,
+      expiresAt: null, purchaseId: null, unitCents: null, royaltyRef: null,
+    });
+    // lot 11 (numeric, qty 2) and lot_abc share acquiredAt: numeric first
+    expect(await store.pets.consumeItem(ctx, { userId: 'u1', itemId: 'crab-treat' }))
+      .toMatchObject({ ok: true, rowId: 11 });
+    expect(fake.docs.get('users/u1/inventory/lot_abc')?.quantity).toBe(1);
+  });
+
+  it('stow without a seeded counter mints past existing bag pets', async () => {
+    const { fake, store } = petSeeded();
+    fake.docs.set('users/u1/petBag/7', {
+      legacyId: 7, species: 'crab', name: 'Old', variant: 0, appearance: null,
+      source: 'befriended', fedCount: 3, hungerMs: 0, createdAt: ctx.now - 1000,
+    });
+    await store.pets.adopt(ctx, { beachId: 'b1', userId: 'u1', species: 'crab', name: 'Pinch', mode: 'shop' });
+    const stowed = await store.pets.stow({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1' });
+    expect(stowed).toMatchObject({ id: 8, name: 'Pinch' });
+    expect(fake.docs.get('users/u1/petBag/7')?.name).toBe('Old');
+    expect(fake.docs.get('users/u1')?.petBagNextId).toBe(9);
+
+    // user doc missing entirely: counter cannot persist, so each stow
+    // derives from the bag and still never reuses an id
+    const ghost = petSeeded();
+    ghost.fake.docs.delete('users/u1');
+    ghost.fake.docs.set('users/u1/petBag/3', {
+      legacyId: 3, species: 'crab', name: 'Old', variant: 0, appearance: null,
+      source: 'befriended', fedCount: 3, hungerMs: 0, createdAt: ctx.now - 1000,
+    });
+    const petDoc = {
+      species: 'crab', name: 'Pinch', variant: 0, appearance: null, source: 'shop',
+      lastFedAt: ctx.now, lastFedBy: 'u1', fedCount: 1, createdAt: ctx.now, homeX: null, homeZ: null,
+    };
+    ghost.fake.docs.set('beaches/b1/pet/current', petDoc);
+    expect(await ghost.store.pets.stow({ now: ctx.now + 1000 }, { beachId: 'b1', userId: 'u1' }))
+      .toMatchObject({ id: 4, name: 'Pinch' });
+    ghost.fake.docs.set('beaches/b1/pet/current', { ...petDoc, name: 'Two' });
+    expect(await ghost.store.pets.stow({ now: ctx.now + 2000 }, { beachId: 'b1', userId: 'u1' }))
+      .toMatchObject({ id: 5, name: 'Two' });
+    expect(ghost.fake.docs.get('users/u1/petBag/3')?.name).toBe('Old');
+    expect(ghost.fake.docs.has('users/u1')).toBe(false);
+  });
+
   it('leaderboard is a tracked Firestore gap (velocity writers do not exist yet)', async () => {
     const { store } = petSeeded();
     await expect(store.readModels.leaderboard(ctx, { board: 'all', limit: 50, viewerId: 'u1' }))

@@ -21,9 +21,12 @@
 // - beaches/{id}/snack/current: { userId, inventoryLotId, tossedAt,
 //   wildSpecies, petPrevFedAt } — one snack out per beach (PG PK).
 // - Treat lots are users/{id}/inventory/{lotId} (wave 5 shape):
-//   consume decrements the oldest live lot in-tx; grant consolidates
-//   into the identical-provenance lot (migration 56 key) or creates a
-//   deterministic lot doc. bagTotals on the user doc is maintained by
+//   consume decrements the oldest live lot in-tx; a predicate-eligible
+//   grant (migration 56 LOT_PREDICATE) consolidates into the identical-
+//   provenance lot or creates a deterministic lot doc, while an
+//   ineligible grant (shop with null unit value — the return-snack
+//   fallback) gets its own fresh lot doc, as PG plain-inserts it.
+//   bagTotals on the user doc is maintained by
 //   delta only when the migrator populated it — a partial map would
 //   lie, so absent stays absent until gift/trade/buy land their
 //   writers (stubs.ts).
@@ -111,13 +114,26 @@ export function firestorePets(db: Firestore, deps: FirestorePetsDeps): Pets {
     const snap = await tx.get(inventoryCol(userId));
     return snap.docs.map((d) => ({ id: d.id, data: d.data() as Doc }));
   };
+  // PG orders consume by acquired_at ASC, id ASC: migrated lots carry
+  // numeric ids, lots minted here carry lot_… ids and are always the
+  // newer rows, so at equal acquiredAt numeric ids sort first (by
+  // value) and non-numeric ids after them.
+  const numericId = (id: string): number | null =>
+    /^-?\d+$/.test(id) ? Number(id) : null;
   const liveLots = (lots: Lot[], itemId: string, now: number): Lot[] =>
     lots
       .filter((l) => l.data.itemId === itemId && Number(l.data.quantity ?? 0) > 0 &&
         (l.data.expiresAt == null || Number(l.data.expiresAt) > now))
-      .sort((x, y) =>
-        Number(x.data.acquiredAt ?? 0) - Number(y.data.acquiredAt ?? 0) ||
-        (Number(x.id) || 0) - (Number(y.id) || 0) || x.id.localeCompare(y.id));
+      .sort((x, y) => {
+        const byAcquired = Number(x.data.acquiredAt ?? 0) - Number(y.data.acquiredAt ?? 0);
+        if (byAcquired) return byAcquired;
+        const nx = numericId(x.id);
+        const ny = numericId(y.id);
+        if (nx !== null && ny !== null) return nx - ny || x.id.localeCompare(y.id);
+        if (nx !== null) return -1;
+        if (ny !== null) return 1;
+        return x.id.localeCompare(y.id);
+      });
   const countOf = (lots: Lot[], itemId: string, now: number): number =>
     liveLots(lots, itemId, now).reduce((n, l) => n + Number(l.data.quantity), 0);
 
@@ -144,19 +160,27 @@ export function firestorePets(db: Firestore, deps: FirestorePetsDeps): Pets {
     return { lotId: lot.id, remaining: countOf(lots, itemId, now) - 1 };
   };
 
-  /** Grant one unit inside a tx whose lot/user reads are done,
-      consolidating into the identical-provenance lot (migration 56
-      key: item, source, expiry, purchase, unit value, royalty ref)
-      as LOT_UPSERT does; a spent-to-zero lot revives with a fresh
-      acquiredAt. New lots get a deterministic id from the key. */
+  /** Grant one unit inside a tx whose lot/user reads are done.
+      Only predicate-eligible grants consolidate into the identical-
+      provenance lot (migration 56 LOT_PREDICATE / LOT_UPSERT key:
+      item, source, expiry, purchase, unit value, royalty ref); a
+      spent-to-zero lot revives with a fresh acquiredAt, and a new
+      eligible lot gets a deterministic id from the key. Grants here
+      carry null purchase/unit value/royalty, so eligibility is
+      pull/reward/event (shop would need a unit value): the shop
+      return-snack fallback is outside the predicate and PG plain-
+      inserts it, so it gets its own fresh lot doc with a fresh
+      acquiredAt, never merged into an existing shop/null lot. */
   const grantWrite = (
     tx: Transaction, userId: string, lots: Lot[], userData: Doc | null,
     itemId: string, source: string, now: number,
   ): void => {
-    const match = lots.find((l) =>
+    const eligible = itemId !== 'nautilus' &&
+      (source === 'pull' || source === 'reward' || source === 'event');
+    const match = eligible ? lots.find((l) =>
       l.data.itemId === itemId && l.data.source === source &&
       (l.data.expiresAt ?? null) === null && (l.data.purchaseId ?? null) === null &&
-      (l.data.unitCents ?? null) === null && (l.data.royaltyRef ?? null) === null);
+      (l.data.unitCents ?? null) === null && (l.data.royaltyRef ?? null) === null) : undefined;
     if (match) {
       const q = Number(match.data.quantity ?? 0);
       tx.update(inventoryCol(userId).doc(match.id), {
@@ -164,7 +188,18 @@ export function firestorePets(db: Firestore, deps: FirestorePetsDeps): Pets {
         ...(q === 0 ? { acquiredAt: now } : {}),
       });
     } else {
-      const id = `lot_${sha256(`${userId}|${itemId}|${source}`).slice(0, 32)}`;
+      // Eligible: deterministic from the key, so the next grant finds
+      // and consolidates into this lot. Ineligible: unique per grant
+      // (now + how many identical lots already exist, read in this tx,
+      // so a same-ms repeat still mints a distinct doc).
+      const identical = lots.filter((l) =>
+        l.data.itemId === itemId && l.data.source === source &&
+        (l.data.expiresAt ?? null) === null && (l.data.purchaseId ?? null) === null &&
+        (l.data.unitCents ?? null) === null && (l.data.royaltyRef ?? null) === null).length;
+      const key = eligible
+        ? `${userId}|${itemId}|${source}`
+        : `${userId}|${itemId}|${source}|${now}|${identical}`;
+      const id = `lot_${sha256(key).slice(0, 32)}`;
       tx.set(inventoryCol(userId).doc(id), {
         itemId, quantity: 1, source, acquiredAt: now, expiresAt: null,
         purchaseId: null, unitCents: null, royaltyRef: null,
@@ -351,16 +386,26 @@ export function firestorePets(db: Firestore, deps: FirestorePetsDeps): Pets {
 
     stow: (ctx, { beachId, userId }) =>
       runTx('pets.stow', async (tx) => {
-        const [, petDoc, snackDoc, userDoc] = await Promise.all([
+        const [, petDoc, snackDoc, userDoc, bagSnap] = await Promise.all([
           tx.get(beachRef(beachId)),
           tx.get(petRef(beachId)),
           tx.get(snackRef(beachId)),
           tx.get(userRef(userId)),
+          tx.get(bagCol(userId)),
         ]);
         if (!petDoc.exists) return null;
         const pet = petDoc.data() as Doc;
         const userData = (userDoc.data() ?? {}) as Doc;
-        const id = Number(userData.petBagNextId ?? 1);
+        // Mint past every existing bag pet: the counter is authoritative
+        // when seeded (it also skips ids of pets since placed), but if
+        // it is absent/stale — or the user doc is missing so it never
+        // persists — deriving from the bag read here keeps a stow from
+        // reusing an id and overwriting a bag pet.
+        const maxBagId = bagSnap.docs.reduce((max, d) => {
+          const data = d.data() as Doc;
+          return Math.max(max, Number(data.legacyId ?? 0) || 0, numericId(d.id) ?? 0);
+        }, 0);
+        const id = Math.max(Number(userData.petBagNextId ?? 0) || 0, maxBagId + 1);
         const bag: Doc = {
           legacyId: id, species: pet.species, name: pet.name,
           variant: Number(pet.variant ?? 0), appearance: pet.appearance ?? null,
