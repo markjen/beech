@@ -227,9 +227,12 @@ export async function pgIsNewAccount(
  * Verbatim from POST /beaches/:code/visit's transaction (app.ts), with
  * its fail()s returned as outcomes. Non-visited outcomes throw inside
  * the transaction (as fail did) so everything rolls back, and map to
- * the outcome outside — a composed ambient tx is left healthy only on
- * 'visited', matching today's handler. `compose` builds the tx-bound
- * store for the gift/fold commands, as the handler did.
+ * the outcome outside. The outcome error is caught here, so a composed
+ * ambient tx stays healthy on every outcome — safe only because no
+ * writes precede the non-visited outcomes (suspension/rate-limit
+ * checks are reads, and a non-sent gift writes nothing); keep that
+ * ordering if this grows. `compose` builds the tx-bound store for the
+ * gift/fold commands, as the handler did.
  */
 export async function pgVisitBeach(
   db: Db,

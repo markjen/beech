@@ -260,10 +260,14 @@ export interface Beaches {
       the owner's beach rows/docs (creation-capped; a merged account
       can exceed the cap, so this is not assumed <=8). */
   updateMine(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; name?: string; location?: string; home?: boolean }): Promise<void>;
-  /** Remove a non-home beach: beach row locked, its pet stowed to the
-      bag, then delete (links/requests/favorites cascade on Postgres).
-      'home' = refused, nothing written. The Firestore form is the
-      delete-beach cascade saga (plan §5.4) and waits for it (stubs.ts);
+  /** Remove a non-home beach (caller resolved ownership via
+      resolveMine — the delete is by beach id with no owner check, as
+      in today's SQL, so an unresolved id deletes someone else's
+      beach; userId is only the pet-stow target): beach row locked,
+      its pet stowed to the bag, then delete (links/requests/favorites
+      cascade on Postgres). 'home' = refused, nothing written. The
+      Firestore form is the delete-beach cascade saga (plan §5.4) and
+      waits for it (stubs.ts);
       Postgres is the bounded part extracted now. Write-set bound (PG):
       pet stow (<=3 rows) + 1 beach delete + FK cascades. */
   deleteMine(ctx: CommandContext, a: { userId: UserId; beachId: BeachId }): Promise<'deleted' | 'home'>;

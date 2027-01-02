@@ -105,7 +105,9 @@ export const MAPPERS: TableMapper[] = [
       'shape commitment (wave 4 beaches CRUD/shoreWalk): beach doc carries home, items, ' +
       'sections_rev, pier_attached/pier_site, neighbors {left,right} id denorms, ' +
       'stretchEndEligible + stretchKey (padded created_at + id), publicEligible, stars — ' +
-      'migrator populates all, link/unlink/save/delete writers maintain them in-tx',
+      'migrator populates all; link/unlink/save/delete writers maintain them in-tx, and ' +
+      'the on-shore toggle writer must too (on_shore flips both stretchEndEligible and ' +
+      'publicEligible, as does a save: sand null -> saved)',
   }),
   M({
     table: 'neighbors',
@@ -116,7 +118,9 @@ export const MAPPERS: TableMapper[] = [
     ],
     notes:
       'shape commitment (wave 4 shoreWalk): each link also denormalizes onto both beach docs ' +
-      '(neighbors {left,right} ids + stretchEndEligible); migrator populates, link/unlink maintain in-tx',
+      '(neighbors {left,right} ids + stretchEndEligible); migrator populates, link/unlink maintain ' +
+      'both in-tx — and save (sand null -> saved) / on-shore toggle writers must also maintain ' +
+      'stretchEndEligible, since ENDS eligibility flips on saved/on_shore too, not just links',
   }),
   M({
     table: 'neighbor_requests',

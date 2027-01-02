@@ -22,8 +22,12 @@
 //   listMine projection), neighbors {left, right} beach-id denorms
 //   (shoreWalk point-gets, plan §4.6; link/unlink/delete maintain them
 //   in-tx), stretchEndEligible + stretchKey (padded created_at + id,
-//   immutable; stretch-end keyset), publicEligible (on_shore + saved,
-//   maintained by save/on-shore writers), stars counter. The migrator
+//   immutable; stretch-end keyset; eligibility is the PG ENDS predicate
+//   — on_shore, no right neighbor, saved-or-linked — so besides
+//   link/unlink/delete, a save (sand null -> saved) and an on-shore
+//   toggle also flip it and those writers must maintain it in-tx),
+//   publicEligible (on_shore + saved, maintained by save/on-shore
+//   writers), stars counter. The migrator
 //   must populate all of them (registry.ts beach/neighbors notes), else
 //   walk/listMine silently miss beaches.
 // - users/{userId}.beachCount: tx-maintained counter (§4.4), the
@@ -77,7 +81,8 @@
 // identities(userId) for
 // list/revocation, accountLinkCodes(userId) for issue;
 // beaches(stretchEndEligible, stretchKey) for shoreWalk stretch ends,
-// beaches(publicEligible, stars desc, updated_at desc) for publicAnchor,
+// beaches(publicEligible, stars desc, updated_at desc, __name__ asc)
+// for publicAnchor (explicit __name__ asc, not the implicit desc),
 // beaches(owner_id) single-field for listMine/resolveMine/home flip;
 // inbox(seq desc) and notes(legacyId) are single-field. Emulator/fake
 // tests do not enforce indexes — fresh indexed staging DB proves them
@@ -114,7 +119,7 @@
 // transact joins the ambient transaction, matching pg.ts.
 
 import { createHash, randomUUID } from 'node:crypto';
-import type { DocumentReference, Firestore, Transaction } from '@google-cloud/firestore';
+import { FieldPath, type DocumentReference, type Firestore, type Transaction } from '@google-cloud/firestore';
 import { beachJson, normalizeCode, ratingShown, type NodeRow, type Side } from '../shore.js';
 import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
@@ -1363,10 +1368,14 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         ),
       // Most-starred public beach via the publicEligible denorm +
       // stars counter (Appendix C index); updated_at desc tie-break
-      // matches PG's NULLS LAST (Firestore null sorts smallest).
+      // matches PG's NULLS LAST (Firestore null sorts smallest), and
+      // the explicit documentId asc is PG's final b.id tiebreak —
+      // without it Firestore's implicit __name__ follows the last
+      // orderBy (desc) and a full stars+updated_at tie picks the
+      // opposite beach from PG.
       publicAnchor: async () => {
         const snap = await queryGet(
-          db.collection('beaches').where('publicEligible', '==', true).orderBy('stars', 'desc').orderBy('updated_at', 'desc').limit(1),
+          db.collection('beaches').where('publicEligible', '==', true).orderBy('stars', 'desc').orderBy('updated_at', 'desc').orderBy(FieldPath.documentId(), 'asc').limit(1),
         );
         const doc = snap.docs[0];
         return doc ? beachRow(doc.id, doc.data() as Doc) : null;

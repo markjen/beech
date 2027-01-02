@@ -57,7 +57,10 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'beaches.allowance',
   // Visit commits gift + note + rating + inbox together; the gift
   // waits on inventory lots, and note-limit counts / note suspension
-  // have no committed Firestore shape yet.
+  // have no committed Firestore shape yet. Its Firestore form is also
+  // the writer of the beaches/{id}.rating_count/rating_avg counters
+  // readModels.beachRating reads (wave 4): maintain them in-tx from
+  // the rating upsert delta, or beachRating silently goes stale.
   'comms.visitBeach',
   // items/{id}.voteCount counter (§4.4) has no writer until toggleVote's
   // Firestore form lands; reading an unmaintained counter would lie.

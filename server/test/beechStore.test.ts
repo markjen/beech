@@ -816,6 +816,19 @@ describe('BeechStore wave 4 beaches CRUD + shoreWalk (Postgres)', () => {
     const anchor = await store.readModels.publicAnchor(ctx);
     expect(anchor).not.toBeNull();
     expect(anchor!.on_shore && anchor!.saved).toBe(true);
+    // Stretch crossing: a far-future stretch d-e is the wrap target
+    // (greatest stretch-end key), so a long rightward walk from a —
+    // through every other seeded stretch, hence no exact sequence —
+    // reaches d unlinked with e linked right after it.
+    const d = await seedBeach(owner, codeOf(), { saved: true, createdAt: ctx.now + 100_000_000_000 });
+    const e = await seedBeach(owner, codeOf(), { saved: true, createdAt: ctx.now + 100_000_001_000 });
+    await store.beaches.linkNeighbors(ctx, { a: d, side: 'right', b: e });
+    const long = await store.readModels.shoreWalk(ctx, { from: aRow, dirs: ['right'], count: 500 });
+    const at = long.right.findIndex((s) => s.id === d);
+    expect(at).toBeGreaterThan(1); // past b, c: crossed at least one stretch boundary
+    expect(long.right[at].linked).toBe(false);
+    expect(long.right[at + 1]?.id).toBe(e);
+    expect(long.right[at + 1]?.linked).toBe(true);
   });
 
   it('visitBeach commits rating/note/gift together; outcomes roll back', async () => {
@@ -853,6 +866,15 @@ describe('BeechStore wave 4 beaches CRUD + shoreWalk (Postgres)', () => {
 
     // Gift not owned: whole visit rolls back, note included.
     expect(await visit({ note: 'again', item: 'pebble' })).toEqual({ status: 'gift-not-owned' });
+    expect(await db.query('SELECT 1 FROM notes WHERE from_id = $1', [visitor])).toHaveLength(1);
+
+    // Note rate limits: hour scope, then beach-day scope; neither
+    // writes a note.
+    expect(await visit({ note: 'spam', notesPerHour: 0 })).toEqual({ status: 'note-rate-limited', scope: 'hour' });
+    expect(await visit({ note: 'spam', notesPerBeachDay: 0 })).toEqual({ status: 'note-rate-limited', scope: 'beach-day' });
+    expect(await db.query('SELECT 1 FROM notes WHERE from_id = $1', [visitor])).toHaveLength(1);
+    // Gift rate limit: masked as its own outcome, note rolls back too.
+    expect(await visit({ note: 'again', item: 'pebble', giftPerHourLimit: 0 })).toEqual({ status: 'gift-rate-limited' });
     expect(await db.query('SELECT 1 FROM notes WHERE from_id = $1', [visitor])).toHaveLength(1);
 
     // Note suspension is checked under the sender lock.
