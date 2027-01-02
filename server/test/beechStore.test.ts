@@ -1,5 +1,5 @@
 // BeechStore contract tests (Firestore migration #330): implemented
-// commands (Stage 1 exemplars + Stage 3 wave 1 reads) behave exactly as
+// commands (Stage 1 exemplars + Stage 3 waves 1-2) behave exactly as
 // the code they were lifted from, everything else is a tracked
 // NotImplemented, DATA_BACKEND parsing fails fast, and the raw-SQL
 // ratchet holds its baseline.
@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 77 declared - 6
-    // implemented = 71 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 81 declared - 13
+    // implemented = 68 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', ReadModels: 'readModels',
@@ -172,9 +172,12 @@ describe('BeechStore exemplars (Postgres)', () => {
     const implemented = [
       'beaches.byCode', 'beaches.byId', 'money.balance', 'money.credit',
       'accounts.sessionUser', 'readModels.voteCounts',
+      'beaches.star', 'beaches.unstar', 'beaches.listFavorites',
+      'beaches.linkNeighbors', 'readModels.voteCount', 'readModels.myVote',
+      'readModels.toggleVote',
     ];
-    expect(declared.length).toBe(77);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(71);
+    expect(declared.length).toBe(81);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(68);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -185,6 +188,119 @@ describe('BeechStore exemplars (Postgres)', () => {
     for (const cmd of implemented) {
       expect(NOT_IMPLEMENTED_COMMANDS).not.toContain(cmd);
     }
+  });
+});
+
+describe('BeechStore wave 2 beaches/social (Postgres)', () => {
+  async function seedBeach(owner: string, code: string): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [id, owner, code, `Beach ${code}`, ctx.now],
+    );
+    return id;
+  }
+
+  it('star folds one owner inbox row on first-ever star only; unstar/re-star never re-notifies', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const starrer = await seedUser();
+    const beach = await seedBeach(owner, 'STAR01');
+    const star = (now: number) =>
+      store.beaches.star({ now }, { userId: starrer, beachId: beach, ownerId: owner, day: '2027-01-01' });
+
+    await star(ctx.now);
+    await star(ctx.now + 1000); // re-star while starred: no-op
+    let inbox = await db.query<{ count: number; actor_id: string }>(
+      "SELECT count, actor_id FROM inbox WHERE user_id = $1 AND kind = 'star' AND beach_id = $2",
+      [owner, beach],
+    );
+    expect(inbox).toEqual([{ count: 1, actor_id: starrer }]);
+    expect((await store.beaches.listFavorites(ctx, { userId: starrer })).map((r) => r.id)).toEqual([beach]);
+
+    await store.beaches.unstar(ctx, { userId: starrer, beachId: beach });
+    expect(await store.beaches.listFavorites(ctx, { userId: starrer })).toEqual([]);
+    // star_first survives unstar, so starring again is not a new star.
+    await star(ctx.now + 2000);
+    inbox = await db.query("SELECT count, actor_id FROM inbox WHERE user_id = $1 AND kind = 'star' AND beach_id = $2", [owner, beach]);
+    expect(inbox).toEqual([{ count: 1, actor_id: starrer }]);
+    const first = await db.query<{ at: string }>('SELECT at FROM star_first WHERE user_id = $1 AND beach_id = $2', [starrer, beach]);
+    expect(Number(first[0].at)).toBe(ctx.now);
+  });
+
+  it('star from a blocked user writes the favorite but no inbox row', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const starrer = await seedUser();
+    const beach = await seedBeach(owner, 'STAR02');
+    await db.query('INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES ($1, $2, $3)', [owner, starrer, ctx.now]);
+    await store.beaches.star(ctx, { userId: starrer, beachId: beach, ownerId: owner, day: '2027-01-01' });
+    expect((await store.beaches.listFavorites(ctx, { userId: starrer })).map((r) => r.id)).toEqual([beach]);
+    expect(await db.query('SELECT 1 FROM inbox WHERE user_id = $1', [owner])).toEqual([]);
+  });
+
+  it('listFavorites is newest-star first', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const starrer = await seedUser();
+    const older = await seedBeach(owner, 'FAV001');
+    const newer = await seedBeach(owner, 'FAV002');
+    await store.beaches.star({ now: ctx.now }, { userId: starrer, beachId: older, ownerId: owner, day: '2027-01-01' });
+    await store.beaches.star({ now: ctx.now + 1000 }, { userId: starrer, beachId: newer, ownerId: owner, day: '2027-01-01' });
+    expect((await store.beaches.listFavorites(ctx, { userId: starrer })).map((r) => r.id)).toEqual([newer, older]);
+  });
+
+  it('linkNeighbors links both ends, clears obsolete requests, reports already/taken', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const a = await seedBeach(owner, 'LINK0A');
+    const b = await seedBeach(owner, 'LINK0B');
+    const c = await seedBeach(owner, 'LINK0C');
+    // Request side = where to_beach would sit on from_beach. The link
+    // (b on a's left) kills: a asking b, and c asking a onto c's right
+    // (c would sit on a's left). c asking a onto c's left survives —
+    // c would sit on a's right, still free.
+    await db.query(
+      `INSERT INTO neighbor_requests (from_beach, to_beach, side, created_at) VALUES
+       ($1, $2, 'left', $4), ($3, $1, 'left', $4), ($3, $1, 'right', $4)`,
+      [a, b, c, ctx.now],
+    );
+    expect(await store.beaches.linkNeighbors(ctx, { a, side: 'left', b })).toBe('linked');
+    const links = await db.query<{ beach_id: string; side: string; neighbor_beach_id: string }>(
+      'SELECT beach_id, side, neighbor_beach_id FROM neighbors WHERE beach_id IN ($1, $2) ORDER BY beach_id, side',
+      [a, b],
+    );
+    expect(links).toHaveLength(2);
+    expect(links).toContainEqual({ beach_id: a, side: 'left', neighbor_beach_id: b });
+    expect(links).toContainEqual({ beach_id: b, side: 'right', neighbor_beach_id: a });
+    const reqs = await db.query<{ from_beach: string; to_beach: string; side: string }>(
+      'SELECT from_beach, to_beach, side FROM neighbor_requests WHERE from_beach IN ($1, $2, $3) OR to_beach IN ($1, $2, $3)',
+      [a, b, c],
+    );
+    expect(reqs).toEqual([{ from_beach: c, to_beach: a, side: 'left' }]);
+
+    // Already neighbors (either direction) and side-taken are outcomes,
+    // not throws, and write nothing.
+    expect(await store.beaches.linkNeighbors(ctx, { a, side: 'right', b })).toBe('already');
+    // b's right is taken by a, so d cannot take b on d's left.
+    const d = await seedBeach(owner, 'LINK0D');
+    expect(await store.beaches.linkNeighbors(ctx, { a: d, side: 'left', b })).toBe('taken');
+    const after = await db.query('SELECT 1 FROM neighbors WHERE beach_id = $1 OR neighbor_beach_id = $1', [d]);
+    expect(after).toEqual([]);
+  });
+
+  it('vote toggle/count/myVote round-trip', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const other = await seedUser();
+    expect(await store.readModels.myVote(ctx, { itemId: 'wave2-shell', userId: user })).toBe(false);
+    expect(await store.readModels.toggleVote(ctx, { itemId: 'wave2-shell', userId: user })).toBe(true);
+    expect(await store.readModels.toggleVote(ctx, { itemId: 'wave2-shell', userId: other })).toBe(true);
+    expect(await store.readModels.voteCount(ctx, { itemId: 'wave2-shell' })).toBe(2);
+    expect(await store.readModels.myVote(ctx, { itemId: 'wave2-shell', userId: user })).toBe(true);
+    expect(await store.readModels.toggleVote(ctx, { itemId: 'wave2-shell', userId: user })).toBe(false);
+    expect(await store.readModels.voteCount(ctx, { itemId: 'wave2-shell' })).toBe(1);
+    expect(await store.readModels.myVote(ctx, { itemId: 'wave2-shell', userId: user })).toBe(false);
   });
 });
 

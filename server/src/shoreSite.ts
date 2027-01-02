@@ -48,10 +48,7 @@ import {
   howToGet,
   listComments,
   myCommentIds,
-  myVote,
   RARITY_LABEL,
-  toggleVote,
-  voteCount,
 } from './itemCatalog.js';
 import { createRateLimiter, logEvent } from './observability.js';
 import { BEACH, NODE, imageVersion, isPublic, normalizeCode, shoreGraph, type NodeRow, type Step } from './shore.js';
@@ -923,7 +920,7 @@ ${
   app.get('/items/:id{[a-z0-9-]+}', async (c) => {
     const item = catalogItemById(c.req.param('id'));
     if (!item) return itemNotFound(c);
-    const [votes, creator, comments] = await Promise.all([voteCount(db, item.id), creatorForItem(db, item.id), listComments(db, item.id)]);
+    const [votes, creator, comments] = await Promise.all([store.readModels.voteCount({ now: now() }, { itemId: item.id }), creatorForItem(db, item.id), listComments(db, item.id)]);
     const url = abs(c, `/items/${item.id}`);
     const main =
       catalogDetailHtml({ item, votes, creator, comments }, itemLinks, game) +
@@ -952,7 +949,10 @@ ${
     const item = catalogItemById(c.req.param('id'));
     if (!item) return c.json({ error: 'No such item.' }, 404);
     const user = c.get('submitter');
-    const [voted, votes] = await Promise.all([myVote(db, item.id, user.id), voteCount(db, item.id)]);
+    const [voted, votes] = await Promise.all([
+      store.readModels.myVote({ now: now() }, { itemId: item.id, userId: user.id }),
+      store.readModels.voteCount({ now: now() }, { itemId: item.id }),
+    ]);
     return c.json({ voted, votes });
   });
   app.post('/items/:id{[a-z0-9-]+}/vote', submissionSession, async (c) => {
@@ -960,8 +960,8 @@ ${
     if (!item) return c.json({ error: 'No such item.' }, 404);
     const user = c.get('submitter');
     if (!voteLimiter(user.id)) return c.json({ error: 'Slow down a little.' }, 429, { 'Retry-After': '60' });
-    const voted = await toggleVote(db, item.id, user.id, now());
-    return c.json({ voted, votes: await voteCount(db, item.id) });
+    const voted = await store.readModels.toggleVote({ now: now() }, { itemId: item.id, userId: user.id });
+    return c.json({ voted, votes: await store.readModels.voteCount({ now: now() }, { itemId: item.id }) });
   });
   app.get('/items/:id{[a-z0-9-]+}/comments', submissionSession, async (c) => {
     const item = catalogItemById(c.req.param('id'));
