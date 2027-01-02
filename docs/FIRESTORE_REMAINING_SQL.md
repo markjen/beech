@@ -1,4 +1,4 @@
-# Remaining raw SQL — audit at ratchet 313
+# Remaining raw SQL — audit at ratchet 313, remaining 5 after wave 9b + merge extraction
 
 Firestore migration plan §3, tracking issue #330. Audited 2027-01-01 at
 `0c42ac3` (wave 5 merch/admin, PR #363), when
@@ -12,6 +12,22 @@ ratchet baseline by exactly its migrated sites. Waves 6 (pets, 49 incl.
 leaderboard), 7 (push+live+shore, 38), and 8 (admin remainder+ledger,
 47) have since landed: ratchet 179, leaving app gameplay remainder 91 +
 itemSubmissions/paidPulls 5 extractable, 82 saga-blocked, 1 offline.
+Wave 9a (app gameplay part 1, PR #369, 61 sites: checkpoints/castle
+designs, pulls/paid pulls, dig, guide/referrals, submission sessions)
+landed at ratchet 118, and wave 9b (final extractable remainder, 35
+sites: player write locks 2, dev age/grant 5, away/seen 2, neighbor
+requests/unlink 8, code rotation 2, pier land/lift 5, copy source/
+write-onto/copy 9, shore-account summary 2) brought the ratchet to 83,
+and the merge extraction (PR #370: `accountMerge.ts` behind
+`accounts.planMerge`/`executeMerge` with the §5.1 freeze/job/session-
+generation hardening, migration 61; its app lock-loop site overlaps
+wave 9b's player-lock count by 1) brings it to **5 with zero
+extractable sites remaining**: 4 saga-blocked (admin system-message
+fan-out 2, admin beach cascade delete 1, `DELETE /account` 1) + 1
+offline (`migrations.ts` runner). The Firestore merge saga steps
+remain a tracked gap in `stubs.ts`. Ratchet zero now needs the
+remaining plan §5 sagas plus the explicit migrations-runner
+exclusion, not another extraction wave.
 
 ## Classification
 
@@ -23,9 +39,10 @@ itemSubmissions/paidPulls 5 extractable, 82 saga-blocked, 1 offline.
 | **total** | **313** | |
 
 Saga-blocked detail: `accountMerge.ts` 78 (plan 21 incl. helpers, execute
-55 incl. `retire`, `userRow`/`count` 2 — plan §5.1 merge saga; the
-`accounts.planMerge`/`executeMerge` commands are already declared and
-tracked in `stubs.ts`), admin `POST /system-messages` 2 (fan-out insert
+55 incl. `retire`, `userRow`/`count` 2 — plan §5.1 merge saga; landed
+behind `accounts.planMerge`/`executeMerge` in PR #370, Postgres atomic
+form in `store/pgMerge.ts`, Firestore saga steps tracked in
+`stubs.ts`), admin `POST /system-messages` 2 (fan-out insert
 into every user's inbox, plan §5.4), admin `DELETE /beaches/:id` 1
 (cascade delete, same saga as `beaches.deleteMine`), and
 `DELETE /account` 1 (user cascade delete, `accounts.deleteAccount`).

@@ -88,8 +88,8 @@ import {
 } from './auth.js';
 import { toBytes, type Db } from './db.js';
 import { createPgStore } from './store/pg.js';
-import { LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW, type WebOrder } from './store/store.js';
-import { BEACH, NODE, SIDES, beachJson, isPublic, normalizeCode, shoreGraph, type NodeRow, type Side } from './shore.js';
+import { LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW, type UnitOfWork, type WebOrder } from './store/store.js';
+import { SIDES, beachJson, isPublic, normalizeCode, shoreGraph, type Side } from './shore.js';
 import {
   BadBlob,
   CHECKPOINT_BYTES_PER_USER,
@@ -614,7 +614,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const { hours, beach } = await body<{ hours?: number; beach?: string }>(c);
     const h = Math.max(0, Math.min(24 * 60, Number(hours) || 0));
     const id = await mine(c, beach);
-    await db.query('UPDATE beach SET simulated_until = $2, here_until = NULL WHERE id = $1', [id, liveClock() - h * 3600000]);
+    await store.beaches.ageBeachForDev(sctx(), { beachId: id, simulatedUntil: liveClock() - h * 3600000 });
     return c.body(null, 204);
   });
 
@@ -626,34 +626,15 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // a one-of-a-kind item can only be granted while nobody owns it, and
     // the grant claims it: without the claim a later draw would claim it
     // for someone else and then crash on the inventory index (migration 51)
-    let release: (() => Promise<void>) | null = null;
-    if (item && itemRarity(item) === 'unique') {
-      const me = c.get('user').id;
-      const now = cfg.now?.() ?? Date.now();
-      const name = (await db.query<{ name: string }>('SELECT name FROM users WHERE id = $1', [me]))[0]?.name ?? '';
-      const won = await db.query(
-        `INSERT INTO unique_items (item_id, owner_id, found_by, found_at) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (item_id) DO UPDATE SET owner_id = EXCLUDED.owner_id, found_by = EXCLUDED.found_by, found_at = EXCLUDED.found_at
-          WHERE unique_items.owner_id IS NULL
-         RETURNING item_id`,
-        [item, me, name, now],
-      );
-      if (!won[0]) return c.json({ error: 'someone already owns that' }, 409);
-      release = async () => {
-        await db.query('UPDATE unique_items SET owner_id = NULL WHERE item_id = $1 AND owner_id = $2 AND found_at = $3', [item, me, now]);
-      };
-    }
-    try {
-      await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, $2, $3, 'gift', $4)", [
-        c.get('user').id,
-        item,
-        release ? 1 : Math.max(1, Math.min(10, Number(quantity) || 1)),
-        cfg.now?.() ?? Date.now(),
-      ]);
-    } catch (e) {
-      await release?.();
-      throw e;
-    }
+    const outcome = await store.economy.devGrantItem(
+      { now: cfg.now?.() ?? Date.now(), nowAfterLock: () => cfg.now?.() ?? Date.now() },
+      {
+        userId: c.get('user').id, item: item!,
+        quantity: Math.max(1, Math.min(10, Number(quantity) || 1)),
+        unique: itemRarity(item!) === 'unique',
+      },
+    );
+    if (outcome === 'unique-owned') return c.json({ error: 'someone already owns that' }, 409);
     return c.body(null, 204);
   });
 
@@ -683,10 +664,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // tabs share), and a new tab, device or app sign-in claims its own.
   // GET is the heartbeat: the holder asks every 30 s whether it still is
   // the editor, and learns promptly when another instance took over.
-  const withPlayerWriteLock = <T>(userId: string, fn: (tx: Db) => Promise<T>): Promise<T> =>
-    db.withTransaction(async (tx) => {
-      await tx.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId]);
-      return fn(tx);
+  const withPlayerWriteLock = <T>(userId: string, fn: (uow: UnitOfWork) => Promise<T>): Promise<T> =>
+    store.transact(async (uow) => {
+      await uow.accounts.lockForWrite(sctx(), { userId });
+      return fn(uow);
     });
 
   app.post('/edit-session', requireUser, async (c) => {
@@ -705,12 +686,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   });
 
   /** Refuse a beach edit from an instance that isn't the current editor. */
-  const requireEditToken = async (c: Context<Env>, q: Db = db): Promise<void> => {
+  const requireEditToken = async (c: Context<Env>, bound: UnitOfWork = store): Promise<void> => {
     const sent = c.req.header('X-Edit-Token');
     // no token at all: an app from before edit sessions — it can't prove it
     // is the editor, so it reloads to save (the same 426 as other old apps)
     if (!sent) outdated(c, 'no X-Edit-Token');
-    const active = await createPgStore(q).accounts.checkEditSession(sctx(), { userId: c.get('user').id, token: sent!, touch: false });
+    const active = await bound.accounts.checkEditSession(sctx(), { userId: c.get('user').id, token: sent!, touch: false });
     if (!active) fail(409, 'fenced');
   };
   /**
@@ -719,10 +700,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
    * takeover (POST /edit-session) can't land between the token check and
    * the write (specs/tla/BeachEditing.tla: OnlyEditorWrites, WithinBag).
    */
-  const asEditor = <T>(c: Context<Env>, fn: (tx: Db) => Promise<T>): Promise<T> =>
-    withPlayerWriteLock(c.get('user').id, async (tx) => {
-      await requireEditToken(c, tx);
-      return fn(tx);
+  const asEditor = <T>(c: Context<Env>, fn: (uow: UnitOfWork) => Promise<T>): Promise<T> =>
+    withPlayerWriteLock(c.get('user').id, async (uow) => {
+      await requireEditToken(c, uow);
+      return fn(uow);
     });
 
   // Cross-platform account linking (docs/STEAM.md): generate a 10-minute code on
@@ -1169,8 +1150,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       .json()
       .then((b) => (b as { force?: unknown }).force === true)
       .catch(() => false);
-    const taken = await withPlayerWriteLock(c.get('user').id, (tx) =>
-      createPgStore(tx).beaches.takeLease({ now: liveClock() }, { beachId, holder, force, ttlMs: LEASE_TTL_MS }),
+    const taken = await withPlayerWriteLock(c.get('user').id, (uow) =>
+      uow.beaches.takeLease({ now: liveClock() }, { beachId, holder, force, ttlMs: LEASE_TTL_MS }),
     );
     if (!taken.ok) return c.json({ error: 'lease' }, 409);
     return c.json({ ok: true, expiresAt: taken.expiresAt });
@@ -1189,40 +1170,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // "While you were away" (docs/LIVE_SIM.md): what the sea did to one of your
   // beaches since you last opened it, as one summary. `seen` marks it read.
   const away = async (c: Context<Env>, beachId: string) => {
-    const rows = await db.query<{
-      from_at: string | null;
-      to_at: string | null;
-      tides: string | null;
-      lost: string | null;
-      brought: string | null;
-      n: string;
-      checkpoint: string | null;
-    }>(
-      `SELECT MIN(e.from_at) AS from_at, MAX(e.to_at) AS to_at, SUM(e.tides) AS tides, SUM(e.lost) AS lost, SUM(e.brought) AS brought,
-              COUNT(*) AS n,
-              (SELECT e2.checkpoint FROM beach_events e2 JOIN checkpoints k ON k.id = e2.checkpoint
-                WHERE e2.beach_id = $1 AND e2.created_at > COALESCE(b.owner_seen_at, 0) ORDER BY e2.id DESC LIMIT 1) AS checkpoint
-         FROM beach b JOIN beach_events e ON e.beach_id = b.id
-        WHERE b.id = $1 AND e.created_at > COALESCE(b.owner_seen_at, 0)
-        GROUP BY b.id, b.owner_seen_at`,
-      [beachId],
-    );
-    const r = rows[0];
-    if (!r || Number(r.n) === 0) return c.json({ away: null });
-    return c.json({
-      away: {
-        from: Number(r.from_at),
-        to: Number(r.to_at),
-        highTides: Number(r.tides),
-        lost: Number(r.lost),
-        broughtIn: Number(r.brought),
-        // "Before the tide": put it back as it was
-        checkpoint: r.checkpoint,
-      },
-    });
+    const summary = await store.beaches.awaySummary(sctx(), { beachId });
+    return c.json({ away: summary });
   };
   const seen = async (c: Context<Env>, beachId: string) => {
-    await db.query('UPDATE beach SET owner_seen_at = $2 WHERE id = $1', [beachId, liveClock()]);
+    await store.beaches.markAwaySeen(sctx(), { beachId });
     return c.body(null, 204);
   };
   app.get('/beach/away', requireUser, async (c) => away(c, await homeOf(c.get('user').id)));
@@ -1230,8 +1182,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   /** how many beaches you may have: one, plus each extra beach you own
       (beaches.allowance; ctx.now is Date.now(), as the helper read) */
-  const allowance = async (user: string, q: Db = db): Promise<number> =>
-    createPgStore(q).beaches.allowance({ now: Date.now() }, { userId: user });
+  const allowance = async (user: string, bound: UnitOfWork = store): Promise<number> =>
+    bound.beaches.allowance({ now: Date.now() }, { userId: user });
   /** my home beach (its id is mine unless I've made another beach home) */
   const homeOf = async (user: string): Promise<string> =>
     (await store.beaches.resolveMine(sctx(), { userId: user })) ?? user;
@@ -1273,19 +1225,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   app.get('/neighbors', requireUser, async (c) => {
     const me = await mine(c, c.req.query('beach'));
-    const [self, left, right, outgoing, incoming] = await Promise.all([
+    const [self, left, right, { outgoing, incoming }] = await Promise.all([
       nodeById(me),
       linked(me, 'left'),
       linked(me, 'right'),
-      db.query<NodeRow & { side: Side }>(
-        `SELECT r.side, ${NODE} FROM neighbor_requests r JOIN ${BEACH} ON b.id = r.to_beach WHERE r.from_beach = $1`,
-        [me],
-      ),
-      db.query<NodeRow & { side: Side }>(
-        `SELECT r.side, ${NODE} FROM neighbor_requests r JOIN ${BEACH} ON b.id = r.from_beach
-          WHERE r.to_beach = $1 ORDER BY r.created_at DESC LIMIT 50`,
-        [me],
-      ),
+      store.beaches.neighborRequests(sctx(), { beachId: me }),
     ]);
     const out = (s: Side) => {
       const r = outgoing.find((x) => x.side === s);
@@ -1319,12 +1263,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if ((await linked(me, opposite(side)))?.id === them!.id) fail(409, `they're already your ${opposite(side)} neighbor`);
     if (await linked(them!.id, opposite(side))) fail(409, `their ${opposite(side)} side is taken`);
     if (await blocked(them!.owner_id, c.get('user').id)) fail(403, 'that didn’t go through');
-    const theirs = await db.query('SELECT 1 FROM neighbor_requests WHERE from_beach = $1 AND to_beach = $2 AND side = $3', [
-      them!.id,
-      me,
-      opposite(side),
-    ]);
-    if (theirs.length || them!.owner_id === c.get('user').id) {
+    const theirs = await store.beaches.hasNeighborRequest(sctx(), {
+      fromBeach: them!.id, toBeach: me, side: opposite(side),
+    });
+    if (theirs || them!.owner_id === c.get('user').id) {
       await link(me, side, them!.id);
       // they asked first: tell them it happened (not for your own beaches)
       if (them!.owner_id !== c.get('user').id) await inboxRow(them!.owner_id, 'neighbor_linked', c.get('user').id, them!.id, { code: (await nodeById(me))?.code });
@@ -1332,16 +1274,10 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     }
     // the request and its inbox row in one statement
     const mineNode = await nodeById(me);
-    await db.query(
-      `WITH r AS (
-         INSERT INTO neighbor_requests (from_beach, to_beach, side, created_at) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (from_beach, side) DO UPDATE SET to_beach = EXCLUDED.to_beach, created_at = EXCLUDED.created_at
-         RETURNING 1
-       )
-       INSERT INTO inbox (user_id, kind, actor_id, beach_id, payload, created_at)
-       SELECT $5, 'neighbor_request', $6, $2, $7::jsonb, $4 FROM r`,
-      [me, them!.id, side, Date.now(), them!.owner_id, c.get('user').id, JSON.stringify({ code: mineNode?.code, side: opposite(side), beach: them!.id })],
-    );
+    await store.beaches.askNeighbor({ now: Date.now() }, {
+      fromBeach: me, toBeach: them!.id, side,
+      fromOwnerId: c.get('user').id, toOwnerId: them!.owner_id, code: mineNode?.code,
+    });
     return c.json({ status: 'asked', neighbor: beachJson(them!) });
   });
 
@@ -1350,21 +1286,19 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const me = await mine(c, c.req.query('beach'));
     const them = await nodeByCode(c.req.param('code') ?? '');
     if (!them) fail(404, 'no beach has that code');
-    const req = (
-      await db.query<{ side: Side }>('SELECT side FROM neighbor_requests WHERE from_beach = $1 AND to_beach = $2', [them!.id, me])
-    )[0];
-    if (!req) fail(404, 'that request is gone');
-    // they asked for me on their req.side, so they go on my other side
-    if (await linked(me, opposite(req!.side))) fail(409, `your ${opposite(req!.side)} side is taken: move them away first`);
-    await link(them!.id, req!.side, me);
+    const reqSide = await store.beaches.neighborRequestSide(sctx(), { fromBeach: them!.id, toBeach: me });
+    if (!reqSide) fail(404, 'that request is gone');
+    // they asked for me on their reqSide, so they go on my other side
+    if (await linked(me, opposite(reqSide!))) fail(409, `your ${opposite(reqSide!)} side is taken: move them away first`);
+    await link(them!.id, reqSide!, me);
     if (them!.owner_id !== c.get('user').id) await inboxRow(them!.owner_id, 'neighbor_linked', c.get('user').id, them!.id, { code: (await nodeById(me))?.code });
-    return c.json({ side: opposite(req!.side), neighbor: beachJson(them!) });
+    return c.json({ side: opposite(reqSide!), neighbor: beachJson(them!) });
   });
 
   app.delete('/neighbors/requests/:code', requireUser, async (c) => {
     const me = await mine(c, c.req.query('beach'));
     const them = await nodeByCode(c.req.param('code') ?? '');
-    if (them) await db.query('DELETE FROM neighbor_requests WHERE from_beach = $1 AND to_beach = $2', [them.id, me]);
+    if (them) await store.beaches.declineNeighborRequest(sctx(), { fromBeach: them.id, toBeach: me });
     return c.body(null, 204);
   });
 
@@ -1372,12 +1306,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.delete('/neighbors/:side', requireUser, async (c) => {
     const side = parseSide(c);
     const me = await mine(c, c.req.query('beach'));
-    await db.query('DELETE FROM neighbors WHERE (beach_id = $1 AND side = $2) OR (neighbor_beach_id = $1 AND side = $3)', [
-      me,
-      side,
-      opposite(side),
-    ]);
-    await db.query('DELETE FROM neighbor_requests WHERE from_beach = $1 AND side = $2', [me, side]);
+    await store.beaches.unlinkNeighbor(sctx(), { beachId: me, side });
     return c.body(null, 204);
   });
 
@@ -2070,8 +1999,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     for (let attempt = 0; attempt < 5; attempt++) {
       const code = newNeighborCode();
       try {
-        await db.query('UPDATE beach SET code = $1 WHERE id = $2', [code, me]);
-        if (me === c.get('user').id) await db.query('UPDATE users SET neighbor_code = $1 WHERE id = $2', [code, me]).catch(() => {});
+        await store.beaches.rotateCode(sctx(), { beachId: me, userId: c.get('user').id, code });
         return c.json({ code });
       } catch {
         /* collision: try another */
@@ -2159,19 +2087,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.put('/beaches/mine/:id/pier', requireUser, async (c) => {
     const me = c.get('user').id;
     const id = await mine(c, c.req.param('id'));
-    await asEditor(c, async (tx) => {
-      await tx.query('SELECT id FROM beach WHERE id = $1 FOR NO KEY UPDATE', [id]);
-      const sides = await tx.query<{ side: Side; owner_id: string }>(
-        `SELECT n.side, nb.owner_id FROM neighbors n JOIN beach nb ON nb.id = n.neighbor_beach_id
-          WHERE n.beach_id = $1 FOR SHARE OF n, nb`,
-        [id],
-      );
-      const own = (s: Side) => sides.some((r) => r.side === s && r.owner_id === me);
-      if (!own('left') || !own('right')) fail(409, 'a pier needs one of your beaches on each side');
-      if ((await tx.query('SELECT 1 FROM beach_piers WHERE beach_id = $1', [id])).length) fail(409, 'this beach already has a pier');
-      const { owned, placed } = await createPgStore(tx).beaches.pierCounts(sctx(), { userId: me });
-      if (owned <= placed) fail(409, 'no pier in your bag');
-      await tx.query('INSERT INTO beach_piers (beach_id, owner_id, placed_at) VALUES ($1, $2, $3)', [id, me, clock()]);
+    await asEditor(c, async (uow) => {
+      const outcome = await uow.beaches.landPier(sctx(), { beachId: id, userId: me });
+      if (outcome === 'no-own-neighbors') fail(409, 'a pier needs one of your beaches on each side');
+      if (outcome === 'already') fail(409, 'this beach already has a pier');
+      if (outcome === 'no-pier-in-bag') fail(409, 'no pier in your bag');
     });
     return c.json({ pier: 'active', piers: await store.beaches.pierCounts(sctx(), { userId: me }) });
   });
@@ -2180,9 +2100,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.delete('/beaches/mine/:id/pier', requireUser, async (c) => {
     const me = c.get('user').id;
     const id = await mine(c, c.req.param('id'));
-    await asEditor(c, async (tx) => {
-      const gone = await tx.query('DELETE FROM beach_piers WHERE beach_id = $1 AND owner_id = $2 RETURNING beach_id', [id, me]);
-      if (!gone.length) fail(404, 'no pier on this beach');
+    await asEditor(c, async (uow) => {
+      const gone = await uow.beaches.liftPier(sctx(), { beachId: id, userId: me });
+      if (!gone) fail(404, 'no pier on this beach');
     });
     return c.json({ pier: null, piers: await store.beaches.pierCounts(sctx(), { userId: me }) });
   });
@@ -2258,7 +2178,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     return name;
   };
   /** named checkpoints you may keep: 5 for each beach of your allowance */
-  const checkpointLimitOf = async (user: string, q: Db = db) => checkpointLimit(await allowance(user, q));
+  const checkpointLimitOf = async (user: string, bound: UnitOfWork = store) => checkpointLimit(await allowance(user, bound));
   const inspect = (bytes: Uint8Array) => {
     try {
       return inspectBlob(bytes);
@@ -2280,8 +2200,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // Placed-item validation reads (economy.ownedCounts/itemsElsewhere):
   // what you own of each item, and what's on your beaches other than
   // the target (piers/sections count across all beaches, as before).
-  const fitOf = async (user: string, need: Record<string, number>, target: string, q: Db = db) => {
-    const bound = createPgStore(q);
+  const fitOf = async (user: string, need: Record<string, number>, target: string, bound: UnitOfWork = store) => {
     const owned = await bound.economy.ownedCounts({ now: clock() }, { userId: user });
     const elsewhere = await bound.economy.itemsElsewhere(sctx(), { userId: user, exceptBeachId: target });
     return { need, owned, elsewhere, short: shortfall(need, owned, elsewhere) };
@@ -2469,61 +2388,16 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
    * copy, so the two can't drift.
    */
   const writeOnto = async (
-    tx: Db,
+    uow: UnitOfWork,
     target: string,
     bytes: Uint8Array,
     info: { nx: number; ny: number },
     placed: Record<string, number>,
     beforeName: string,
-    copied?: { from: string; code: string; version: number },
-  ) => {
-    const current = (await tx.query<{ sand: unknown }>('SELECT sand FROM beach WHERE id = $1 AND sand IS NOT NULL', [target]))[0];
-    let before: { items: Record<string, number>; objects: number } = { items: {}, objects: 0 };
-    if (current) {
-      try {
-        before = inspectBlob(toBytes(current.sand));
-      } catch {
-        /* an unreadable old save: keep it, uncounted */
-      }
-    }
-    const now = clock();
-    const rows = await tx.query<{ version: number; epoch: number; undo: string | null }>(
-      `WITH snap AS (
-         INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, from_name, location, nx, ny, sand, bytes, items, objects, created_at, origin_beach_id)
-         SELECT $1, owner_id, $2, 'auto', 'beach', id, name, location, nx, ny, sand, octet_length(sand), $3, $4, $5, id
-           FROM beach WHERE id = $6 AND sand IS NOT NULL
-         ON CONFLICT (from_beach) WHERE kind = 'auto' DO UPDATE SET
-           name = EXCLUDED.name, from_name = EXCLUDED.from_name, location = EXCLUDED.location, nx = EXCLUDED.nx, ny = EXCLUDED.ny,
-           sand = EXCLUDED.sand, bytes = EXCLUDED.bytes, items = EXCLUDED.items, objects = EXCLUDED.objects, created_at = EXCLUDED.created_at,
-           origin_beach_id = EXCLUDED.origin_beach_id
-         RETURNING id
-       )
-       UPDATE beach SET sand = $7, nx = $8, ny = $9, items = $10, version = version + 1, updated_at = $5, epoch = epoch + 1,
-              simulated_until = $5,
-              copied_from = CASE WHEN $11::boolean THEN $12::uuid ELSE copied_from END,
-              copied_from_code = CASE WHEN $11::boolean THEN $13 ELSE copied_from_code END,
-              copied_version = CASE WHEN $11::boolean THEN $14::integer ELSE copied_version END
-        WHERE id = $6
-       RETURNING version, epoch, (SELECT id FROM snap) AS undo`,
-      [
-        crypto.randomUUID(),
-        beforeName.slice(0, 80),
-        JSON.stringify(before.items),
-        before.objects,
-        now,
-        target,
-        bytes,
-        info.nx,
-        info.ny,
-        JSON.stringify(placed),
-        !!copied,
-        copied?.from ?? null,
-        copied?.code ?? null,
-        copied?.version ?? null,
-      ],
-    );
-    return { version: rows[0].version, epoch: Number(rows[0].epoch), updatedAt: now, undo: rows[0].undo };
-  };
+  ) => uow.beaches.writeOnto(sctx(), {
+    targetId: target, checkpointId: crypto.randomUUID(), bytes,
+    nx: info.nx, ny: info.ny, placed, beforeName,
+  });
 
   // put a checkpoint on one of your beaches; what was there becomes its
   // "before restoring" checkpoint, so it can be undone
@@ -2536,17 +2410,17 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     await requireEditToken(c);
     const cp = await myCheckpoint(c, checkpoint);
     if (!restoreLimiter(me)) fail(429, 'too many restores: try again later');
-    return oneAtATime(me, () => asEditor(c, async (tx) => {
+    return oneAtATime(me, () => asEditor(c, async (uow) => {
       let bytes = toBytes(cp.sand);
       const info = inspect(bytes);
-      const fit = await fitOf(me, info.items, target, tx);
+      const fit = await fitOf(me, info.items, target, uow);
       let dropped = 0;
       if (fit.short.length) {
         if (mode === 'strict') return c.json({ error: 'short', short: fit.short }, 409);
         ({ bytes, dropped } = dropMissing(bytes, fit.short));
       }
       const placed = dropped ? inspect(bytes) : info;
-      const done = await writeOnto(tx, target, bytes, info, placed.items, `Before restoring “${cp.name}”`);
+      const done = await writeOnto(uow, target, bytes, info, placed.items, `Before restoring “${cp.name}”`);
       return c.json({ ...done, dropped });
     }));
   });
@@ -2560,29 +2434,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // source row read FOR SHARE, so its owner's save or hide waits for it.
   const copyLimiter = createRateLimiter(20, 3600000);
   const NO_BEACH = '00000000-0000-0000-0000-000000000000';
-  interface CopySource {
-    id: string;
-    owner_id: string;
-    code: string;
-    name: string;
-    owner_name: string | null;
-    location: string | null;
-    version: number;
-    updated_at: string | null;
-    on_shore: boolean;
-    sand: unknown;
-  }
   /** a beach you may copy: public (on the shore and saved), or yours and saved; else 404 */
-  const copySource = async (q: Db, code: string | undefined, me: string, lock = false): Promise<CopySource> => {
-    const rows = await q.query<CopySource>(
-      `SELECT b.id, b.owner_id, b.code, b.name, u.name AS owner_name, b.location, b.version, b.updated_at, b.on_shore, b.sand
-         FROM beach b JOIN users u ON u.id = b.owner_id
-        WHERE b.code = $1${lock ? ' FOR SHARE OF b' : ''}`,
-      [normalizeCode(code ?? '')],
-    );
-    const r = rows[0];
-    if (!r || r.sand === null || (r.owner_id !== me && !r.on_shore)) fail(404, 'no beach to copy with that code');
-    return r!;
+  const copySource = async (code: string | undefined, me: string) => {
+    const src = await store.beaches.copySource(sctx(), { code: code ?? '', userId: me });
+    if (!src) fail(404, 'no beach to copy with that code');
+    return src!;
   };
   /** the copy's target: one of your beaches, or 'new' (null) */
   const copyTarget = async (c: Context<Env>, raw: unknown): Promise<string | null> => {
@@ -2590,15 +2446,15 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (typeof raw !== 'string') return fail(400, "target is one of your beaches, or 'new'");
     return mine(c, raw);
   };
-  const beachCount = async (me: string, q: Db = db) =>
-    createPgStore(q).beaches.count(sctx(), { userId: me });
+  const beachCount = async (me: string, bound: UnitOfWork = store) =>
+    bound.beaches.count(sctx(), { userId: me });
 
   // would it fit? what's short, and what to buy so it does
   app.get('/beaches/:code/copy-fit', requireUser, async (c) => {
     const me = c.get('user').id;
-    const src = await copySource(db, c.req.param('code'), me);
+    const src = await copySource(c.req.param('code'), me);
     const target = await copyTarget(c, c.req.query('target') ?? 'new');
-    const info = inspect(toBytes(src.sand));
+    const info = inspect(src.sand);
     const fit = await fitOf(me, info.items, target ?? NO_BEACH);
     const [allowed, count] = await Promise.all([allowance(me), beachCount(me)]);
     const room = target !== null || count < allowed;
@@ -2608,11 +2464,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     return c.json({
       code: src.code,
       name: src.name,
-      owner: src.owner_name?.trim() || null,
-      yours: src.owner_id === me,
+      owner: src.ownerName?.trim() || null,
+      yours: src.ownerId === me,
       location: src.location,
       version: Number(src.version),
-      updatedAt: src.updated_at === null ? null : Number(src.updated_at),
+      updatedAt: src.updatedAt,
       nx: info.nx,
       ny: info.ny,
       objects: info.objects,
@@ -2636,65 +2492,28 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const target = await copyTarget(c, p.target);
     await requireEditToken(c);
     if (!copyLimiter(me)) fail(429, 'too many copies: try again later');
-    return oneAtATime(me, () => asEditor(c, async (tx) => {
-      // Lock the two beach rows in id order before reading either: the
-      // target for the update, the source shared (it can't change or leave
-      // the shore until this commits). Two owners copying each other's beach
-      // onto their own at once would otherwise each share the row the other
-      // updates, and PostgreSQL would abort one as a deadlock (PR #118 review).
-      const srcId = (await tx.query<{ id: string }>('SELECT id FROM beach WHERE code = $1', [normalizeCode(p.from ?? '')]))[0]?.id;
-      const rows = [...new Set([srcId, target].filter((x): x is string => !!x))].sort();
-      for (const id of rows) {
-        await tx.query(`SELECT id FROM beach WHERE id = $1 ${id === target ? 'FOR NO KEY UPDATE' : 'FOR SHARE'}`, [id]);
-      }
-      const src = await copySource(tx, p.from, me);
-      if (Number(src.version) !== p.version) return c.json({ error: 'changed', version: Number(src.version) }, 409);
-      let bytes = toBytes(src.sand);
-      const info = inspect(bytes);
-      let beach = target;
-      if (beach === null) {
-        // a new beach: only if you're under your allowance (we hold your lock)
-        const allowed = await allowance(me, tx);
-        if ((await beachCount(me, tx)) >= allowed) return c.json({ error: 'room' }, 409);
-        const name = (p.name ?? `${src.name || 'Beach'} (copy)`).trim().slice(0, 30);
-        const location = p.location ?? src.location ?? null;
-        const made = await tx.query<{ id: string }>(
-          `INSERT INTO beach (id, owner_id, code, name, home, location, created_at) VALUES ($1, $2, $3, $4, false, $5, $6) RETURNING id`,
-          [crypto.randomUUID(), me, newNeighborCode(), name, location, clock()],
-        );
-        beach = made[0].id;
-      }
-      if (beach === src.id) fail(400, 'that is the beach you are copying');
-      const fit = await fitOf(me, info.items, beach, tx);
-      let dropped = 0;
-      if (fit.short.length) {
-        if (mode === 'strict') {
-          // nothing written: the new beach (if any) goes with the rollback
-          throw new CopyShort(fit.short);
-        }
-        ({ bytes, dropped } = dropMissing(bytes, fit.short));
-      }
-      const placed = dropped ? inspect(bytes) : info;
-      const done = await writeOnto(tx, beach, bytes, info, placed.items, `Before copying “${src.name || src.code}”`, {
-        from: src.id,
-        code: src.code,
-        version: Number(src.version),
+    return oneAtATime(me, () => asEditor(c, async (uow) => {
+      const out = await uow.beaches.copyBeach(sctx(), {
+        userId: me, fromCode: p.from ?? '', version: p.version!,
+        targetId: target, mode, name: p.name, location: p.location,
+        newBeachId: crypto.randomUUID(), newBeachCode: newNeighborCode(),
+        checkpointId: crypto.randomUUID(), allowanceNow: Date.now(),
       });
-      if (src.owner_id !== me) {
-        // counted once per person; the owner hears about it the first time
-        const first = await tx.query('INSERT INTO beach_copies (source_beach, copier, first_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1', [
-          src.id,
-          me,
-          clock(),
-        ]);
-        if (first.length) {
-          await tx.query(`INSERT INTO inbox (user_id, kind, actor_id, beach_id, created_at) VALUES ($1, 'copied', $2, $3, $4)`, [src.owner_id, me, src.id, clock()]);
-        }
+      if (out.status === 'no-source') fail(404, 'no beach to copy with that code');
+      if (out.status === 'changed') return c.json({ error: 'changed', version: out.version }, 409);
+      if (out.status === 'room') return c.json({ error: 'room' }, 409);
+      if (out.status === 'same') fail(400, 'that is the beach you are copying');
+      if (out.status === 'short') {
+        // nothing written: the new beach (if any) goes with the rollback
+        throw new CopyShort(out.short);
       }
-      logEvent('beach_copy', { mode, dropped, fresh: target === null, own: src.owner_id === me });
-      return c.json({ beach, code: (await tx.query<{ code: string }>('SELECT code FROM beach WHERE id = $1', [beach]))[0].code, ...done, dropped });
+      const copied = out as Extract<typeof out, { status: 'copied' }>;
+      logEvent('beach_copy', { mode, dropped: copied.dropped, fresh: target === null, own: copied.own });
+      const { status: _status, own: _own, ...done } = copied;
+      return c.json(done);
     })).catch((e) => {
       if (e instanceof CopyShort) return c.json({ error: 'short', short: e.short }, 409);
+      if (e instanceof BadBlob) return fail(400, `not a saved beach (${e.message})`);
       throw e;
     });
   });
@@ -2704,9 +2523,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const me = c.get('user').id;
     const p = await body<{ from?: string; version?: number }>(c);
     if (!makeLimiter(me)) fail(429, 'too many checkpoints at once: try again later');
-    const src = await copySource(db, p.from, me);
+    const src = await copySource(p.from, me);
     if (p.version !== undefined && Number(src.version) !== p.version) return c.json({ error: 'changed', version: Number(src.version) }, 409);
-    const bytes = toBytes(src.sand);
+    const bytes = src.sand;
     const info = inspect(bytes);
     const id = crypto.randomUUID();
     const label = (src.name || src.code).slice(0, CHECKPOINT_NAME_MAX);
@@ -2714,7 +2533,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       { now: clock() },
       {
         source: 'copy', id, userId: me, name: label,
-        fromName: `${src.owner_name?.trim() || 'Someone'} · ${src.code}`,
+        fromName: `${src.ownerName?.trim() || 'Someone'} · ${src.code}`,
         location: src.location, nx: info.nx, ny: info.ny, sand: bytes,
         items: info.items, objects: info.objects, allowanceNow: Date.now(),
       },
@@ -3774,23 +3593,18 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.get('/shore-account/summary', requireShoreAccount, async (c) => {
     const me = c.get('user').id;
     const now = clock();
-    const [[u], ledger, bag, invites] = await Promise.all([
-      db.query<{ credit_cents: number; creator_credit_debt_cents: number }>('SELECT credit_cents, creator_credit_debt_cents FROM users WHERE id = $1', [me]),
+    const [balance, ledger, bag, invites] = await Promise.all([
+      store.money.balance({ now }, { userId: me }),
       ledgerOf(db, me),
-      db.query<{ item_id: string; n: string }>(
-        `SELECT item_id, SUM(quantity) AS n FROM inventory
-          WHERE user_id = $1 AND quantity > 0 AND (expires_at IS NULL OR expires_at > $2)
-          GROUP BY item_id ORDER BY item_id`,
-        [me, now],
-      ),
+      store.economy.ownedTotals({ now }, { userId: me }),
       referralsOf(me),
     ]);
     return c.json({
       user: { name: c.get('user').name },
-      bucks: centsToBucks(Number(u?.credit_cents ?? 0)),
-      debt: centsToBucks(Number(u?.creator_credit_debt_cents ?? 0)),
+      bucks: centsToBucks(balance.creditCents),
+      debt: centsToBucks(balance.debtCents),
       ledger,
-      bag: bag.filter((r) => r.item_id !== 'beach').map((r) => ({ item: r.item_id, name: displayName(r.item_id), owned: Number(r.n) })),
+      bag: bag.filter((r) => r.item !== 'beach').map((r) => ({ item: r.item, name: displayName(r.item), owned: r.owned })),
       invites,
       packs: PACKS.map((p) => ({
         id: p.id,

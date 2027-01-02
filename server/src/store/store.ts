@@ -78,7 +78,13 @@
 // item-submission sessions on Postgres (pgGameplay.ts), with
 // Firestore forms for the metadata/state shapes and tracked gaps
 // where a grant writes inventory lots or sand bytes belong in GCS
-// (stubs.ts). The rest throw// NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
+// (stubs.ts); wave 9b (final extractable remainder) adds the player
+// write lock, dev age/grant, away summary/seen, neighbor requests +
+// unlink, code rotation, pier land/lift, copy source/write-onto/copy,
+// and owned totals — after it, the only raw SQL left outside the
+// store is the §5 saga work (accountMerge, delete account/beach,
+// system-message fan-out) and the migrations runner. The rest throw
+// NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
 // ratchet (scripts/rawSqlRatchet.mjs) keeps the un-migrated count from
@@ -244,9 +250,9 @@ export interface Accounts {
       caller's check. 0 writes; reads ≤1 code. */
   lookupLinkCode(ctx: CommandContext, a: { codeHash: string }): Promise<{ userId: UserId; expiresAt: number } | null>;
   /** Consume a link code exactly once: delete + return its owner, or
-      null when missing/expired. Runs inside the merge transaction on
-      Postgres (tx-bound store); the merge saga itself stays tracked.
-      Write-set bound: ≤1 code delete. */
+      null when missing/expired. accounts.executeMerge consumes the
+      code inside its own freeze; this command remains for tx-bound
+      composition. Write-set bound: ≤1 code delete. */
   consumeLinkCode(ctx: CommandContext, a: { codeHash: string }): Promise<UserId | null>;
   /** Claim the one active edit session, fencing every older instance.
       Postgres holds the player write lock, as today; Firestore's
@@ -260,6 +266,13 @@ export interface Accounts {
       refreshes last_seen_at (only when active, as today; sampled via
       ctx.nowAfterLock). Write-set bound: ≤1 edit-session update. */
   checkEditSession(ctx: CommandContext, a: { userId: UserId; token: string; touch: boolean }): Promise<boolean>;
+  /** Take the player's write lock inside the caller's transaction
+      (withPlayerWriteLock in app.ts): Postgres SELECT ... FOR NO KEY
+      UPDATE; Firestore reads the user doc into the tx read set, which
+      is the serialization point. A missing user locks nothing and does
+      not throw, as today. Write-set bound: 0 writes. Compose inside
+      transact — standalone it only reads. */
+  lockForWrite(ctx: CommandContext, a: { userId: UserId }): Promise<void>;
   /** Merge preview (plan §5.1): read-only analysis of folding absorbed
       into survivor, incl. blocks and over-allowance (merged beaches may
       exceed the creation cap; nothing is deleted to fit). 0 writes. */
@@ -375,6 +388,27 @@ export interface CastleDesign {
   createdAt: number;
   updatedAt: number;
 }
+
+/** "While you were away" aggregate over unseen beach events. */
+export interface AwaySummary {
+  from: number; to: number; highTides: number; lost: number;
+  broughtIn: number; checkpoint: string | null;
+}
+
+/** A beach you may copy (public, or yours and saved), sand included. */
+export interface CopySource {
+  id: BeachId; ownerId: UserId; code: string; name: string;
+  ownerName: string | null; location: string | null; version: number;
+  updatedAt: number | null; onShore: boolean; sand: Uint8Array;
+}
+
+export type CopyBeachResult =
+  | { status: 'copied'; beach: BeachId; code: string; version: number;
+      epoch: number; updatedAt: number; undo: string | null; dropped: number;
+      own: boolean }
+  | { status: 'changed'; version: number }
+  | { status: 'room' | 'same' | 'no-source' }
+  | { status: 'short'; short: { item: string; need: number; have: number }[] };
 
 export interface Beaches {
   /** Shore read exemplar (pg.ts): beach node by its 6-char shore code.
@@ -640,6 +674,109 @@ export interface Beaches {
   /** Delete a design by id (caller resolved ownership via
       castleDesign first). Write-set bound: <=1 design. */
   deleteCastleDesign(ctx: CommandContext, a: { userId: UserId; id: string }): Promise<void>;
+  /** Dev-only (DEV_AUTH): age a beach as if unopened — stamp
+      simulated_until in the past, clear here_until. Caller resolved
+      ownership. Missing beach is a no-op (PG UPDATE). Write-set
+      bound: <=1 beach. */
+  ageBeachForDev(ctx: CommandContext, a: { beachId: BeachId; simulatedUntil: number }): Promise<void>;
+  /** Unseen catch-up events aggregated (docs/LIVE_SIM.md), or null
+      when nothing happened since owner_seen_at. 0 writes; Firestore
+      scans the beach's events subcollection past owner_seen_at
+      (30d-pruned, so bounded by catch-up cadence) and resolves the
+      latest still-existing tide checkpoint. */
+  awaySummary(ctx: CommandContext, a: { beachId: BeachId }): Promise<AwaySummary | null>;
+  /** Mark the away summary seen: stamp owner_seen_at = ctx.now.
+      Write-set bound: <=1 beach. */
+  markAwaySeen(ctx: CommandContext, a: { beachId: BeachId }): Promise<void>;
+  /** Pending neighbor requests both ways: outgoing (mine, per side)
+      and incoming (newest first, cap 50; side is the requester's
+      side). 0 writes; Firestore queries neighborRequests by
+      fromBeach / toBeach (index neighborRequests(toBeach,
+      createdAt desc)) + beach point-gets, dangling beaches dropped
+      (PG JOIN parity). */
+  neighborRequests(ctx: CommandContext, a: { beachId: BeachId }): Promise<{
+    outgoing: (NodeRow & { side: Side })[];
+    incoming: (NodeRow & { side: Side })[];
+  }>;
+  /** Did fromBeach already ask toBeach for `side` (the crossing-ask
+      check)? 0 writes; Firestore point-gets
+      neighborRequests/{fromBeach}_{side}. */
+  hasNeighborRequest(ctx: CommandContext, a: { fromBeach: BeachId; toBeach: BeachId; side: Side }): Promise<boolean>;
+  /** Ask: upsert my request for `side` + the owner's inbox row, one
+      statement/tx (the checks stay in the handler, as today).
+      Write-set bound: 1 request + 1 inbox entry + owner seq/unread
+      counter (Firestore). */
+  askNeighbor(ctx: CommandContext, a: {
+    fromBeach: BeachId; toBeach: BeachId; side: Side;
+    fromOwnerId: UserId; toOwnerId: UserId; code: string | undefined;
+  }): Promise<void>;
+  /** The side fromBeach asked toBeach for, or null (accept lookup).
+      0 writes. */
+  neighborRequestSide(ctx: CommandContext, a: { fromBeach: BeachId; toBeach: BeachId }): Promise<Side | null>;
+  /** Decline: delete fromBeach's requests to toBeach (either side).
+      Write-set bound: <=2 request deletes. */
+  declineNeighborRequest(ctx: CommandContext, a: { fromBeach: BeachId; toBeach: BeachId }): Promise<void>;
+  /** Move away: delete both ends of the link on `side` + take back
+      my request for that side. Write-set bound (PG): <=2 neighbor
+      rows + <=1 request. Firestore form waits with linkNeighbors
+      on the denorm/slot/stretch maintenance landing together
+      (stubs.ts). */
+  unlinkNeighbor(ctx: CommandContext, a: { beachId: BeachId; side: Side }): Promise<void>;
+  /** Rotate a beach's shore code (caller minted the candidate and
+      retries collisions, as today — a taken code throws). When the
+      beach is the user's own-id beach, users.neighbor_code follows
+      best-effort (PG failure swallowed). Write-set bound: 1 beach
+      (+ code sentinels + <=1 user on Firestore). */
+  rotateCode(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; code: string }): Promise<void>;
+  /** Land a pier (docs/PIERS.md, Piers.tla PlacementWasEligible +
+      PaidAttachment): beach locked, both linked neighbors must be
+      the owner's, no pier yet, one owned pier free — checked and
+      inserted in one tx. Caller holds the player lock + edit token
+      (asEditor composition) and resolved ownership. Refusals write
+      nothing. Write-set bound: 1 pier row/doc + pier_attached
+      denorm (Firestore). */
+  landPier(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<'landed' | 'no-own-neighbors' | 'already' | 'no-pier-in-bag'>;
+  /** Lift a pier back to the bag; false when none stands there.
+      Caller composition as landPier. Write-set bound: <=1 pier
+      delete + denorm. */
+  liftPier(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<boolean>;
+  /** A beach userId may copy by code: public (on shore + saved) or
+      theirs and saved, else null (handler 404s). Sand bytes
+      included. 0 writes; Firestore resolves beachCodes sentinel ->
+      beach doc + sand/current + owner name. */
+  copySource(ctx: CommandContext, a: { code: string; userId: UserId }): Promise<CopySource | null>;
+  /** Put saved bytes onto a beach inside the caller's tx: current
+      sand becomes the auto "Before ..." checkpoint (skipped when
+      unsaved/unreadable-uncounted, as today), epoch bumps so other
+      devices reload. Caller validated the incoming blob and the bag
+      fit; checkpointId is caller-minted. Firestore form waits on
+      the sand-blob + auto-checkpoint slot shape with putCheckpoint
+      (stubs.ts). Write-set bound: 1 beach + <=1 auto checkpoint. */
+  writeOnto(ctx: CommandContext, a: {
+    targetId: BeachId; checkpointId: string; bytes: Uint8Array;
+    nx: number; ny: number; placed: Record<string, number>;
+    beforeName: string;
+    copied?: { from: BeachId; code: string; version: number };
+  }): Promise<{ version: number; epoch: number; updatedAt: number; undo: string | null }>;
+  /** Copy a beach onto mine or a new one (docs/COPY_BEACH.md,
+      BeachCopy.tla): source/target rows locked in id order, version
+      pinned to the preview, allowance + bag fit checked, writeOnto,
+      first-copy provenance + owner inbox — one tx. Caller holds the
+      player lock + edit token (asEditor composition), resolved the
+      target, and minted newBeachId/newBeachCode/checkpointId.
+      'short' in strict mode may have created the new beach: the
+      caller must throw inside the composition so it rolls back, as
+      today. allowanceNow is the allowance helper's Date.now()
+      reading. Firestore form waits with writeOnto (stubs.ts).
+      Write-set bound: <=1 beach + writeOnto + <=1 copy row +
+      <=1 inbox. */
+  copyBeach(ctx: CommandContext, a: {
+    userId: UserId; fromCode: string; version: number;
+    targetId: BeachId | null; mode: 'strict' | 'drop-missing';
+    name?: string; location?: string;
+    newBeachId: BeachId; newBeachCode: string; checkpointId: string;
+    allowanceNow: number;
+  }): Promise<CopyBeachResult>;
 }
 
 export type GiftItemResult =
@@ -787,6 +924,18 @@ export interface Economy {
       invitee name point-gets (a deleted invitee drops out, PG
       JOIN parity). */
   referrals(ctx: CommandContext, a: { userId: UserId; homeBeachId: BeachId }): Promise<{ code: string; friends: { name: string; joinedAt: number; settled: boolean; reward: string | null; bucks: number }[] }>;
+  /** Dev-only (DEV_AUTH): grant yourself an item. A unique item is
+      claimed first (only while unowned) so a later draw cannot
+      claim it for someone else; if the inventory insert then fails
+      the claim is released (PG, as today; Firestore claims + grants
+      in one tx). Quantity is caller-clamped (unique grants 1).
+      Write-set bound: <=1 unique claim + 1 inventory lot
+      (+ bagTotals delta when populated, Firestore). */
+  devGrantItem(ctx: CommandContext, a: { userId: UserId; item: string; quantity: number; unique: boolean }): Promise<'granted' | 'unique-owned'>;
+  /** Owned totals per item (unexpired, positive lots), item order —
+      the shore-account summary bag. 0 writes; Firestore aggregates
+      the user's lot docs. */
+  ownedTotals(ctx: CommandContext, a: { userId: UserId }): Promise<{ item: string; owned: number }[]>;
 }
 
 export interface CreditPurchaseGrant { item: string; quantity: number; unitCents: number; mergeable: boolean; royaltyRef: string | null }
