@@ -8,7 +8,7 @@
 // database, deliberately not in CI.
 import { describe, expect, it } from 'vitest';
 import type { Firestore } from '@google-cloud/firestore';
-import { createFirestoreStore } from '../src/store/firestore.js';
+import { createFirestoreStore, openFirestoreFromEnv } from '../src/store/firestore.js';
 import { NOT_IMPLEMENTED_COMMANDS } from '../src/store/stubs.js';
 import { NotImplementedError, StoreError } from '../src/store/types.js';
 
@@ -225,6 +225,39 @@ describe('Firestore BeechStore exemplars', () => {
     const before = fake.txCount;
     expect((await store.beaches.byCode(ctx, { code: 'K7F2QX' }))?.id).toBe('b1');
     expect(fake.txCount).toBe(before + 1);
+  });
+
+  it('non-integer cents is a conflict and writes nothing', async () => {
+    const { fake, store } = seeded();
+    const err = await store.money
+      .credit({ ...ctx, requestId: 'req-frac' }, { userId: 'u1', cents: 10.5, kind: 'pack', ref: 'f' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StoreError);
+    expect((err as StoreError).kind).toBe('conflict');
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 0, debtCents: 300 });
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('users/u1/'))).toHaveLength(0);
+  });
+
+  it('all-debt credit (delta 0) still writes a receipt; replay does not re-apply', async () => {
+    const { fake, store } = seeded(); // u1: credit 0, debt 300
+    const c = { ...ctx, requestId: 'req-all-debt' };
+    expect(await store.money.credit(c, { userId: 'u1', cents: 300, kind: 'pack', ref: 'd' })).toBe(0);
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 0, debtCents: 0 });
+    // No ledger entry for a zero delta, but the receipt exists.
+    expect([...fake.docs.keys()].filter((p) => p.includes('creditLedger'))).toHaveLength(0);
+    expect([...fake.docs.keys()].filter((p) => p.includes('/receipts/'))).toHaveLength(1);
+    // Replay returns the stored 0 without re-applying — even if debt
+    // has since reappeared, the receipt suppresses a second recovery.
+    fake.docs.set('users/u1', { creditCents: 0, debtCents: 300 });
+    expect(await store.money.credit(c, { userId: 'u1', cents: 300, kind: 'pack', ref: 'd' })).toBe(0);
+    expect(await store.money.balance(ctx, { userId: 'u1' })).toEqual({ creditCents: 0, debtCents: 300 });
+  });
+
+  it('openFirestoreFromEnv refuses beech-prod until the Stage 5 decision', async () => {
+    await expect(
+      openFirestoreFromEnv({ FIRESTORE_PROJECT_ID: 'beech-prod', FIRESTORE_DATABASE_ID: 'x' }),
+    ).rejects.toThrow(/beech-prod/);
+    await expect(openFirestoreFromEnv({})).rejects.toThrow(/FIRESTORE_PROJECT_ID/);
   });
 
   it('every tracked command throws NotImplementedError on Firestore too', async () => {
