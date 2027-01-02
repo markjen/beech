@@ -151,6 +151,15 @@ The single list of what's left to do, for the owner and for agents.
   `terraform import` commands in that file, then **confirm a clean
   `terraform plan` before the next staging apply**; until then an apply
   would try to recreate the database/indexes.
+- [ ] **Remaining raw-SQL extraction waves 6–8** (2027-01-01, ratchet
+  313 at `0c42ac3`): audit in
+  [FIRESTORE_REMAINING_SQL.md](FIRESTORE_REMAINING_SQL.md) — 230
+  extractable / 82 saga-blocked / 1 offline sites by file and flow.
+  Proposed: wave 6 pets 48 (→265), wave 7 push+live+shore read models
+  38 (→227), wave 8 admin remainder+ledger 47 (→180); then app gameplay
+  remainder 92 + itemSubmissions/paidPulls 5, and ratchet zero needs
+  the §5 merge/delete/system-message sagas (82) plus an explicit
+  `migrations.ts` ratchet exclusion (1).
 - [ ] **Stage 2 gate remainder: unmodeled §6 saga invariants**
   (2027-01-02, PR #354 review): `AccountMergeSaga.tla` /
   `RefundSaga.tla` descope these explicitly in their headers and the
