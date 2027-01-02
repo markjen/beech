@@ -161,12 +161,13 @@ export const MAPPERS: TableMapper[] = [
     table: 'favorites',
     target: 'users/{id}/favorites/{beachId}',
     docPath: (r) => `users/${str(r, 'user_id')}/favorites/${str(r, 'beach_id')}`,
+    notes: 'shape commitment (saga wave): doc carries userId+beachId beside createdAt (runtime star stamps them) so deletion/merge collection-group sweeps find favorites by beachId; CG favorites(beachId) index',
   }),
   M({
     table: 'star_first',
     target: 'users/{id}/starFirst/{beachId}',
     docPath: (r) => `users/${str(r, 'user_id')}/starFirst/${str(r, 'beach_id')}`,
-    notes: 'shape commitment: {at, active, velocityCounted}; active mirrors favorite existence, velocityCounted = active non-owner star inside rising window at migration (derived pass stamps it; star/unstar/expireRisingStars maintain it) — shore scoring scans CG starFirst(active)',
+    notes: 'shape commitment: {at, active, velocityCounted, userId, beachId}; active mirrors favorite existence, velocityCounted = active non-owner star inside rising window at migration (derived pass stamps it; star/unstar/expireRisingStars maintain it) — shore scoring scans CG starFirst(active), saga sweeps CG starFirst(beachId)',
   }),
   M({
     table: 'ratings',
@@ -177,6 +178,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'blocks',
     target: 'users/{id}/blocks/{blockedId}',
     docPath: (r) => `users/${str(r, 'blocker_id')}/blocks/${str(r, 'blocked_id')}`,
+    notes: 'shape commitment (saga wave): doc carries blockerId+blockedId beside createdAt (runtime block stamps them) so deletion/merge sweeps find blocks by blockedId; CG blocks(blockedId) index',
   }),
   M({
     table: 'notes',
@@ -444,7 +446,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'item_votes',
     target: 'items/{itemId}/votes/{userId}',
     docPath: (r) => `items/${str(r, 'item_id')}/votes/${str(r, 'user_id')}`,
-    notes: 'derived pass stamps items/{itemId}.voteCount (toggleVote maintains it)',
+    notes: 'derived pass stamps items/{itemId}.voteCount (toggleVote maintains it); shape commitment (saga wave): vote doc carries userId+itemId beside createdAt (runtime toggle stamps them) so deletion/merge sweeps find votes by userId and decrement voteCount; CG votes(userId) index',
   }),
   M({
     table: 'item_comments',
@@ -556,7 +558,7 @@ export const MAPPERS: TableMapper[] = [
     target: 'systemMessages/{day} + systemMessageRequests sentinel',
     docPath: (r) => `systemMessages/${str(r, 'day')}`,
     sentinels: (r) => [{ path: `systemMessageRequests/${str(r, 'request_id')}`, owner: str(r, 'day') }],
-    notes: 'createdAt always written (value or explicit null): admin listSystemMessages orderBy(createdAt desc) excludes docs missing the field (wave 8 admin); state/cursorUserId/recipients are the §5.4 fan-out job columns (migration 63), inbox docs are deterministic system_{day} per user',
+    notes: 'createdAt always written (value or explicit null): admin listSystemMessages orderBy(createdAt desc) excludes docs missing the field (wave 8 admin); state/cursorUserId/recipients are the §5.4 fan-out job columns (migration 63), inbox docs are deterministic system_{day} per user; legacyId mints from meta/systemMessageSeq (derived pass seeds it past max migrated id, verifier shape-checks it)',
   }),
   M({
     table: 'admin_audit',

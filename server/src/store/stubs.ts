@@ -15,33 +15,9 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [];
     with the reason each waits. Firestore stubs throw for these too; the
     list shrinks as their document shapes land (plan §4). */
 export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
-  // Account merge is the §5.1 saga on Firestore (freeze both, consume
-  // code at freeze, idempotent cursor steps, identity alias, money
-  // move atomic); Postgres form landed atomic in pgMerge.ts with the
-  // freeze/job/session-generation hardening. Firestore steps land
-  // with the saga mechanism ('in-progress' while steps drain; PG
-  // returns it only for an already-frozen account).
-  'accounts.planMerge',
-  'accounts.executeMerge',
-  // Deletion/system-message sagas (§5.4): Postgres forms landed in
-  // pgDelete.ts (tombstone + deletion_jobs progress + cascade drain;
-  // fan-out acceptance + <=499 batches with cursor). Firestore forms
-  // need the batched subcollection/sentinel sweep (neighbor denorms
-  // on other beaches, starFirst/vote counters, GCS objects,
-  // unique_items owner=null, user doc last, orphan sweep) and the
-  // deterministic system_{day} inbox fan-out; they land with the
-  // saga mechanism, returning 'in-progress' while steps drain.
-  'accounts.deleteAccount',
-  'admin.deleteBeach',
-  'admin.sendSystemMessage',
-  // Gaps wave closed: link/unlink neighbor denorms, allowance lots,
-  // vote counter trio, leaderboard velocity writers + expiry.
-  // Delete-beach is a cascade saga on Firestore (plan §5.4): neighbor
-  // denorms on both sides, requests, favorites/starFirst collection-
-  // group sweep, ratings, pet stow, beachCodes sentinel, beachCount.
-  // Postgres form (FK cascades) landed in wave 4; Firestore waits for
-  // the saga, returning 'in-progress' outcomes PG never returns.
-  'beaches.deleteMine',
+  // Saga forms landed (firestoreSagas.ts): merge plan/execute step
+  // machine, deleteAccount/admin.deleteBeach/beaches.deleteMine
+  // tombstone + batched cascade drain, sendSystemMessage fan-out.
   // Visit commits gift + note + rating + inbox together; the gift
   // waits on inventory lots, and note-limit counts / note suspension
   // have no committed Firestore shape yet. Its Firestore form is also

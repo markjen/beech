@@ -22,10 +22,16 @@ describe('rehearsal index/TTL manifest', () => {
     // Stage 1 proof indexes stay in the manifest.
     expect(keys.some((k) => k.includes('tradeIns(userId asc,createdAt desc)'))).toBe(true);
     expect(keys.some((k) => k.includes('creatorRoyalties(creatorUserId asc,createdAt desc)'))).toBe(true);
-    // Collection-group queries are scoped as such.
+    // Collection-group queries are scoped as such (push/velocity
+    // scans plus the saga sweeps in firestoreSagas.ts).
     expect(
       COMPOSITE_INDEXES.filter((i) => i.scope === 'collection-group').map((i) => i.collectionGroup).sort(),
-    ).toEqual(['inbox', 'starFirst']);
+    ).toEqual([
+      'blocks', 'checkpoints', 'checkpoints', 'comments', 'copies',
+      'favorites', 'inbox', 'inbox', 'inbox', 'inbox', 'lines',
+      'neighbors', 'pet', 'petFeedLog', 'pier', 'ratings', 'sections',
+      'snack', 'starFirst', 'starFirst', 'votes',
+    ]);
   });
 
   it('TTL covers exactly the expireAt-stamped collections, never fencing/gift cards', () => {
@@ -74,7 +80,7 @@ describe('rehearsal cloud plan', () => {
       expect(cmd).not.toContain('(default)');
     }
     const cg = flat.filter((c) => c.includes('--query-scope=collection-group'));
-    expect(cg).toHaveLength(2);
+    expect(cg).toHaveLength(COMPOSITE_INDEXES.filter((i) => i.scope === 'collection-group').length);
     // Driver-resolved migrator path is used verbatim (cwd-independent).
     const abs = rehearsalCloudPlan('fs-rehearsal-20270102', '/abs/server/scripts/migrate-to-firestore.mjs');
     expect(abs.at(-2)?.[1]).toBe('/abs/server/scripts/migrate-to-firestore.mjs');

@@ -175,6 +175,10 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
     claimPath('meta/steamOrderSeq', 'steam_orders derived');
     collections['meta'] = (collections['meta'] ?? 0) + 1;
   }
+  if (selected.some((t) => t.name === 'system_messages')) {
+    claimPath('meta/systemMessageSeq', 'system_messages derived');
+    collections['meta'] = (collections['meta'] ?? 0) + 1;
+  }
   if (collisions.length > 0) {
     throw new Error(
       `planned doc path collisions (${collisions.length}); refusing to emit manifest:\n  ` +

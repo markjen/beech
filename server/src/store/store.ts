@@ -243,7 +243,7 @@ export interface Accounts {
       journal (§2.7). Missing identity is a no-op. Write-set: ≤1. */
   storeAppleRefreshToken(ctx: CommandContext, a: { sub: string; clientId: string; refreshToken: string }): Promise<void>;
   /** Apple tokens to revoke before account deletion (the delete itself
-      is the §5.4 saga, still tracked). 0 writes. */
+      is the §5.4 saga). 0 writes. */
   appleRevocationTokens(ctx: CommandContext, a: { userId: UserId }): Promise<{ refreshToken: string; clientId: string }[]>;
   /** Issue a one-time link code (caller-minted hash), replacing the
       user's previous code. Postgres also sweeps every expired code;
@@ -292,9 +292,12 @@ export interface Accounts {
       needs-confirm / code-gone write nothing and don't spend the code;
       a party already merge-frozen or deletion-tombstoned (§5.4)
       answers 'in-progress', also writing nothing.
-      Firestore: the §5.1 saga (tracked gap) may return 'in-progress'
-      while steps drain. Write-set bound: unbounded (whole-account
-      fold) on PG's one tx; saga steps bounded per step on Firestore. */
+      Firestore: the §5.1 saga (firestoreSagas.ts) freezes, then
+      drains idempotent steps in-call, returning 'in-progress' only
+      for a fence conflict or a guard that kept moving (job stays
+      resumable). Ambient composition throws retryable. Write-set
+      bound: unbounded (whole-account fold) on PG's one tx; saga
+      steps <=499 writes per transaction on Firestore. */
   executeMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number; linkCodeHash: string; confirmed: boolean }): Promise<MergeResult>;
   /** Delete the account (plan §5.4 saga). Postgres: committed
       tombstone first (deletion_jobs record + deletion_state fence,
@@ -304,9 +307,10 @@ export interface Accounts {
       duplicate after success answers deleted from the done job, and
       a merge-frozen account answers 'in-progress' writing nothing.
       Firestore: tombstone + batched subcollection/sentinel sweep
-      (tracked gap, stubs.ts) may return 'in-progress' while steps
-      drain. Write-set bound: tombstone 1 job + 1 user + own beaches;
-      drain unbounded cascade on PG, <=499/step on Firestore. */
+      (firestoreSagas.ts) drains in-call; 'in-progress' only for a
+      merge-frozen account. Write-set bound: tombstone 1 job + 1
+      user + own beaches (hide remainder batches first); drain
+      unbounded cascade on PG, <=499/step on Firestore. */
   deleteAccount(ctx: CommandContext, a: { userId: UserId }): Promise<WithEffects<{ deleted: boolean }> | 'in-progress'>;
 }
 
@@ -606,10 +610,11 @@ export interface Beaches {
       beach; userId is only the pet-stow target): beach row locked,
       its pet stowed to the bag, then delete (links/requests/favorites
       cascade on Postgres). 'home' = refused, nothing written. The
-      Firestore form is the delete-beach cascade saga (plan §5.4) and
-      waits for it (stubs.ts);
-      Postgres is the bounded part extracted now. Write-set bound (PG):
-      pet stow (<=3 rows) + 1 beach delete + FK cascades. */
+      Firestore form is the delete-beach cascade saga (plan §5.4,
+      firestoreSagas.ts): tombstone + pet stow exactly once +
+      batched cascade; duplicate after success answers 'home' as
+      on PG. Write-set bound (PG): pet stow (<=3 rows) + 1 beach
+      delete + FK cascades; Firestore <=499/step. */
   deleteMine(ctx: CommandContext, a: { userId: UserId; beachId: BeachId }): Promise<'deleted' | 'home'>;
   /** My beaches, home first then oldest, with linked neighbors.
       0 writes; reads the owner's beaches + 2 neighbor lookups each
@@ -2136,8 +2141,9 @@ export interface AdminQueries {
       tombstone and drain phases restores visibility, marks the job
       failed-retryable and answers 'home', never 'deleted'.
       'not-found' = no such beach and no done job.
-      Firestore form waits with deleteAccount (stubs.ts).
-      Write-set bound: tombstone 1 job + 1 beach; drain cascade. */
+      Firestore form is the same saga (firestoreSagas.ts).
+      Write-set bound: tombstone 1 job + 1 beach; drain cascade
+      <=499/step on Firestore. */
   deleteBeach(ctx: CommandContext, a: { beachId: BeachId }): Promise<'deleted' | 'home' | 'not-found'>;
   /** Ledger correction (+bb credit debt-first, -bb clawback) with
       before/after balances and its audit line, one transaction,
@@ -2168,8 +2174,8 @@ export interface AdminQueries {
       Write-set bound: <=1 note + open reports on it + 1 audit. */
   resolveReport(ctx: CommandContext, a: { reportId: number; action: 'hide' | 'dismiss'; actor: string; now: number; auditNow: number }): Promise<{ noteId: string } | null>;
   /** Latest 30 system messages. 0 writes; Firestore systemMessages
-      orderBy(createdAt desc) — the fan-out write stays saga-
-      blocked (plan §5.4), this is only the list. Migrator/fan-out
+      orderBy(createdAt desc) — the fan-out write is
+      sendSystemMessage below (plan §5.4). Migrator/fan-out
       writer must stamp createdAt (orderBy excludes docs missing
       it) and legacyId, the numeric PG id the handler Number()s;
       without legacyId the day-string doc id surfaces as NaN. */
@@ -2184,9 +2190,11 @@ export interface AdminQueries {
       fanned out (a resume may carry different retry text), so the
       caller's audit line records what recipients received.
       Firestore: day doc + request sentinel + deterministic
-      system_{day} inbox ids (tracked gap, stubs.ts).
-      Write-set bound: acceptance 1 message; <=499 inbox + 1 cursor
-      update per batch. */
+      system_{day} inbox ids (firestoreSagas.ts); legacy ids mint
+      from meta/systemMessageSeq.
+      Write-set bound: acceptance 1 message + sentinel + counter;
+      PG <=499 recipients/batch, Firestore <=249 scanned users per
+      batch (inbox + recipient counter + cursor <=499 writes). */
   sendSystemMessage(ctx: CommandContext, a: { day: string; requestId: string; text: string; actor: string }): Promise<{ status: 'sent'; id: number; day: string; recipients: number; text: string } | 'already' | 'day-taken'>;
   /** Latest 100 admin audit lines. 0 writes; Firestore adminAudit
       orderBy(createdAt desc, __name__ desc) so the limit cut

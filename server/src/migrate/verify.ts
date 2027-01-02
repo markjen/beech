@@ -745,6 +745,23 @@ async function verifyCounters(db: Db, target: TargetDocs, sink: MismatchSink): P
       detail: `next must exceed largest migrated order_id ${steamMax}, target ${seqDoc ? num(seqDoc.next) : 'missing'}`,
     });
   }
+  // Same for meta/systemMessageSeq (firestoreSagas acceptance tx).
+  const systemMax = num(
+    (await db.query<{ n: number }>(
+      'SELECT coalesce(max(id), 0)::bigint AS n FROM system_messages',
+      [],
+      'migrate.verify',
+    ))[0].n,
+  );
+  checked++;
+  const systemSeqDoc = target.get('meta/systemMessageSeq');
+  if (!systemSeqDoc || num(systemSeqDoc.next) <= systemMax) {
+    sink.push({
+      kind: 'runtime-shape',
+      subject: 'meta/systemMessageSeq',
+      detail: `next must exceed largest migrated system_messages id ${systemMax}, target ${systemSeqDoc ? num(systemSeqDoc.next) : 'missing'}`,
+    });
+  }
   return checked;
 }
 
