@@ -268,11 +268,11 @@ export const MAPPERS: TableMapper[] = [
     docPath: (r) => `users/${str(r, 'user_id')}/inventory/${str(r, 'id')}`,
     notes:
       'one-live-unique-item partial index has no equivalent; uniqueItems doc is authoritative (plan §4.2); ' +
-      'shape commitment (wave 5 inventory reads): lot docs carry itemId, quantity, source, ' +
-      'acquiredAt, expiresAt, unitCents (bag/validation reads), uniqueItems carries ' +
-      'foundBy/foundAt/ownerId; gift/trade/buy writers must maintain these + bagTotals; ' +
-      'wave 6 pet treat consume/grant/return maintain lots + bagTotals-by-delta when the ' +
-      'migrator populated bagTotals (absent stays absent until gift/trade/buy land)',
+      'shape commitment (firestoreLots.ts): lot docs carry itemId, quantity, source, ' +
+      'acquiredAt, expiresAt, purchaseId, unitCents, royaltyRef with explicit nulls; ' +
+      'predicate-eligible grants consolidate into the identical-provenance lot, gift/store/' +
+      'creator/unique lots never fold; every lot writer maintains bagTotals by delta ' +
+      '(seeded from lots when absent); uniqueItems carries foundBy/foundAt/ownerId',
   }),
   M({
     table: 'unique_items',
@@ -316,6 +316,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'purchases',
     target: 'purchases/{store}_{hash(txn)} (replay guard)',
     docPath: (r) => `purchases/${str(r, 'store')}_${sha256(str(r, 'transaction_id'))}`,
+    notes: 'id/legacyId mint from meta/purchaseSeq in-tx (firestoreLots.ts); migrator seeds the counter past the largest migrated id; admin refund looks up by legacyId',
   }),
   M({
     table: 'store_refunds',
@@ -416,7 +417,7 @@ export const MAPPERS: TableMapper[] = [
       const sp = opt(r, 'store_purchase_id');
       return sp ? [{ path: `royaltyStorePurchases/${sp}`, owner: str(r, 'id') }] : [];
     },
-    notes: 'both unique keys preserved, incl. non-null store_purchase_id (plan §4.2); aggregated rows carry units/reversed_units/reversed_cents, reversal component-keyed (migration 57)',
+    notes: 'both unique keys preserved, incl. non-null store_purchase_id (plan §4.2); aggregated rows carry units/reversed_units/reversed_cents, reversal component-keyed (migration 57); sentinel carries royaltyId (doc id) beside owner (legacy id); new ids mint from meta/royaltySeq, migrator-seeded',
   }),
   M({
     table: 'creator_price_history',

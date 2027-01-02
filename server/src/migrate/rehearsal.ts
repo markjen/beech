@@ -61,6 +61,9 @@ export const COMPOSITE_INDEXES: CompositeIndex[] = [
   idx('referrals', 'collection', 'inviterId, createdAt', 'referral list'),
   idx('tradeIns', 'collection', 'userId, createdAt desc', 'trade-in history (Stage 1 proof)'),
   idx('creatorRoyalties', 'collection', 'creatorUserId, createdAt desc', 'royalty history (Stage 1 proof)'),
+  idx('inventory', 'collection-group', 'purchaseId, __name__', 'revoke expires purchase lots across owners'),
+  idx('gifts', 'collection', 'fromId, createdAt', 'gift hourly limit'),
+  idx('notes', 'collection', 'fromId, createdAt', 'visit note limits'),
 ];
 
 /** TTL policies: collection group + the Timestamp field Firestore
@@ -85,6 +88,8 @@ export const TTL_POLICIES: { collectionGroup: string; field: string; purpose: st
  *  systemMessages(createdAt desc), adminAudit(createdAt desc). */
 export const SINGLE_FIELD_INDEX_NOTES: string[] = [
   'inbox(seq desc)', 'notes(legacyId)', 'beaches(owner_id)',
+  'tradeIns(purchaseId)', 'promoUses(purchaseId)', 'purchases(legacyId)',
+  'accountMerges(absorbedId)', 'referrals(inviterId)',
   'identities(userId)', 'accountLinkCodes(userId)',
   'itemSubmissionSessions(expiresAt)', 'neighborRequests(fromBeach)',
   'neighborRequests(toBeach)', 'events(createdAt)',

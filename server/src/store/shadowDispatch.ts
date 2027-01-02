@@ -7,13 +7,10 @@
 //
 // Coverage is the bounded first set (shadowCoverage.ts): gift /
 // trade-in / credit-shop buy / star / visit. Their Firestore forms
-// mostly still wait on the inventory-lot shape (stubs.ts
-// FIRESTORE_NOT_IMPLEMENTED_COMMANDS: giftItem, tradeIn,
-// claimCreditPurchase, visitBeach; star is implemented), so replay
-// of those rows currently fails as a failed predecessor and stops —
-// honest, and exactly the enablement gate: the shadow cannot soak
-// until the Firestore forms land. Dispatching an unlisted command
-// throws ShadowDispatchGapError rather than guessing.
+// landed with the inventory-lot wave (firestoreLots.ts), so
+// SHADOW_DISPATCH_FIRESTORE_GAPS is empty and replay can apply every
+// participating row. Dispatching an unlisted command throws
+// ShadowDispatchGapError rather than guessing.
 
 import type { Firestore, Transaction } from '@google-cloud/firestore';
 import { createFirestoreStore } from './firestore.js';
