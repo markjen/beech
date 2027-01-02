@@ -28,8 +28,7 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'merch.sweepCandidates', 'merch.order', 'merch.printDesign',
   'pets.beachPet', 'pets.feed', 'pets.adopt', 'pets.stow', 'pets.place',
   'pets.bag', 'pets.visitorFeed',
-  'comms.inbox', 'comms.markRead', 'comms.visitBeach', 'comms.reportNote',
-  'comms.block', 'comms.unblock', 'comms.subscribePush', 'comms.unsubscribePush',
+  'comms.visitBeach', 'comms.subscribePush', 'comms.unsubscribePush',
   'comms.notifyPrefs', 'comms.setNotifyPrefs', 'comms.claimPush',
   'comms.completePush', 'comms.pushCandidates',
   'readModels.leaderboard', 'readModels.shoreWalk', 'readModels.shoreList',
@@ -47,11 +46,6 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // Needs the maintained per-item counter shape (§4.6), not a scan of
   // vote docs; lands with the read-model counters.
   'readModels.voteCounts',
-  // favorites/starFirst shapes are committed, but star also writes the
-  // folded owner inbox row; the inbox per-recipient sequence + unread
-  // counter shape lands with the comms extraction, and a fold doc
-  // without its sequence would be a second shape to migrate.
-  'beaches.star',
   // neighborSlots sentinels are committed, but the obsolete-request
   // cleanup is an unbounded fan-out (any number of requests naming the
   // taken sides) and the beach-doc neighbor denorm fields land with

@@ -30,7 +30,9 @@
 // Status: Stage 3 extraction waves 1-2: beaches.byCode/byId/star/unstar/
 // listFavorites/linkNeighbors, money.balance/credit, accounts.sessionUser,
 // readModels.voteCounts/voteCount/myVote/toggleVote are implemented on
-// Postgres with call sites migrated; the rest throw
+// Postgres with call sites migrated; wave 3 (comms) adds inbox/
+// inboxSummary/markRead/appendInbox/foldDay/block/unblock/listBlocks/
+// isBlocked/reportNote on Postgres + Firestore shapes. The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -93,8 +95,10 @@ export interface Beaches {
   /** Star incl. star_first + folded owner inbox row, one statement;
       re-star is a no-op and never re-notifies (fold only on first-ever
       star, suppressed when the owner blocked the starrer). `day` is the
-      caller's UTC day string for the fold key. Write-set bound: ≤3 writes
-      (favorite + star_first + ≤1 inbox fold). */
+      caller's UTC day string for the fold key. Write-set bound: ≤3 rows
+      on Postgres (favorite + star_first + ≤1 inbox fold); ≤5 docs on
+      Firestore (favorite + starFirst + beach stars counter + owner
+      seq/unread counter + ≤1 inbox fold). */
   star(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; ownerId: UserId; day: string }): Promise<void>;
   /** Remove the favorite; star_first stays (re-star is not new).
       Write-set bound: ≤1 favorite delete (+ Firestore starFirst active
@@ -169,13 +173,92 @@ export interface Pets {
   visitorFeed(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
 }
 
+/** One inbox entry as the API serves it (rating enrichment stays with the
+    caller). `id` is the per-recipient monotonic sequence (plan §3.3):
+    Postgres' bigserial id already behaves as one per recipient — a day
+    fold bumps the row to a fresh id — and Firestore assigns `seq` from
+    the recipient's counter doc in the same tx as the write/fold. Old
+    clients keep paging with before=<id> and acknowledging with
+    markRead(upToSeq=<id>): a fold that lands after the ack carries a
+    higher seq, so it reappears unread instead of being acked unseen. */
+export interface InboxEntry {
+  id: number;
+  kind: string;
+  from: { name: string; code: string | null } | null;
+  beach: { code: string; name: string | null } | null;
+  beachId: BeachId | null;
+  item: string | null;
+  shells: number | null;
+  note: { id: number; removed: true } | { id: number; text: string | null } | null;
+  count: number;
+  payload: Record<string, unknown>;
+  at: number;
+  read: boolean;
+}
+
+export interface InboxSummary {
+  /** Unread entries whose actor is not blocked (§2.7: block/unblock move
+      this count immediately; it is never a lagging projection). */
+  unread: number;
+  latest: { id: number; kind: string; name: string | null } | null;
+}
+
 export interface Comms {
-  inbox(ctx: CommandContext, a: { userId: UserId; page: Page }): Promise<PageResult<Dto>>;
-  markRead(ctx: CommandContext, a: { userId: UserId; upToSeq: number }): Promise<{ unread: number }>;
+  /** Newest-first page, blocked actors filtered BEFORE the page limit
+      (§2.7), plus the summary. Postgres also trims (read+180d / newest
+      500) verbatim as today; Firestore trim is a scheduled prune job
+      (plan §4.6), so its list is read-only. The prune job carries the
+      counter obligation: deleting unread entries beyond the newest 500
+      must drop unreadInboxCount by their visible (non-blocked) share in
+      the same step, or the summary overstates unread after the first
+      prune. Write-set bound (PG): the trim delete; reads ≤ limit
+      entries + summary. */
+  inbox(ctx: CommandContext, a: { userId: UserId; beforeSeq?: number; limit?: number }): Promise<InboxSummary & { entries: InboxEntry[] }>;
+  /** The 30 s poll: unread count + newest visible entry. 0 writes. */
+  inboxSummary(ctx: CommandContext, a: { userId: UserId }): Promise<InboxSummary>;
+  /** Acknowledge everything with seq <= upToSeq; returns the summary
+      after. Entries folded in after the client's page carry higher
+      seqs and stay unread. Write-set bound: read marks in batches of
+      ≤499 + the unread counter per batch (≤500 writes per transaction),
+      looping until every unread entry at/below the ack is marked — the
+      keep-500 trim bounds the inbox only once the prune job has run, so
+      a single batch cannot assume ≤500 unread. The loop is capped at
+      the recipient's inboxSeq observed at start, so a future-dated ack
+      cannot swallow arrivals after the call began. */
+  markRead(ctx: CommandContext, a: { userId: UserId; upToSeq: number }): Promise<InboxSummary>;
+  /** One standalone inbox row (actions with no statement to join).
+      Write-set bound: 1 entry + seq/unread counter. */
+  appendInbox(ctx: CommandContext, a: { userId: UserId; kind: string; actorId: UserId | null; beachId: BeachId | null; payload?: Record<string, unknown> }): Promise<void>;
+  /** Day-batched fold (star/rating/tide shape): one entry per
+      (recipient, kind, beach, day); a repeat increments count, takes
+      the latest actor, moves to a fresh seq, and reopens unread.
+      Firestore identity is deterministic: fold_{kind}_{beachId}_{day}.
+      Suppressed entirely when the recipient blocked the actor and
+      `respectBlock` is set (star semantics; rating folds rely on the
+      visit handler's earlier block check). Write-set bound: 1 entry +
+      seq/unread counter. */
+  foldDay(ctx: CommandContext, a: { userId: UserId; kind: string; actorId: UserId | null; beachId: BeachId; day: string; respectBlock?: boolean }): Promise<void>;
   visitBeach(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; note?: string; rating?: number }): Promise<Dto>;
-  reportNote(ctx: CommandContext, a: { userId: UserId; noteId: string }): Promise<void>;
+  /** Only the note's recipient can report it; repeat reports are no-ops.
+      Write-set bound: ≤1 report. */
+  reportNote(ctx: CommandContext, a: { userId: UserId; noteId: number; reason: string }): Promise<'reported' | 'not-found'>;
+  /** Block + drop their pending neighbor requests, serialized against
+      push claim/recheck (push lock); created_at is sampled after the
+      lock (ctx.nowAfterLock) since listBlocks orders by it. Unread
+      count drops by their unread entries in the same step (§2.7).
+      Write-set bound: ≤1 block row/doc + ≤1 unread counter + pending
+      neighbor-request deletions between the pair; reads include the
+      blocked actor's unread entries (counter adjustment scan). */
   block(ctx: CommandContext, a: { userId: UserId; blockedId: UserId }): Promise<void>;
+  /** Unblock; their still-unread entries count again immediately.
+      Write-set bound: ≤1 block delete + ≤1 unread counter; reads
+      include the actor's unread entries (counter adjustment scan). */
   unblock(ctx: CommandContext, a: { userId: UserId; blockedId: UserId }): Promise<void>;
+  /** Blocked users, newest block first; a deleted blocked user drops
+      out (Postgres JOIN / FK cascade). 0 writes. */
+  listBlocks(ctx: CommandContext, a: { userId: UserId }): Promise<{ name: string; code: string | null }[]>;
+  /** Privacy-authoritative point check (§2.7). 0 writes. */
+  isBlocked(ctx: CommandContext, a: { userId: UserId; actorId: UserId }): Promise<boolean>;
   subscribePush(ctx: CommandContext, a: { userId: UserId; endpoint: string; keys: Dto }): Promise<void>;
   unsubscribePush(ctx: CommandContext, a: { userId: UserId; endpoint: string }): Promise<void>;
   notifyPrefs(ctx: CommandContext, a: { userId: UserId }): Promise<Dto>;

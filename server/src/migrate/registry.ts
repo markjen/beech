@@ -111,6 +111,11 @@ export const MAPPERS: TableMapper[] = [
     table: 'neighbor_requests',
     target: 'neighborRequests/{from}_{side}',
     docPath: (r) => `neighborRequests/${str(r, 'from_beach')}_${str(r, 'side')}`,
+    notes:
+      'shape commitment (comms.block, store/firestore.ts): each doc carries fromOwnerId/toOwnerId ' +
+      'denormalized owner ids of the from/to beaches, indexed neighborRequests(toOwnerId, fromOwnerId); ' +
+      'the migrator must populate them (join beach.owner_id) and request creation must write them, ' +
+      'else block cleanup silently no-ops on Firestore',
   }),
   M({
     table: 'favorites',
