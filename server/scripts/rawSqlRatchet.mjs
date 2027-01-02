@@ -39,15 +39,20 @@
 // webhook find/user x3, Steam identity/create/attach/drop/read/settle/
 // cancel x8, promo load/claim/preview x6, gift-card state/redeem x3,
 // refund tombstone/revoke effects x8, pack grant/refund components x3,
-// admin gift-card issue, Steam refund-sync mark): 368. When extraction
-// PRs lower the count, lower BASELINE in
+// admin gift-card issue, Steam refund-sync mark): 368. Wave 5
+// (save/editor + inventory reads) extracted 25
+// (sendBeach load, save lease/probes/epoch/update/exists x6, overBag
+// stored/owned/elsewhere x5, sections tx x5 + sectionCounts x2,
+// pierCounts, inventory, trade-bag lots/uniques x2, liveBeach lease
+// take/give-up x2): 343. When extraction PRs lower the count, lower
+// BASELINE in
 // the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 368;
+export const BASELINE = 343;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 

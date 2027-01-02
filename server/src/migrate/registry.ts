@@ -108,7 +108,11 @@ export const MAPPERS: TableMapper[] = [
       'updated_at (null allowed; publicAnchor orderBy excludes docs missing stars/updated_at) — ' +
       'migrator populates all; link/unlink/delete maintain neighbor denorms in-tx, and ' +
       'save (sand null -> saved) + on-shore toggle writers must also maintain ' +
-      'stretchEndEligible/publicEligible in-tx, not just link/unlink/delete',
+      'stretchEndEligible/publicEligible in-tx, not just link/unlink/delete; ' +
+      'shape commitment (wave 5 save): beach doc also carries nx, ny, epoch, ' +
+      'simulated_until, saved and the items count map (distinct ids bounded by ' +
+      'the 2,000-object save cap), sand bytes in beaches/{id}/sand/current ' +
+      '(<=768 KiB) written in the same tx as the metadata by beaches.saveSand',
   }),
   M({
     table: 'neighbors',
@@ -189,8 +193,25 @@ export const MAPPERS: TableMapper[] = [
     table: 'beach_sections',
     target: 'beaches/{id}/sections/{row}',
     docPath: (r) => `beaches/${str(r, 'beach_id')}/sections/${str(r, 'row')}`,
+    notes:
+      'shape commitment (wave 5 saveSections): row docs {itemId, ownerId, placedAt} ' +
+      '(<=4 rows) plus the beach-doc sections comma-string + sections_rev denorm; ' +
+      'migrator populates both, saveSections maintains both in one tx under the ' +
+      'sections_rev compare-and-set, else placed counts silently miss rows',
   }),
-  M({ table: 'beach_piers', target: 'beaches/{id}/pier/current', docPath: (r) => `beaches/${str(r, 'beach_id')}/pier/current` }),
+  M({
+    table: 'beach_piers',
+    target: 'beaches/{id}/pier/current',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/pier/current`,
+    notes:
+      'shape commitment (wave 5 counts): placed-pier counts read the beach-doc ' +
+      'pier_attached denorm, so pier land/lift/delete writers must maintain it ' +
+      'in-tx and the migrator must populate it; the beaches/{id}/pier/current ' +
+      'doc (the beach_piers row itself: owner/placed_at) must be maintained ' +
+      'in the same tx alongside the denorm — land sets both, lift/delete ' +
+      'removes both — never left as a migrator-only copy, or it silently ' +
+      'goes stale (a lifted pier still on record) once a writer lands',
+  }),
   M({
     table: 'beach_snacks',
     target: 'beaches/{id}/snack/current',
@@ -201,7 +222,12 @@ export const MAPPERS: TableMapper[] = [
     target: 'users/{id}/castleDesigns/{hash(name)}',
     docPath: (r) => `users/${str(r, 'owner_id')}/castleDesigns/${sha256(str(r, 'name'))}`,
   }),
-  M({ table: 'sim_lease', target: 'beaches/{id}/lease/sim', docPath: (r) => `beaches/${str(r, 'beach_id')}/lease/sim` }),
+  M({
+    table: 'sim_lease',
+    target: 'beaches/{id}/lease/sim',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/lease/sim`,
+    notes: 'shape commitment (wave 5 lease): {holder, expiresAt}; take/save claim it in-tx, expiry is logical (no TTL delete)',
+  }),
   M({
     table: 'beach_events',
     target: 'beaches/{id}/events/{ts_id} + TTL 30d',
@@ -211,7 +237,11 @@ export const MAPPERS: TableMapper[] = [
     table: 'inventory',
     target: 'users/{id}/inventory/{id} + bagTotals',
     docPath: (r) => `users/${str(r, 'user_id')}/inventory/${str(r, 'id')}`,
-    notes: 'one-live-unique-item partial index has no equivalent; uniqueItems doc is authoritative (plan §4.2)',
+    notes:
+      'one-live-unique-item partial index has no equivalent; uniqueItems doc is authoritative (plan §4.2); ' +
+      'shape commitment (wave 5 inventory reads): lot docs carry itemId, quantity, source, ' +
+      'acquiredAt, expiresAt, unitCents (bag/validation reads), uniqueItems carries ' +
+      'foundBy/foundAt/ownerId; gift/trade/buy writers must maintain these + bagTotals',
   }),
   M({
     table: 'unique_items',

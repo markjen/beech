@@ -13,8 +13,11 @@
 // money.clawBack/claimCreditPurchase/creditPurchaseReceipt — pgEconomy.ts),
 // wave 4 accounts/auth (identity/session/profile/link-code/edit-session
 // — pgAccounts.ts), wave 4 catalog (comments/submissions/offers/price
-// history — pgCatalog.ts) and wave 5 payments/webhooks (store/web/Steam
-// settle, refund obligations, promo/gift-card — pgPayments.ts), whose
+// history — pgCatalog.ts), wave 5 payments/webhooks (store/web/Steam
+// settle, refund obligations, promo/gift-card — pgPayments.ts) and wave 5
+// save/editor + inventory reads (loadSand/saveSand/saveSections/lease/
+// section+pier counts, inventory/tradeBag/ownedCounts/itemsElsewhere/
+// placedShort — pgSave.ts), whose
 // call sites are migrated. Everything else
 // throws NotImplementedError;
 // NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
@@ -42,6 +45,11 @@ import {
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import { pgCatalog } from './pgCatalog.js';
 import { pgPayments } from './pgPayments.js';
+import {
+  pgGiveUpLease, pgInventory, pgItemsElsewhere, pgLeaseState, pgLoadSand,
+  pgOwnedCounts, pgPierCounts, pgPlacedShort, pgSaveSand, pgSaveSections,
+  pgSectionCounts, pgTakeLease, pgTradeBag,
+} from './pgSave.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
 // Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
@@ -215,9 +223,23 @@ export function createPgStore(db: Db): BeechStore {
       count: (_ctx, { userId }) => pgBeachCount(db, userId),
       resolveMine: (_ctx, a) => pgResolveMine(db, a),
       linkedNeighbor: (_ctx, { beachId, side }) => pgLinkedNeighbor(db, beachId, side),
+      // Wave 5 save/editor: verbatim SQL in pgSave.ts.
+      loadSand: (_ctx, { beachId, includeSand }) => pgLoadSand(db, beachId, includeSand),
+      saveSand: (ctx, a) => pgSaveSand(db, ctx, a),
+      saveSections: (ctx, a) => pgSaveSections(db, ctx, a),
+      sectionCounts: (ctx, a) => pgSectionCounts(db, ctx, a),
+      pierCounts: (ctx, { userId }) => pgPierCounts(db, ctx, userId),
+      takeLease: (ctx, a) => pgTakeLease(db, ctx, a),
+      giveUpLease: (_ctx, a) => pgGiveUpLease(db, a),
+      leaseState: (_ctx, { beachId }) => pgLeaseState(db, beachId),
     } as BeechStore['beaches'],
     economy: {
       ...stubArea('economy'),
+      inventory: (ctx, { userId }) => pgInventory(db, ctx, userId),
+      tradeBag: (ctx, { userId }) => pgTradeBag(db, ctx, userId),
+      ownedCounts: (ctx, { userId }) => pgOwnedCounts(db, ctx, userId),
+      itemsElsewhere: (_ctx, a) => pgItemsElsewhere(db, a),
+      placedShort: (ctx, a) => pgPlacedShort(db, ctx, a),
       giftItem: (ctx, a) => pgGiftItem(db, ctx, a),
       tradeIn: (ctx, a) => pgTradeIn(db, ctx, a),
     } as BeechStore['economy'],

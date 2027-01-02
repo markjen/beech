@@ -16,6 +16,7 @@ import { BadBlob, inspectBlob } from './checkpoints.js';
 import type { Db } from './db.js';
 import { toBytes } from './db.js';
 import { utcDay } from './inbox.js';
+import { createPgStore } from './store/pg.js';
 
 export interface SavedCatchUp {
   bytes: Uint8Array;
@@ -87,20 +88,13 @@ export async function takeLease(
   force: boolean,
   now: number,
 ): Promise<{ ok: true; expiresAt: number } | { ok: false }> {
-  const rows = await q.query<{ expires_at: string }>(
-    `INSERT INTO sim_lease (beach_id, holder, expires_at) VALUES ($1, $2, $3)
-     ON CONFLICT (beach_id) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at
-     WHERE sim_lease.holder = $2 OR sim_lease.expires_at <= $4 OR $5::boolean
-     RETURNING expires_at`,
-    [beachId, holder, now + LEASE_TTL_MS, now, force],
-  );
-  if (!rows[0]) return { ok: false };
-  return { ok: true, expiresAt: Number(rows[0].expires_at) };
+  // SQL lives in store/pgSave.ts (beaches.takeLease, #330 wave 5).
+  return createPgStore(q).beaches.takeLease({ now }, { beachId, holder, force, ttlMs: LEASE_TTL_MS });
 }
 
 /** Give a beach's save lease up (DELETE .../lease): only its holder can. */
 export async function giveUpLease(q: Db, beachId: string, holder: string): Promise<void> {
-  await q.query('DELETE FROM sim_lease WHERE beach_id = $1 AND holder = $2', [beachId, holder]);
+  await createPgStore(q).beaches.giveUpLease({ now: 0 }, { beachId, holder });
 }
 
 // The save's lease check is the same one statement as a take (force off):
