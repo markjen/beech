@@ -1249,9 +1249,10 @@ const MIGRATIONS: string[] = [
   // tick's claimed_at/sent_at/paid_at predicates, so each tick query
   // seq-scanned merch_orders. One partial index per queue: predicate =
   // queue membership, key = the tick's range/order column, so an idle tick
-  // reads only rows in that queue. merch_orders_work is kept: other
-  // status-only lookups may still use it, and dropping it is a separate,
-  // separately verified change.
+  // reads only rows in that queue. merch_orders_work is kept for now,
+  // but no status-only lookup remains in the codebase — every merch query
+  // is PK- or queue-shaped — so it is likely dead weight; dropping it is
+  // a separate, separately verified decision, not part of this migration.
   `
   CREATE INDEX merch_orders_sending ON merch_orders (claimed_at) WHERE status = 'sending';
   CREATE INDEX merch_orders_unconfirmed ON merch_orders (sent_at) WHERE status = 'sent' AND confirmed_at IS NULL;
