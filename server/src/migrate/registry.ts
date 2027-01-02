@@ -387,6 +387,12 @@ export const MAPPERS: TableMapper[] = [
     notes: 'command journal recorded in the primary tx (migration 62, plan §7.1); canonical redacted inputs + digests; redacted shadow is validation-only, never promoted (§9)',
   }),
   M({
+    table: 'deletion_jobs',
+    target: 'deletionJobs/{kind}_{targetId}',
+    docPath: (r) => `deletionJobs/${str(r, 'id').replace(':', '_')}`,
+    notes: 'deletion job/progress record (migration 63, plan §5.4); deterministic id, state/step are the saga cursor, detail carries pre-tombstone on_shore ids for restore; no FKs, survives target cascade. users/beach.deletionState is the tombstone fence',
+  }),
+  M({
     table: 'creator_royalties',
     target: 'creatorRoyalties/{hash(purchaseRef)} + royaltyStorePurchases sentinel',
     docPath: (r) => `creatorRoyalties/${sha256(str(r, 'purchase_ref'))}`,
@@ -522,7 +528,7 @@ export const MAPPERS: TableMapper[] = [
     target: 'systemMessages/{day} + systemMessageRequests sentinel',
     docPath: (r) => `systemMessages/${str(r, 'day')}`,
     sentinels: (r) => [{ path: `systemMessageRequests/${str(r, 'request_id')}`, owner: str(r, 'day') }],
-    notes: 'createdAt always written (value or explicit null): admin listSystemMessages orderBy(createdAt desc) excludes docs missing the field (wave 8 admin)',
+    notes: 'createdAt always written (value or explicit null): admin listSystemMessages orderBy(createdAt desc) excludes docs missing the field (wave 8 admin); state/cursorUserId/recipients are the §5.4 fan-out job columns (migration 63), inbox docs are deterministic system_{day} per user',
   }),
   M({
     table: 'admin_audit',

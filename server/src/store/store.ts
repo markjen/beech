@@ -83,7 +83,13 @@
 // unlink, code rotation, pier land/lift, copy source/write-onto/copy,
 // and owned totals — after it, the only raw SQL left outside the
 // store is the §5 saga work (accountMerge, delete account/beach,
-// system-message fan-out) and the migrations runner. The rest throw
+// system-message fan-out) and the migrations runner; the §5.4 wave
+// then landed accounts.deleteAccount + admin.deleteBeach +
+// admin.sendSystemMessage on Postgres (pgDelete.ts: tombstone/job
+// record + cascade drain, fan-out batches <=499) with Firestore
+// forms tracked in stubs.ts, leaving zero raw SQL outside the store
+// except the migrations runner, which the ratchet now excludes
+// explicitly as offline schema tooling. The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -287,8 +293,17 @@ export interface Accounts {
       while steps drain. Write-set bound: unbounded (whole-account
       fold) on PG's one tx; saga steps bounded per step on Firestore. */
   executeMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number; linkCodeHash: string; confirmed: boolean }): Promise<MergeResult>;
-  /** Saga on Firestore (unbounded cascade, plan §5): may return
-      'in-progress' while deletion steps drain; Postgres never does. */
+  /** Delete the account (plan §5.4 saga). Postgres: committed
+      tombstone first (deletion_jobs record + deletion_state fence,
+      beaches hidden off-shore, session generation bumped so sessions
+      fail closed), then the FK-cascade drain; a crash between leaves
+      a resumable tombstoned job and calling again finishes it, a
+      duplicate after success answers deleted from the done job, and
+      a merge-frozen account answers 'in-progress' writing nothing.
+      Firestore: tombstone + batched subcollection/sentinel sweep
+      (tracked gap, stubs.ts) may return 'in-progress' while steps
+      drain. Write-set bound: tombstone 1 job + 1 user + own beaches;
+      drain unbounded cascade on PG, <=499/step on Firestore. */
   deleteAccount(ctx: CommandContext, a: { userId: UserId }): Promise<WithEffects<{ deleted: boolean }> | 'in-progress'>;
 }
 
@@ -2105,6 +2120,14 @@ export interface AdminQueries {
       the auto-checkpoint slot shape (stubs.ts). Write-set bound:
       1 checkpoint + 1 beach. Returns the checkpoint id. */
   clearBeach(ctx: CommandContext, a: { beachId: BeachId; checkpointId: string; itemsJson: string; objects: number }): Promise<string | null>;
+  /** Admin-remove a non-home beach (plan §5.4 saga, same shape as
+      accounts.deleteAccount): tombstone + hide off-shore + job
+      record, then cascade drain; resumable/idempotent via the done
+      job. 'home' writes nothing (a home beach goes only with its
+      account); 'not-found' = no such beach and no done job.
+      Firestore form waits with deleteAccount (stubs.ts).
+      Write-set bound: tombstone 1 job + 1 beach; drain cascade. */
+  deleteBeach(ctx: CommandContext, a: { beachId: BeachId }): Promise<'deleted' | 'home' | 'not-found'>;
   /** Ledger correction (+bb credit debt-first, -bb clawback) with
       before/after balances and its audit line, one transaction,
       user row locked first. 'not-found' writes nothing.
@@ -2140,6 +2163,17 @@ export interface AdminQueries {
       it) and legacyId, the numeric PG id the handler Number()s;
       without legacyId the day-string doc id surfaces as NaN. */
   listSystemMessages(ctx: CommandContext): Promise<{ id: string; day: string; text: string; created_by: string; created_at: string }[]>;
+  /** Send the day's system message (plan §5.4): acceptance
+      exactly-once on (day, requestId), delivery drains to every
+      user created at/before acceptance in <=499-recipient batches
+      with a committed cursor; a same-requestId retry resumes a
+      draining fan-out, answers 'already' once done, and another
+      request on a taken day answers 'day-taken' — both write
+      nothing. Firestore: day doc + request sentinel + deterministic
+      system_{day} inbox ids (tracked gap, stubs.ts).
+      Write-set bound: acceptance 1 message; <=499 inbox + 1 cursor
+      update per batch. */
+  sendSystemMessage(ctx: CommandContext, a: { day: string; requestId: string; text: string; actor: string }): Promise<{ status: 'sent'; id: number; day: string; recipients: number } | 'already' | 'day-taken'>;
   /** Latest 100 admin audit lines. 0 writes; Firestore adminAudit
       orderBy(createdAt desc, __name__ desc) so the limit cut
       breaks ties as PG id desc does; every audit writer/migrator

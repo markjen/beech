@@ -517,12 +517,12 @@ export async function pgGiftItem(
     // Merge fence (§5.1): lock both accounts in id order (the merge
     // freeze takes the same locks) and refuse while either is frozen,
     // so a gift can't land on an account being folded away.
-    const parties = await tx.query<{ id: string; merge_state: string | null }>(
-      'SELECT id, merge_state FROM users WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE',
+    const parties = await tx.query<{ id: string; merge_state: string | null; deletion_state: string | null }>(
+      'SELECT id, merge_state, deletion_state FROM users WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE',
       [a.from, a.to],
       'economy.giftItem',
     );
-    if (parties.some((r) => r.merge_state !== null)) return { status: 'blocked' } as const;
+    if (parties.some((r) => r.merge_state !== null || r.deletion_state !== null)) return { status: 'blocked' } as const;
     if (ctx.requestId) {
       const receipt = await claimReceipt(tx, a.from, ctx.requestId, 'economy.giftItem', digest, ctx.now);
       if (receipt.state === 'conflict') return { status: 'request-conflict' } as const;

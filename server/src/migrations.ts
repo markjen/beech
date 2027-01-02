@@ -1476,6 +1476,45 @@ const MIGRATIONS: string[] = [
     created_at BIGINT NOT NULL
   );
   `,
+  // 63: deletion & system-message sagas (docs/FIRESTORE_MIGRATION.md
+  // §5.4, #330). deletion_jobs is the delete job/progress record for
+  // accounts.deleteAccount and admin.deleteBeach: id is deterministic
+  // ('user:{id}' / 'beach:{id}', so a retry finds its job), state
+  // tombstoned/draining/done/failed-retryable, step is the saga
+  // cursor, detail carries the pre-tombstone on_shore beach ids so a
+  // failed drain can restore visibility. No FKs: the record must
+  // survive the target row's cascade deletion (like account_merges).
+  // users/beach.deletion_state is the tombstone fence: set in the
+  // tombstone transaction (with beaches hidden off-shore and the
+  // session generation bumped for accounts) before the cascade
+  // drain, so privacy fails closed while deletion is in flight;
+  // incoming gift/rating writes check it beside merge_state.
+  // system_messages gains the fan-out job columns: acceptance is
+  // exactly-once on (day, request_id) as before, delivery drains in
+  // <=499-recipient batches advancing cursor_user_id, recipients
+  // counts inserted inbox rows; inbox_system_once makes a resumed
+  // batch idempotent per recipient (Firestore: deterministic
+  // system_{day} inbox doc id, plan §5.4).
+  `
+  CREATE TABLE deletion_jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('user', 'beach')),
+    target_id UUID NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('tombstoned', 'draining', 'done', 'failed-retryable')),
+    step TEXT NOT NULL,
+    batches INTEGER NOT NULL DEFAULT 0,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    completed_at BIGINT
+  );
+  ALTER TABLE users ADD COLUMN deletion_state TEXT CHECK (deletion_state IN ('tombstoned'));
+  ALTER TABLE beach ADD COLUMN deletion_state TEXT CHECK (deletion_state IN ('tombstoned'));
+  ALTER TABLE system_messages ADD COLUMN state TEXT NOT NULL DEFAULT 'done' CHECK (state IN ('accepted', 'draining', 'done'));
+  ALTER TABLE system_messages ADD COLUMN cursor_user_id UUID;
+  ALTER TABLE system_messages ADD COLUMN recipients INTEGER NOT NULL DEFAULT 0;
+  CREATE UNIQUE INDEX inbox_system_once ON inbox (user_id, (payload->>'message')) WHERE kind = 'system';
+  `,
 ];
 
 /** Apply migrations up to `upTo` (default: all). Tests use `upTo` to check a migration on older data. */

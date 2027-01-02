@@ -5,7 +5,7 @@
 // bucks, beach admin, ledger adjustment/forgiveness/refund, reports,
 // system-message/audit lists). HTTP, validation, and JSON shaping
 // stay in adminApp.ts; the system-message fan-out and admin beach
-// delete stay there too (saga-blocked, plan §5.4). Suspension and
+// delete are the §5.4 sagas in pgDelete.ts. Suspension and
 // on_shore are privacy-authoritative (§2.7): PG-served until
 // cutover, and audit lines commit in the same transaction as the
 // action where they did before.
@@ -28,7 +28,7 @@ const BEACH_FROM = `beach b JOIN users u ON u.id = b.owner_id`;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export function pgAdmin(db: Db): AdminQueries {
+export function pgAdmin(db: Db): Omit<AdminQueries, 'deleteBeach' | 'sendSystemMessage'> {
   const audit: AdminQueries['audit'] = async (ctx, { actor, action, targetType, targetId, detail }) => {
     // Verbatim from adminApp's audit helper; detail must never hold a
     // gift card code.
@@ -603,5 +603,5 @@ export function pgAdmin(db: Db): AdminQueries {
         'admin.listAudit',
       );
     },
-  } as AdminQueries;
+  } as Omit<AdminQueries, 'deleteBeach' | 'sendSystemMessage'>;
 }

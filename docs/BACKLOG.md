@@ -162,12 +162,14 @@ The single list of what's left to do, for the owner and for agents.
   hardening (migration 61) landed behind
   accounts.planMerge/executeMerge (PR #370; its app lock-loop site
   overlaps wave 9b's player-lock count by 1). Ratchet 313 → 5,
-  remaining **0 extractable / 4 saga-blocked / 1 offline** (admin
-  system-message fan-out 2, admin beach delete 1, delete account 1,
-  migrations runner 1). Ratchet zero needs the remaining §5
-  delete/system-message sagas, the Firestore merge saga steps
-  (tracked gap in stubs.ts), plus an explicit `migrations.ts` ratchet
-  exclusion (1).
+  then the §5.4 deletion/system-message sagas (migration 63:
+  tombstone + deletion_jobs progress + cascade drain for
+  accounts.deleteAccount/admin.deleteBeach, acceptance +
+  ≤499-recipient fan-out batches for admin.sendSystemMessage,
+  `store/pgDelete.ts`) extracted the last 4 saga sites and the
+  migrations runner is now explicitly ratchet-excluded as offline
+  schema tooling: **ratchet 0**. Firestore saga steps (merge +
+  delete + fan-out) remain tracked gaps in stubs.ts.
 - [ ] **Shadow stream enablement** (mechanism landed dark, migration
   62, `server/src/store/shadow.ts`): `SHADOW_STREAM` defaults off, no
   serving path records. Before enablement: every writer participates

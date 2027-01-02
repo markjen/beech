@@ -266,8 +266,8 @@ export async function pgVisitBeach(
       // cascade-deleted with the absorbed account; id order also matches
       // giftItem's and the merge freeze's lock order, so a visit-with-gift
       // between the two merge parties can't deadlock against either.
-      const parties = await tx.query<{ id: string; until: string | null; merge_state: string | null }>(
-        'SELECT id, notes_suspended_until AS until, merge_state FROM users WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE',
+      const parties = await tx.query<{ id: string; until: string | null; merge_state: string | null; deletion_state: string | null }>(
+        'SELECT id, notes_suspended_until AS until, merge_state, deletion_state FROM users WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE',
         [me, a.ownerId],
         'comms.visitBeach',
       );
@@ -277,7 +277,7 @@ export async function pgVisitBeach(
       const owner = parties.find((r) => r.id === a.ownerId);
       // A missing row (owner absorbed/deleted under us) masks the same
       // way instead of FK-aborting the note/inbox insert below.
-      if (!sender || !owner || sender.merge_state != null || owner.merge_state != null) throw outcome({ status: 'gift-not-owned' });
+      if (!sender || !owner || sender.merge_state != null || owner.merge_state != null || sender.deletion_state != null || owner.deletion_state != null) throw outcome({ status: 'gift-not-owned' });
       if (a.note !== null && sender?.until !== null && sender?.until !== undefined && Number(sender.until) > now) {
         throw outcome({ status: 'notes-suspended', until: Number(sender.until) });
       }

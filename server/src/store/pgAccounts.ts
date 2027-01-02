@@ -3,7 +3,7 @@
 // moved verbatim, same Db/tx the handler used. Privacy-authoritative
 // reads (findByIdentity, sessionUser) stay PG-served until cutover
 // (§2.7); the Firestore shapes live in firestore.ts. Merge/delete sagas
-// are in pgMerge.ts (§5.1); deleteAccount stays tracked.
+// are in pgMerge.ts (§5.1); deleteAccount is in pgDelete.ts (§5.4).
 
 import type { Db } from '../db.js';
 import type { AccountProfile, CommandContext, CreateAccountResult, SessionInfo } from './store.js';
