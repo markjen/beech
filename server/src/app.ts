@@ -89,7 +89,7 @@ import {
 } from './auth.js';
 import { toBytes, type Db } from './db.js';
 import { createPgStore } from './store/pg.js';
-import type { WebOrder } from './store/store.js';
+import { LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW, type WebOrder } from './store/store.js';
 import { executeAccountMerge, planAccountMerge } from './accountMerge.js';
 import { BEACH, NODE, SIDES, beachJson, isPublic, normalizeCode, shoreGraph, type NodeRow, type Side } from './shore.js';
 import {
@@ -1551,13 +1551,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // ---------------------------------------------------------------- leaderboard
   // GET /leaderboard?board=all|rising&limit=50: the most-starred beaches.
   // all: stars right now. rising: star velocity, each star made in the last
-  // RISING_WINDOW weighing 1/2 per RISING_HALF_LIFE of age (a star today
-  // counts 1, two days ago 0.5, six days ago 0.125), counted from when that
-  // person first starred the beach (star_first), so re-starring isn't new.
-  // Only stars that still stand count, one per person per beach, never the
-  // owner's own. Beaches off the shore, or never saved, aren't listed.
-  const RISING_WINDOW = 7 * 86400000;
-  const RISING_HALF_LIFE = 2 * 86400000;
+  // LEADERBOARD_RISING_WINDOW weighing 1/2 per LEADERBOARD_RISING_HALF_LIFE
+  // of age (a star today counts 1, two days ago 0.5, six days ago 0.125),
+  // counted from when that person first starred the beach (star_first), so
+  // re-starring isn't new. Only stars that still stand count, one per
+  // person per beach, never the owner's own. Beaches off the shore, or
+  // never saved, aren't listed. The constants are shared with the query
+  // (store.ts) so the advertised window/halfLife below cannot drift.
   app.get('/leaderboard', requireUser, async (c) => {
     const board = c.req.query('board') ?? 'all';
     if (board !== 'all' && board !== 'rising') fail(400, 'board must be all or rising');
@@ -1566,8 +1566,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     const rows = await store.readModels.leaderboard({ now: clock() }, { board: board as 'all' | 'rising', limit, viewerId: me });
     return c.json({
       board,
-      window: RISING_WINDOW,
-      halfLife: RISING_HALF_LIFE,
+      window: LEADERBOARD_RISING_WINDOW,
+      halfLife: LEADERBOARD_RISING_HALF_LIFE,
       entries: rows.map((r, i) => ({
         rank: i + 1,
         ...beachJson(r.node),
