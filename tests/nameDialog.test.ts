@@ -20,7 +20,7 @@ describe('naming dialogs (Steam/Electron)', () => {
     for (const file of walk(path.join(ROOT, 'src'))) {
       // strip comments: explaining why prompt is banned may name it
       const src = readFileSync(file, 'utf8').replace(/\/\/.*$/gm, '');
-      expect(src, path.relative(ROOT, file)).not.toMatch(/(^|[^\w.])prompt\s*\(/);
+      expect(src, path.relative(ROOT, file)).not.toMatch(/(^|[^\w])prompt\s*\(/);
     }
   });
 
