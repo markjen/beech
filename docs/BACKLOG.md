@@ -152,9 +152,21 @@ The single list of what's left to do, for the owner and for agents.
   (`--dry-run` / `--write` / `--verify`); write/verify targets are
   allowlisted to `beech-staging` named databases — `beech-prod` and
   `(default)` refused structurally. Still open: GCS upload of non-sand
-  BYTEA (docs carry content-addressed blob references), index/TTL
-  application, staging rehearsal loop against Cloud Run, shadow, and
+  BYTEA (docs carry content-addressed blob references), shadow, and
   cutover (D15).
+- [ ] **Staging rehearsal loop** (plan §8.3/§9): runbook + gated driver
+  in [FIRESTORE_REHEARSAL.md](FIRESTORE_REHEARSAL.md) /
+  `server/scripts/firestore-rehearsal.mjs` — local synthetic rehearsal
+  (seed → dry-run → write → verify → idempotent re-run, timing JSON)
+  runs with no cloud; cloud steps (fresh `fs-rehearsal-YYYYMMDD` DB in
+  beech-staging, 25 composite indexes + 4 TTL policies from the
+  `src/migrate/rehearsal.ts` manifest, migrator write+verify) are
+  plan-only without `--execute-cloud` +
+  `REHEARSAL_ALLOW_STAGING_MUTATION=<database>`. Still to do: execute
+  3 cloud rehearsals incl. timed rollback/forward-recovery drills,
+  DATA_BACKEND=firestore smoke on staging Cloud Run (serving wiring
+  still pins Postgres), same-region latency/contention (D2), recorded
+  max outage + abort deadline.
 - [ ] **Terraform import: staging Firestore Stage 1 database + indexes**
   (2027-01-02): database `fs-stage1-20270101` and composite indexes
   `tradeIns` CICAgOjXh4EK / `creatorRoyalties` CICAgJiUpoMK were created

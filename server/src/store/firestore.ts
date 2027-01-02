@@ -126,7 +126,7 @@
 // merchOrders(status, confirmedAt, sentAt) for unconfirmed sends,
 // notes(fromId, hiddenAt) for suspension hide,
 // pushSubscriptions(userId, createdAt), CG inbox(pushedAt, kind),
-// CG private(claimId, claimedAt), inbox(pushedAt, seq) for push
+// CG private(claimId) single-field, inbox(pushedAt, seq) for push
 // claim/recheck/candidates; inbox(seq desc) and
 // notes(legacyId) are single-field. Emulator/fake
 // tests do not enforce indexes — fresh indexed staging DB proves them

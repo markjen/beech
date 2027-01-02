@@ -52,6 +52,17 @@ export {
   type MigrateCopyResult,
 } from './write.js';
 export {
+  COMPOSITE_INDEXES,
+  REHEARSAL_DATABASE_PATTERN,
+  REHEARSAL_PROJECT,
+  SINGLE_FIELD_INDEX_NOTES,
+  TTL_POLICIES,
+  assertRehearsalCloudGuard,
+  rehearsalCloudPlan,
+  type CompositeIndex,
+  type RehearsalTiming,
+} from './rehearsal.js';
+export {
   redactedReport,
   verifyMigration,
   verifyMoneyAndSentinels,
