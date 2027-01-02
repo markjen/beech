@@ -64,7 +64,10 @@ export const MAPPERS: TableMapper[] = [
     target: 'users/{uuid} + neighborCodes sentinel',
     docPath: (r) => `users/${str(r, 'id')}`,
     sentinels: (r) => [{ path: `neighborCodes/${str(r, 'neighbor_code')}`, owner: str(r, 'id') }],
-    notes: 'balance+debt hot doc; counters/searchTokens derived at write time',
+    notes:
+      'balance+debt hot doc; counters/searchTokens derived at write time; ' +
+      'shape commitment (wave 4): beachCount counter + created_at epoch-ms on the user doc, ' +
+      'populated by the migrator and maintained in-tx by beach create/delete/merge',
   }),
   M({ table: 'sessions', target: 'sessions/{tokenHash} + TTL', docPath: (r) => `sessions/${str(r, 'token_hash')}` }),
   M({
@@ -97,7 +100,15 @@ export const MAPPERS: TableMapper[] = [
     docPath: (r) => `beaches/${str(r, 'id')}`,
     sentinels: (r) => [{ path: `beachCodes/${str(r, 'code')}`, owner: str(r, 'id') }],
     blobColumns: ['sand'],
-    notes: 'sand split to subdoc so shore lists never fetch it (plan §4.1)',
+    notes:
+      'sand split to subdoc so shore lists never fetch it (plan §4.1); ' +
+      'shape commitment (wave 4 beaches CRUD/shoreWalk): beach doc carries home, items, ' +
+      'sections_rev, pier_attached/pier_site, neighbors {left,right} id denorms, ' +
+      'stretchEndEligible + stretchKey (padded created_at + id), publicEligible, stars, ' +
+      'updated_at (null allowed; publicAnchor orderBy excludes docs missing stars/updated_at) — ' +
+      'migrator populates all; link/unlink/delete maintain neighbor denorms in-tx, and ' +
+      'save (sand null -> saved) + on-shore toggle writers must also maintain ' +
+      'stretchEndEligible/publicEligible in-tx, not just link/unlink/delete',
   }),
   M({
     table: 'neighbors',
@@ -106,6 +117,11 @@ export const MAPPERS: TableMapper[] = [
     sentinels: (r) => [
       { path: `neighborSlots/${str(r, 'neighbor_beach_id')}_${str(r, 'side')}`, owner: str(r, 'beach_id') },
     ],
+    notes:
+      'shape commitment (wave 4 shoreWalk): each link also denormalizes onto both beach docs ' +
+      '(neighbors {left,right} ids + stretchEndEligible); migrator populates, link/unlink maintain ' +
+      'both in-tx — and save (sand null -> saved) / on-shore toggle writers must also maintain ' +
+      'stretchEndEligible, since ENDS eligibility flips on saved/on_shore too, not just links',
   }),
   M({
     table: 'neighbor_requests',

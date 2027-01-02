@@ -51,7 +51,7 @@ import {
   RARITY_LABEL,
 } from './itemCatalog.js';
 import { createRateLimiter, logEvent } from './observability.js';
-import { BEACH, NODE, imageVersion, isPublic, normalizeCode, shoreGraph, type NodeRow, type Step } from './shore.js';
+import { BEACH, NODE, imageVersion, normalizeCode, shoreGraph, type NodeRow, type Step } from './shore.js';
 import { createPgStore } from './store/pg.js';
 import { createItemSubmission, creatorSubmissions, limitUpload, multipart, requireSubmissionSession } from './itemSubmissions.js';
 import { assetExample, assetSchema } from './submissionAssets.js';
@@ -159,7 +159,7 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
   const app = base ? new Hono().basePath(base) : new Hono();
   const now = () => cfg.now?.() ?? Date.now();
   const store = createPgStore(db);
-  const graph = shoreGraph(db, store.beaches, now);
+  const graph = shoreGraph(store, now);
   const game = cfg.gameUrl.replace(/\/$/, '');
   const href = (p: string) => (p === '/' ? base || '/' : `${base}${p}`);
   /** absolute URL on this site, for sharing and previews */
@@ -331,7 +331,7 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
     let left: { bytes: Uint8Array; location: string | null; linked: boolean; pier: boolean } | null = null;
     let right: { bytes: Uint8Array; location: string | null; linked: boolean; pier: boolean } | null = null;
     if (kind === 'iso' || kind === 'iso-ocean') {
-      const { left: wl, right: wr } = await graph.walk(row, ['left', 'right'], 1, new Set([row.id]), isPublic);
+      const { left: wl, right: wr } = await graph.walk(row, ['left', 'right'], 1, new Set([row.id]), true);
       const fetchOne = async (s: Step | undefined) => {
         if (!s) return null;
         await caughtUp(s.id);
@@ -1009,7 +1009,7 @@ ${
     const { beach: b, node } = found;
     // the short link is the canonical one, in capitals
     if (raw !== b.code) return c.redirect(href(`/${b.code}`), 301);
-    const { left, right } = await graph.walk(node, ['left', 'right'], 3, new Set([node.id]), isPublic);
+    const { left, right } = await graph.walk(node, ['left', 'right'], 3, new Set([node.id]), true);
     const title = beachTitle(b);
     const owner = ownerName(b);
     const where = placeLabel(b.location);

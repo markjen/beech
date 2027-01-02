@@ -8,9 +8,8 @@
 // stretch's right-hand end joined), round and round. So you can keep walking
 // either way and meet everyone.
 
-import type { Db } from './db.js';
 import { RATING_SHOWN_AT } from './inbox.js';
-import type { Beaches } from './store/store.js';
+import type { BeechStore } from './store/store.js';
 
 export const SIDES = ['left', 'right'] as const;
 export type Side = (typeof SIDES)[number];
@@ -116,101 +115,24 @@ function rowsTag(sections: readonly string[] | string | null | undefined): strin
 /** Can anyone, signed in or not, see this beach (beechshore.com)? On the shore and saved. */
 export const isPublic = (r: Pick<NodeRow, 'on_shore' | 'saved'>): boolean => !!r.on_shore && !!r.saved;
 
-/** Node lookups go through BeechStore (Stage 3 wave 1, #330); the walk
-    queries below migrate with readModels.shoreWalk. `now` feeds the
-    CommandContext; these reads ignore it. */
-export function shoreGraph(db: Db, beaches: Pick<Beaches, 'byId' | 'byCode'>, now: () => number = Date.now) {
-  const nodeById = (id: string): Promise<NodeRow | null> => beaches.byId({ now: now() }, { beachId: id });
-  const nodeByCode = (raw: string): Promise<NodeRow | null> => beaches.byCode({ now: now() }, { code: raw });
+/** Node lookups and the walk go through BeechStore (Stage 3 waves 1+4,
+    #330): byId/byCode/linkedNeighbor point reads and readModels.shoreWalk
+    (the traversal algorithm is store/shoreWalk.ts, shared by both
+    backends). `now` feeds the CommandContext; these reads ignore it.
+    Public visibility stays privacy-authoritative on Postgres until
+    cutover (plan §2.7) — callers pass publicOnly, the store enforces. */
+export function shoreGraph(store: Pick<BeechStore, 'beaches' | 'readModels'>, now: () => number = Date.now) {
+  const nodeById = (id: string): Promise<NodeRow | null> => store.beaches.byId({ now: now() }, { beachId: id });
+  const nodeByCode = (raw: string): Promise<NodeRow | null> => store.beaches.byCode({ now: now() }, { code: raw });
   /** which beach is on beach `id`'s `side`, if any */
-  const linked = async (id: string, side: Side): Promise<NodeRow | null> =>
-    (
-      await db.query<NodeRow>(
-        `SELECT ${NODE} FROM neighbors n JOIN ${BEACH} ON b.id = n.neighbor_beach_id WHERE n.beach_id = $1 AND n.side = $2`,
-        [id, side],
-        'shore.linked',
-      )
-    )[0] ?? null;
-
-  /** the far end of a's stretch, going `side` */
-  const endOf = async (a: NodeRow, side: Side): Promise<NodeRow> => {
-    let at = a;
-    const seen = new Set([a.id]);
-    for (let i = 0; i < 2000; i++) {
-      const next = await linked(at.id, side);
-      if (!next || seen.has(next.id)) break;
-      seen.add(next.id);
-      at = next;
-    }
-    return at;
-  };
-  // the right-hand ends of stretches worth visiting (someone with a beach, or linked to someone)
-  const ENDS = `FROM ${BEACH}
-     WHERE b.on_shore
-       AND NOT EXISTS (SELECT 1 FROM neighbors n WHERE n.beach_id = b.id AND n.side = 'right')
-       AND (b.sand IS NOT NULL OR EXISTS (SELECT 1 FROM neighbors n WHERE n.beach_id = b.id))`;
-  /** From the end of a stretch, the first beach of the next stretch going `dir`. */
-  const nextStretch = async (at: NodeRow, dir: Side): Promise<NodeRow | null> => {
-    const r = await endOf(at, 'right');
-    const key = [r.created_at, r.id];
-    // came all the way round to the stretch we started in: that's everyone
-    const same = (n: NodeRow | undefined) => !!n && n.id === r.id;
-    if (dir === 'left') {
-      const rows =
-        (await db.query<NodeRow>(`SELECT ${NODE} ${ENDS} AND (b.created_at, b.id) > ($1::bigint, $2::uuid) ORDER BY b.created_at, b.id LIMIT 1`, key, 'shore.nextStretch')).concat(
-          await db.query<NodeRow>(`SELECT ${NODE} ${ENDS} ORDER BY b.created_at, b.id LIMIT 1`, [], 'shore.nextStretch'),
-        );
-      return rows[0] && !same(rows[0]) ? rows[0] : null; // enter it at its right-hand end, walking left
-    }
-    const rows =
-      (await db.query<NodeRow>(`SELECT ${NODE} ${ENDS} AND (b.created_at, b.id) < ($1::bigint, $2::uuid) ORDER BY b.created_at DESC, b.id DESC LIMIT 1`, key, 'shore.nextStretch')).concat(
-        await db.query<NodeRow>(`SELECT ${NODE} ${ENDS} ORDER BY b.created_at DESC, b.id DESC LIMIT 1`, [], 'shore.nextStretch'),
-      );
-    return rows[0] && !same(rows[0]) ? endOf(rows[0], 'left') : null; // enter it at its left-hand end, walking right
-  };
-
+  const linked = (id: string, side: Side): Promise<NodeRow | null> =>
+    store.beaches.linkedNeighbor({ now: now() }, { beachId: id, side });
   /**
-   * Walk up to `count` beaches each way from `from` (one step left, one step
-   * right, and so on, so the nearest come first and a small world isn't all
-   * used up on one side). `linked` says if a beach is a real neighbor of the
-   * one before it. Stops in a direction once it comes round to someone seen.
-   *
-   * `keep` (the public site: `isPublic`) walks past beaches it rejects
-   * without listing them, so both sites keep the same order; a beach after
-   * a skipped one isn't `linked`. At most `count × 4` steps each way.
+   * Walk up to `count` beaches each way from `from`. `publicOnly` walks
+   * past non-public beaches without listing them (the public site), so
+   * both sites keep the same order.
    */
-  const walk = async (from: NodeRow, dirs: readonly Side[], count: number, seen: Set<string>, keep?: (n: NodeRow) => boolean) => {
-    const out: Record<Side, Step[]> = { left: [], right: [] };
-    const at: Record<Side, NodeRow> = { left: from, right: from };
-    const chain: Record<Side, boolean> = { left: true, right: true };
-    const done = new Set<Side>(SIDES.filter((d) => !dirs.includes(d)));
-    const maxSteps = keep ? count * 4 : count;
-    for (let i = 0; i < maxSteps && done.size < 2; i++) {
-      for (const dir of dirs) {
-        if (done.has(dir)) continue;
-        let next = await linked(at[dir].id, dir);
-        let isLink = true;
-        if (!next) {
-          next = await nextStretch(at[dir], dir);
-          isLink = false;
-        }
-        if (!next || seen.has(next.id)) {
-          done.add(dir); // been all the way round
-          continue;
-        }
-        seen.add(next.id);
-        at[dir] = next;
-        if (keep && !keep(next)) {
-          chain[dir] = false;
-          continue;
-        }
-        out[dir].push({ ...beachJson(next), linked: isLink && chain[dir] });
-        chain[dir] = true;
-        if (out[dir].length >= count) done.add(dir);
-      }
-    }
-    return out;
-  };
-
-  return { nodeById, nodeByCode, linked, endOf, nextStretch, walk };
+  const walk = (from: NodeRow, dirs: readonly Side[], count: number, seen: Set<string>, publicOnly = false) =>
+    store.readModels.shoreWalk({ now: now() }, { from, dirs, count, seen: [...seen], publicOnly });
+  return { nodeById, nodeByCode, linked, walk };
 }

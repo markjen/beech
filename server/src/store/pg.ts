@@ -31,6 +31,11 @@ import {
   pgPruneExpiredSessions, pgRefreshProviderName, pgRefreshVerifiedEmail, pgStartSession,
   pgStoreAppleRefreshToken, pgUpdateProfile,
 } from './pgAccounts.js';
+import {
+  pgAllowance, pgBeachCount, pgBeachRating, pgCreateBeach, pgDeleteMine,
+  pgIsNewAccount, pgLinkedNeighbor, pgListMine, pgPublicAnchor,
+  pgResolveMine, pgShoreWalk, pgUpdateMine, pgVisitBeach,
+} from './pgBeaches.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
@@ -94,6 +99,7 @@ export function createPgStore(db: Db): BeechStore {
         const row = rows[0];
         return row ? { id: row.id, name: row.name, expiresAt: Number(row.expires_at) } : null;
       },
+      isNewAccount: (ctx, a) => pgIsNewAccount(db, ctx, a),
     } as BeechStore['accounts'],
     beaches: {
       ...stubArea('beaches'),
@@ -195,6 +201,14 @@ export function createPgStore(db: Db): BeechStore {
           throw e;
         }
       },
+      create: (ctx, a) => pgCreateBeach(db, ctx, a),
+      updateMine: (_ctx, a) => pgUpdateMine(db, a),
+      deleteMine: (ctx, a) => pgDeleteMine(db, ctx, a),
+      listMine: (_ctx, { userId }) => pgListMine(db, userId),
+      allowance: (ctx, { userId }) => pgAllowance(db, ctx, userId),
+      count: (_ctx, { userId }) => pgBeachCount(db, userId),
+      resolveMine: (_ctx, a) => pgResolveMine(db, a),
+      linkedNeighbor: (_ctx, { beachId, side }) => pgLinkedNeighbor(db, beachId, side),
     } as BeechStore['beaches'],
     economy: {
       ...stubArea('economy'),
@@ -364,6 +378,7 @@ export function createPgStore(db: Db): BeechStore {
       // Verbatim from blocked() (app.ts).
       isBlocked: async (_ctx, { userId, actorId }) =>
         (await db.query('SELECT 1 FROM blocks WHERE blocker_id = $1 AND blocked_id = $2', [userId, actorId], 'comms.isBlocked')).length > 0,
+      visitBeach: (ctx, a) => pgVisitBeach(db, ctx, a, (tx) => createPgStore(tx)),
     } as BeechStore['comms'],
     readModels: {
       ...stubArea('readModels'),
@@ -400,6 +415,9 @@ export function createPgStore(db: Db): BeechStore {
           await tx.query('INSERT INTO item_votes (item_id, user_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [itemId, userId, ctx.now], 'readModels.toggleVote');
           return true;
         }),
+      shoreWalk: (_ctx: CommandContext, a: Parameters<BeechStore['readModels']['shoreWalk']>[1]) => pgShoreWalk(db, a),
+      publicAnchor: () => pgPublicAnchor(db),
+      beachRating: (_ctx: CommandContext, a: { beachId: string; raterId?: string }) => pgBeachRating(db, a),
     } as unknown as BeechStore['readModels'],
     admin: stubArea('admin') as unknown as BeechStore['admin'],
     // One Postgres transaction; nested transact joins it (db.withTransaction

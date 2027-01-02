@@ -36,7 +36,12 @@
 // listBlocks/isBlocked/reportNote on Postgres + Firestore shapes; wave 4
 // (accounts/auth) adds identity resolution/creation, sessions, profile,
 // link codes, identity attach/list, Apple-token storage, and edit-session
-// claim/check on both backends (merge/delete sagas stay tracked). The rest throw
+// claim/check on both backends (merge/delete sagas stay tracked); wave 4
+// (beaches CRUD + shoreWalk) adds beaches.create/updateMine/deleteMine/
+// listMine/allowance/count/resolveMine/linkedNeighbor,
+// readModels.shoreWalk/publicAnchor/beachRating, comms.visitBeach and
+// accounts.isNewAccount (Firestore gaps tracked in stubs.ts where the
+// cascade saga / inventory-lot shapes are not yet committed). The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -45,7 +50,7 @@
 
 import type { BeachId, CommandContext, Page, PageResult, UserId, WithEffects } from './types.js';
 import type { DbStatsSnapshot } from '../observability.js';
-import type { NodeRow, Side } from '../shore.js';
+import type { BeachJson, NodeRow, Side, Step } from '../shore.js';
 
 export type { BeachId, CommandContext, Effect, Page, PageResult, UserId, WithEffects } from './types.js';
 export { NotImplementedError, StoreError, type StoreErrorKind } from './types.js';
@@ -117,6 +122,11 @@ export interface Accounts {
       issue; a generation bump (merge freeze, §5.1) invalidates it
       without deleting the doc. Expiry stays the caller's call. */
   sessionUser(ctx: CommandContext, a: { tokenHash: string }): Promise<SessionUser | null>;
+  /** Account younger than freeTextAfterMs (quick-notes-only window).
+      A missing account (or invalid id) reads as NOT new, matching
+      today's lookup (created_at falls back to 0, far outside any
+      window). 0 writes. */
+  isNewAccount(ctx: CommandContext, a: { userId: UserId; freeTextAfterMs: number }): Promise<boolean>;
   /** Start a session for a caller-minted token hash; a duplicate hash
       throws (PG PK), never reassigns. Write-set bound:
       1 session doc/row (Firestore stamps sessionGeneration + TTL). */
@@ -185,6 +195,24 @@ export interface Accounts {
   deleteAccount(ctx: CommandContext, a: { userId: UserId }): Promise<WithEffects<{ deleted: boolean }> | 'in-progress'>;
 }
 
+/** One of my beaches as GET /beaches/mine serves it (myBeaches, app.ts). */
+export interface MyBeach {
+  id: BeachId;
+  code: string;
+  name: string;
+  home: boolean;
+  onShore: boolean;
+  location: string | null;
+  updatedAt: number | null;
+  items: Record<string, number>;
+  left: (BeachJson & { yours: boolean }) | null;
+  right: (BeachJson & { yours: boolean }) | null;
+  pierSite: boolean;
+  pier: 'active' | 'paused' | null;
+  sections: string[];
+  sectionsRev: number;
+}
+
 export interface Beaches {
   /** Shore read exemplar (pg.ts): beach node by its 6-char shore code.
       Write-set bound: 0 writes; reads ≤1 beach. */
@@ -217,7 +245,54 @@ export interface Beaches {
   unstar(ctx: CommandContext, a: { userId: UserId; beachId: BeachId }): Promise<void>;
   /** Starred beaches, newest star first, cap 200. 0 writes. */
   listFavorites(ctx: CommandContext, a: { userId: UserId }): Promise<NodeRow[]>;
-  listMine(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
+  /** Make another beach iff under allowance, one statement on Postgres
+      (count checked inside the insert). A merged account over allowance
+      gets 'no-room' until it deletes down (creation cap is not a hard
+      maximum on owned count). A code collision throws (PG unique
+      violation / Firestore sentinel present) so the caller retries
+      with a fresh code, as today. id/code/name/location are caller-
+      decided (purity contract). Write-set bound: 1 beach row/doc
+      (+ Firestore beachCodes sentinel + owner beachCount counter). */
+  create(ctx: CommandContext, a: { id: BeachId; ownerId: UserId; code: string; name: string; location: string; allowance: number }): Promise<'created' | 'no-room'>;
+  /** Rename / relocate / make-home one of my beaches (caller resolved
+      ownership via resolveMine). Postgres applies name, location, home
+      as the same separate statements in the same order as today; the
+      home flip is one statement so there is always exactly one home.
+      Write-set bound: <=1 beach for name/location; home flip writes
+      the owner's beach rows/docs (creation-capped; a merged account
+      can exceed the cap, so this is not assumed <=8). */
+  updateMine(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; name?: string; location?: string; home?: boolean }): Promise<void>;
+  /** Remove a non-home beach (caller resolved ownership via
+      resolveMine — the delete is by beach id with no owner check, as
+      in today's SQL, so an unresolved id deletes someone else's
+      beach; userId is only the pet-stow target): beach row locked,
+      its pet stowed to the bag, then delete (links/requests/favorites
+      cascade on Postgres). 'home' = refused, nothing written. The
+      Firestore form is the delete-beach cascade saga (plan §5.4) and
+      waits for it (stubs.ts);
+      Postgres is the bounded part extracted now. Write-set bound (PG):
+      pet stow (<=3 rows) + 1 beach delete + FK cascades. */
+  deleteMine(ctx: CommandContext, a: { userId: UserId; beachId: BeachId }): Promise<'deleted' | 'home'>;
+  /** My beaches, home first then oldest, with linked neighbors.
+      0 writes; reads the owner's beaches + 2 neighbor lookups each
+      (Firestore: owner query + neighbor denorm point-gets). */
+  listMine(ctx: CommandContext, a: { userId: UserId }): Promise<MyBeach[]>;
+  /** How many beaches I may have: one plus each unexpired extra-beach
+      item owned, capped (limits.beachAllowance). ctx.now is the
+      caller's clock reading for item expiry. 0 writes. Firestore form
+      waits on the inventory-lot shape (stubs.ts). */
+  allowance(ctx: CommandContext, a: { userId: UserId }): Promise<number>;
+  /** How many beaches I have. 0 writes (Firestore: beachCount counter). */
+  count(ctx: CommandContext, a: { userId: UserId }): Promise<number>;
+  /** Resolve one of my beaches: named beach iff mine, else null;
+      unnamed: my home beach (earliest if none flagged home, the user
+      id itself if I have no beach row — today's fallback).
+      Privacy-authoritative ownership check (plan §2.7): PG-served
+      until cutover. 0 writes. */
+  resolveMine(ctx: CommandContext, a: { userId: UserId; beachId?: BeachId }): Promise<BeachId | null>;
+  /** Which beach is on beachId's side, if any. 0 writes; Firestore
+      point-gets via the beach doc's neighbor denorm (plan §4.6). */
+  linkedNeighbor(ctx: CommandContext, a: { beachId: BeachId; side: Side }): Promise<NodeRow | null>;
   checkpoints(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
   putCheckpoint(ctx: CommandContext, a: { userId: UserId; slot: 'auto' | 'tide' | 'named'; checkpoint: Dto }): Promise<'stored' | 'full' | 'name-taken'>;
   castleDesigns(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
@@ -376,6 +451,14 @@ export interface InboxSummary {
   latest: { id: number; kind: string; name: string | null } | null;
 }
 
+export type VisitBeachResult =
+  | { status: 'visited' }
+  | { status: 'notes-suspended'; until: number }
+  | { status: 'note-rate-limited'; scope: 'hour' | 'beach-day' }
+  | { status: 'rating-rate-limited' }
+  | { status: 'gift-rate-limited' }
+  | { status: 'gift-not-owned' };
+
 export interface Comms {
   /** Newest-first page, blocked actors filtered BEFORE the page limit
       (§2.7), plus the summary. Postgres also trims (read+180d / newest
@@ -411,7 +494,28 @@ export interface Comms {
       visit handler's earlier block check). Write-set bound: 1 entry +
       seq/unread counter. */
   foldDay(ctx: CommandContext, a: { userId: UserId; kind: string; actorId: UserId | null; beachId: BeachId; day: string; respectBlock?: boolean }): Promise<void>;
-  visitBeach(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; note?: string; rating?: number }): Promise<Dto>;
+  /** Leave a rating and/or note and/or gift on someone's beach, all or
+      nothing in one transaction: sender row locked (note suspension +
+      note/rating limits checked under it), gift first (its inbox row
+      becomes the visit row), note+rating+inbox in one statement, a
+      rating alone folds into the day's ratings row. Caller validated
+      shells/note/item and the own-beach/block pre-checks, as today;
+      outcomes map back to the handler's exact statuses/messages.
+      Ambient composition: a non-'visited' outcome does NOT roll back
+      a composed ambient transaction (the outcome error is caught
+      inside the command, and no writes precede a non-visited outcome
+      — a non-sent gift writes nothing), so the ambient tx stays
+      healthy and the composer decides what the outcome means; do
+      not rely on rollback to undo earlier composed writes.
+      Write-set bound: <=1 note + <=1 rating + <=1 inbox row/fold +
+      the gift's bound when item is set. Firestore form waits on the
+      gift inventory-lot shape + note-limit/suspension shapes (stubs.ts). */
+  visitBeach(ctx: CommandContext, a: {
+    userId: UserId; ownerId: UserId; beachId: BeachId;
+    shells: number | null; note: string | null; quick: boolean; item: string | null;
+    day: string; notesPerHour: number; notesPerBeachDay: number;
+    ratingEveryMs: number; giftPerHourLimit: number;
+  }): Promise<VisitBeachResult>;
   /** Only the note's recipient can report it; repeat reports are no-ops.
       Write-set bound: ≤1 report. */
   reportNote(ctx: CommandContext, a: { userId: UserId; noteId: number; reason: string }): Promise<'reported' | 'not-found'>;
@@ -443,7 +547,28 @@ export interface Comms {
 
 export interface ReadModels {
   leaderboard(ctx: CommandContext, a: { board: 'all' | 'rising'; limit: number; viewerId: UserId }): Promise<PageResult<Dto>>;
-  shoreWalk(ctx: CommandContext, a: { fromCode?: string; dir: Side; count: number; publicOnly: boolean }): Promise<Dto[]>;
+  /** Walk up to count beaches each way from `from` (nearest first,
+      alternating sides): linked neighbors, then past a stretch's end
+      into the next stretch in fixed (created_at, id) order, round and
+      round until someone repeats. publicOnly walks past non-public
+      beaches without listing them (a beach after a skipped one isn't
+      linked; at most count*4 steps each way) — public visibility is
+      privacy-authoritative (plan §2.7), PG-served until cutover.
+      0 writes; reads are neighbor point-lookups + stretch-end keyset
+      queries (Firestore: neighbor denorm point-gets + stretchEndEligible
+      keyset, plan §4.6). */
+  shoreWalk(ctx: CommandContext, a: { from: NodeRow; dirs: readonly Side[]; count: number; seen?: readonly BeachId[]; publicOnly?: boolean }): Promise<Record<Side, Step[]>>;
+  /** The public shore's anchor when no code is given: most-starred
+      public beach (on shore + saved), ties by latest update then id.
+      0 writes. */
+  publicAnchor(ctx: CommandContext): Promise<NodeRow | null>;
+  /** A beach's rating summary: count, average in shells (null until
+      enough ratings to show), and the rater's own shells when raterId
+      is given. 0 writes; Firestore reads the beach doc counters
+      (rating_count/rating_avg, maintained by the visitBeach writer
+      when its Firestore form lands — stubs.ts) + ratings/{raterId}
+      point read. */
+  beachRating(ctx: CommandContext, a: { beachId: BeachId; raterId?: UserId }): Promise<{ count: number; average: number | null; mine: number | null }>;
   shoreList(ctx: CommandContext, a: { sort: 'top' | 'rising' | 'new'; page: Page }): Promise<PageResult<Dto>>;
   searchBeaches(ctx: CommandContext, a: { query: string; page: Page }): Promise<PageResult<Dto>>;
   /** Item vote totals for the catalog. 0 writes; PG aggregates item_votes,

@@ -7,7 +7,7 @@
 // scripts/firestore-stage1-proof.mjs against the disposable staging
 // database, deliberately not in CI.
 import { describe, expect, it } from 'vitest';
-import type { Firestore } from '@google-cloud/firestore';
+import type { FieldPath, Firestore } from '@google-cloud/firestore';
 import { createFirestoreStore, openFirestoreFromEnv } from '../src/store/firestore.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from '../src/store/stubs.js';
 import { NotImplementedError, StoreError } from '../src/store/types.js';
@@ -37,26 +37,27 @@ class FakeQuery {
   constructor(
     protected db: FakeFirestore,
     protected path: string,
-    private field?: string,
-    private dir: 'asc' | 'desc' = 'asc',
+    private orders: { field: string; dir: 'asc' | 'desc' }[] = [],
     private max?: number,
     private cursorId?: string,
     private filters: { field: string; op: string; value: unknown }[] = [],
   ) {}
-  orderBy(field: string, dir: 'asc' | 'desc' = 'asc') {
-    return new FakeQuery(this.db, this.path, field, dir, this.max, this.cursorId, this.filters);
+  orderBy(field: string | FieldPath, dir: 'asc' | 'desc' = 'asc') {
+    // FieldPath.documentId() is the only FieldPath the exemplars use.
+    const name = typeof field === 'string' ? field : '__name__';
+    return new FakeQuery(this.db, this.path, [...this.orders, { field: name, dir }], this.max, this.cursorId, this.filters);
   }
   where(field: string, op: string, value: unknown) {
-    return new FakeQuery(this.db, this.path, this.field, this.dir, this.max, this.cursorId, [
+    return new FakeQuery(this.db, this.path, this.orders, this.max, this.cursorId, [
       ...this.filters,
       { field, op, value },
     ]);
   }
   limit(n: number) {
-    return new FakeQuery(this.db, this.path, this.field, this.dir, n, this.cursorId, this.filters);
+    return new FakeQuery(this.db, this.path, this.orders, n, this.cursorId, this.filters);
   }
   startAfter(doc: { id: string }) {
-    return new FakeQuery(this.db, this.path, this.field, this.dir, this.max, doc.id, this.filters);
+    return new FakeQuery(this.db, this.path, this.orders, this.max, doc.id, this.filters);
   }
   async get() {
     const prefix = `${this.path}/`;
@@ -67,19 +68,47 @@ class FakeQuery {
         this.filters.every(({ field, op, value }) => {
           const v = d.data()?.[field] ?? null;
           if (op === '==') return v === value;
+          if (typeof v === 'string' || typeof value === 'string') {
+            if (op === '<') return String(v) < String(value);
+            if (op === '<=') return String(v) <= String(value);
+            if (op === '>') return String(v) > String(value);
+            if (op === '>=') return String(v) >= String(value);
+          }
           if (op === '<') return Number(v) < Number(value);
           if (op === '<=') return Number(v) <= Number(value);
+          if (op === '>') return Number(v) > Number(value);
+          if (op === '>=') return Number(v) >= Number(value);
           throw new Error(`fake where op ${op} not modeled`);
         }),
       );
-    if (this.field) {
-      const f = this.field;
-      // Fake-only divergence: a doc missing the orderBy field sorts as 0
-      // here, while real Firestore orderBy excludes such docs entirely.
-      // Don't write a test that relies on missing-field docs appearing.
+    if (this.orders.length) {
+      // Fake-only divergence: a doc missing an orderBy field sorts as
+      // null here, while real Firestore orderBy excludes such docs
+      // entirely. Don't write a test that relies on missing-field docs
+      // appearing. Null sorts smallest, as in Firestore.
+      const cmp = (x: unknown, y: unknown): number => {
+        if (x === null || x === undefined) return y === null || y === undefined ? 0 : -1;
+        if (y === null || y === undefined) return 1;
+        if (typeof x === 'string' || typeof y === 'string') return String(x) < String(y) ? -1 : String(x) > String(y) ? 1 : 0;
+        return Number(x) - Number(y);
+      };
       docs.sort((x, y) => {
-        const d = Number(x.data()?.[f] ?? 0) - Number(y.data()?.[f] ?? 0);
-        return this.dir === 'desc' ? -d : d;
+        for (const { field, dir } of this.orders) {
+          const d = cmp(
+            field === '__name__' ? x.id : (x.data()?.[field] ?? null),
+            field === '__name__' ? y.id : (y.data()?.[field] ?? null),
+          );
+          if (d !== 0) return dir === 'desc' ? -d : d;
+        }
+        // Real Firestore appends an implicit __name__ tiebreak in the
+        // last orderBy's direction when none is explicit — model it,
+        // so a missing explicit documentId orderBy is caught here
+        // (publicAnchor's PG b.id ASC tiebreak).
+        if (!this.orders.some((o) => o.field === '__name__')) {
+          const d = cmp(x.id, y.id);
+          return this.orders[this.orders.length - 1].dir === 'desc' ? -d : d;
+        }
+        return 0;
       });
     }
     if (this.cursorId !== undefined) {
@@ -736,6 +765,112 @@ describe('Firestore BeechStore exemplars', () => {
       { userId: 'u-nits', token: 'edit-nits', touch: true },
     );
     expect(fake.docs.get('users/u-nits/private/editSession')).toMatchObject({ lastSeenAt: ctx.now + 9000 });
+  });
+
+  it('beaches CRUD: create gates on beachCount, sentinel conflict, home flip, listMine', async () => {
+    const { fake, store } = seeded();
+    fake.docs.set('users/u1', { name: 'Store Tester', creditCents: 0, debtCents: 300, beachCount: 1, created_at: ctx.now });
+    fake.docs.set('beaches/b1', {
+      ...fake.docs.get('beaches/b1'), home: true, items: {}, sections_rev: 0,
+      pier_attached: false, pier_site: false, neighbors: { left: null, right: null },
+      stretchEndEligible: true, stretchKey: `${String(ctx.now).padStart(15, '0')}_b1`, publicEligible: true, stars: 0,
+    });
+    // At allowance: no room.
+    expect(await store.beaches.create(ctx, { id: 'b2', ownerId: 'u1', code: 'NEW001', name: 'Second', location: '', allowance: 1 })).toBe('no-room');
+    expect(fake.docs.has('beaches/b2')).toBe(false);
+    // Under allowance: beach + sentinel + counter in one tx.
+    expect(await store.beaches.create(ctx, { id: 'b2', ownerId: 'u1', code: 'NEW001', name: 'Second', location: 'bondi', allowance: 2 })).toBe('created');
+    expect(fake.docs.get('beachCodes/NEW001')).toEqual({ beachId: 'b2' });
+    expect(await store.beaches.count(ctx, { userId: 'u1' })).toBe(2);
+    expect((await store.beaches.byCode(ctx, { code: 'NEW001' }))?.beach_name).toBe('Second');
+    // Code collision conflicts for the caller's retry loop.
+    await expect(
+      store.beaches.create(ctx, { id: 'b3', ownerId: 'u1', code: 'NEW001', name: 'Dupe', location: '', allowance: 9 }),
+    ).rejects.toBeInstanceOf(StoreError);
+    // Merged over-allowance: 9 owned, allowance 8, still no room.
+    fake.docs.set('users/u1', { ...fake.docs.get('users/u1'), beachCount: 9 });
+    expect(await store.beaches.create(ctx, { id: 'b3', ownerId: 'u1', code: 'NEW002', name: 'Tenth', location: '', allowance: 8 })).toBe('no-room');
+    fake.docs.set('users/u1', { ...fake.docs.get('users/u1'), beachCount: 2 });
+
+    await store.beaches.updateMine(ctx, { userId: 'u1', beachId: 'b2', name: 'Renamed', home: true });
+    const mine = await store.beaches.listMine(ctx, { userId: 'u1' });
+    expect(mine.map((b) => b.id)).toEqual(['b2', 'b1']);
+    expect(mine[0]).toMatchObject({ name: 'Renamed', home: true, location: 'bondi' });
+    expect(mine[1].home).toBe(false);
+    expect(await store.beaches.resolveMine(ctx, { userId: 'u1' })).toBe('b2');
+    expect(await store.beaches.resolveMine(ctx, { userId: 'u1', beachId: 'b1' })).toBe('b1');
+    expect(await store.beaches.resolveMine(ctx, { userId: 'someone-else', beachId: 'b1' })).toBeNull();
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: 'u1', freeTextAfterMs: 86_400_000 })).toBe(true);
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 90_000_000 }, { userId: 'u1', freeTextAfterMs: 86_400_000 })).toBe(false);
+    // Missing/invalid account reads as NOT new (PG created_at ?? 0 parity).
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: 'ghost', freeTextAfterMs: 86_400_000 })).toBe(false);
+    expect(await store.accounts.isNewAccount({ now: ctx.now + 1000 }, { userId: 'a/b', freeTextAfterMs: 86_400_000 })).toBe(false);
+  });
+
+  it('shoreWalk follows neighbor denorms, skips non-public, crosses stretches', async () => {
+    const { fake, store } = seeded();
+    const beach = (id: string, created: number, extra: Record<string, unknown>) => ({
+      name: 'Owner', beach_name: id, owner_id: 'u1', code: id.toUpperCase().padEnd(6, '0'),
+      created_at: created, location: null, updated_at: created, version: 1,
+      on_shore: true, saved: true, pier: false, sections: null,
+      rating_count: 0, rating_avg: null, stars: 0, publicEligible: true,
+      stretchKey: `${String(created).padStart(15, '0')}_${id}`, ...extra,
+    });
+    // Stretch 1: a-b-c (b unsaved/private). Stretch 2: d-e, later key.
+    fake.docs.set('beaches/a', beach('a', ctx.now, { neighbors: { left: null, right: 'b' }, stretchEndEligible: false }));
+    fake.docs.set('beaches/b', beach('b', ctx.now + 1, { saved: false, publicEligible: false, neighbors: { left: 'a', right: 'c' }, stretchEndEligible: false }));
+    fake.docs.set('beaches/c', beach('c', ctx.now + 2, { neighbors: { left: 'b', right: null }, stretchEndEligible: true }));
+    fake.docs.set('beaches/d', beach('d', ctx.now + 3, { neighbors: { left: null, right: 'e' }, stretchEndEligible: false }));
+    fake.docs.set('beaches/e', beach('e', ctx.now + 4, { neighbors: { left: 'd', right: null }, stretchEndEligible: true }));
+    const aRow = (await store.beaches.byId(ctx, { beachId: 'a' }))!;
+    const walk = await store.readModels.shoreWalk(ctx, { from: aRow, dirs: ['right'], count: 4 });
+    expect(walk.right.map((s) => s.id)).toEqual(['b', 'c', 'd', 'e']);
+    expect(walk.right.map((s) => s.linked)).toEqual([true, true, false, true]);
+    const pub = await store.readModels.shoreWalk(ctx, { from: aRow, dirs: ['right'], count: 3, publicOnly: true });
+    expect(pub.right.map((s) => s.id)).toEqual(['c', 'd', 'e']);
+    expect(pub.right.map((s) => s.linked)).toEqual([false, false, true]);
+    expect((await store.beaches.linkedNeighbor(ctx, { beachId: 'c', side: 'left' }))?.id).toBe('b');
+    expect(await store.beaches.linkedNeighbor(ctx, { beachId: 'c', side: 'right' })).toBeNull();
+    // Left crossing + wrap: from e, left enters stretch 1 at its
+    // right-hand end (c) after d; from a, left crosses to stretch 2's
+    // right-hand end (e) and stops once round; from e, right wraps
+    // round to stretch 1's left-hand end (a).
+    const eRow = (await store.beaches.byId(ctx, { beachId: 'e' }))!;
+    const left = await store.readModels.shoreWalk(ctx, { from: eRow, dirs: ['left'], count: 4 });
+    expect(left.left.map((s) => s.id)).toEqual(['d', 'c', 'b', 'a']);
+    expect(left.left.map((s) => s.linked)).toEqual([true, false, true, true]);
+    const leftFromA = await store.readModels.shoreWalk(ctx, { from: aRow, dirs: ['left'], count: 4 });
+    expect(leftFromA.left.map((s) => s.id)).toEqual(['e', 'd', 'c', 'b']);
+    expect(leftFromA.left.map((s) => s.linked)).toEqual([false, true, false, true]);
+    const rightWrap = await store.readModels.shoreWalk(ctx, { from: eRow, dirs: ['right'], count: 4 });
+    expect(rightWrap.right.map((s) => s.id)).toEqual(['a', 'b', 'c', 'd']);
+    expect(rightWrap.right.map((s) => s.linked)).toEqual([false, true, true, false]);
+  });
+
+  it('publicAnchor picks most-starred public; beachRating reads counters + mine', async () => {
+    const { fake, store } = seeded();
+    const beach = (id: string, extra: Record<string, unknown>) => ({
+      name: 'Owner', beach_name: id, owner_id: 'u1', code: id.toUpperCase().padEnd(6, '0'),
+      created_at: ctx.now, location: null, updated_at: ctx.now, version: 1,
+      on_shore: true, saved: true, pier: false, sections: null,
+      rating_count: 0, rating_avg: null, ...extra,
+    });
+    fake.docs.set('beaches/popular', beach('popular', { publicEligible: true, stars: 10, updated_at: ctx.now }));
+    fake.docs.set('beaches/newer', beach('newer', { publicEligible: true, stars: 10, updated_at: ctx.now + 1000 }));
+    fake.docs.set('beaches/hidden', beach('hidden', { publicEligible: false, stars: 99, updated_at: ctx.now + 2000 }));
+    expect((await store.readModels.publicAnchor(ctx))?.id).toBe('newer');
+    // Full stars+updated_at tie: PG's final b.id ASC picks the
+    // smallest id; Firestore's implicit __name__ (desc, following
+    // updated_at) would pick 'zzz-tie' without the explicit orderBy.
+    fake.docs.set('beaches/zzz-tie', beach('zzz-tie', { publicEligible: true, stars: 10, updated_at: ctx.now + 1000 }));
+    fake.docs.set('beaches/aaa-tie', beach('aaa-tie', { publicEligible: true, stars: 10, updated_at: ctx.now + 1000 }));
+    expect((await store.readModels.publicAnchor(ctx))?.id).toBe('aaa-tie');
+    fake.docs.set('beaches/rated', beach('rated', { publicEligible: true, stars: 0, rating_count: 4, rating_avg: 4.25 }));
+    fake.docs.set('beaches/rated/ratings/u9', { shells: 5, updatedAt: ctx.now });
+    expect(await store.readModels.beachRating(ctx, { beachId: 'rated', raterId: 'u9' }))
+      .toEqual({ count: 4, average: 4.3, mine: 5 });
+    expect(await store.readModels.beachRating(ctx, { beachId: 'gone' }))
+      .toEqual({ count: 0, average: null, mine: null });
   });
 
   it('every tracked command throws NotImplementedError on Firestore too', async () => {

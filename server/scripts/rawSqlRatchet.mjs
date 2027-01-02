@@ -27,14 +27,18 @@
 // (sign-in find/create x2/rename/email/home/session/prune, Apple token
 // store, logout, profile update, edit claim x2 + heartbeat x2 +
 // requireEditToken, link issue x2/lookup/consume/profile/session, delete
-// Apple-token read, identities list, attach x2, attach email): 460. When
-// extraction PRs lower the count, lower BASELINE in the same PR.
+// Apple-token read, identities list, attach x2, attach email): 460.
+// Wave 4 (beaches CRUD + shoreWalk) extracted 25 (allowance/count/
+// homeOf/mine, myBeaches, create/patch/delete, public anchor,
+// ratingOf/isNewAccount/mine-rating, visit tx x4, shore
+// linked/nextStretch x5): 435. When extraction PRs lower the count,
+// lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 460;
+export const BASELINE = 435;
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
