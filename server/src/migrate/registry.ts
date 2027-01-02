@@ -1,0 +1,439 @@
+// Mapper registry (plan §8.1, Appendix A/B): one entry per live table —
+// deterministic document path from PK/natural key, sentinel docs emitted
+// alongside, and the field policy (secrets hashed, blobs content-addressed).
+// Same source row -> same doc path, so re-runs overwrite in place and a
+// dry-run manifest is byte-stable. The independent verifier (verify.ts)
+// deliberately does NOT read this registry, so a mapper bug cannot certify
+// its own output (plan §8.3).
+import { createHash } from 'node:crypto';
+
+export type Row = Record<string, unknown>;
+
+export interface PlannedSentinel {
+  /** full doc path, e.g. neighborCodes/ABC123 */
+  path: string;
+  /** entity the sentinel claims uniqueness for (compared by the verifier) */
+  owner: string;
+}
+
+export interface TableMapper {
+  table: string;
+  /** Appendix A target, human-readable */
+  target: string;
+  /** deterministic Firestore doc path for one source row */
+  docPath(row: Row): string;
+  /** sentinel docs this row also creates (Appendix B), if any */
+  sentinels?(row: Row): PlannedSentinel[];
+  /** columns whose raw value never lands in a doc/manifest (hashed instead) */
+  secretColumns?: string[];
+  /** BYTEA columns -> content-addressed blob reference, never inline bytes */
+  blobColumns?: string[];
+  notes?: string;
+}
+
+export function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function str(row: Row, col: string): string {
+  const v = row[col];
+  if (v === null || v === undefined) throw new Error(`missing ${col} for doc id`);
+  return String(v);
+}
+
+function opt(row: Row, col: string): string | null {
+  const v = row[col];
+  return v === null || v === undefined ? null : String(v);
+}
+
+/** epoch-ms padded so ID-ordered scans are chronological (plan §4.1) */
+function padTs(row: Row, col = 'created_at'): string {
+  return String(Number(row[col] ?? 0)).padStart(15, '0');
+}
+
+/** append-log doc id: <padded ts>_<legacy id>, deterministic (no new uuid) */
+function logId(row: Row, tsCol = 'created_at'): string {
+  return `${padTs(row, tsCol)}_${str(row, 'id')}`;
+}
+
+const M = (m: TableMapper): TableMapper => m;
+
+export const MAPPERS: TableMapper[] = [
+  M({
+    table: 'users',
+    target: 'users/{uuid} + neighborCodes sentinel',
+    docPath: (r) => `users/${str(r, 'id')}`,
+    sentinels: (r) => [{ path: `neighborCodes/${str(r, 'neighbor_code')}`, owner: str(r, 'id') }],
+    notes: 'balance+debt hot doc; counters/searchTokens derived at write time',
+  }),
+  M({ table: 'sessions', target: 'sessions/{tokenHash} + TTL', docPath: (r) => `sessions/${str(r, 'token_hash')}` }),
+  M({
+    table: 'admin_sessions',
+    target: 'adminSessions/{tokenHash} + TTL',
+    docPath: (r) => `adminSessions/${str(r, 'token_hash')}`,
+  }),
+  M({
+    table: 'user_identities',
+    target: 'identities/{provider}_{hash(sub)}',
+    docPath: (r) => `identities/${str(r, 'provider')}_${sha256(str(r, 'provider_sub'))}`,
+    secretColumns: ['apple_refresh_token'],
+    notes: 'raw sub kept as field; refresh token never in manifest/journal (plan §2.7)',
+  }),
+  M({
+    table: 'account_link_codes',
+    target: 'accountLinkCodes/{codeHash} + TTL',
+    docPath: (r) => `accountLinkCodes/${str(r, 'code_hash')}`,
+  }),
+  M({
+    table: 'edit_sessions',
+    target: 'users/{id}/private/editSession (no TTL)',
+    docPath: (r) => `users/${str(r, 'user_id')}/private/editSession`,
+  }),
+  M({
+    table: 'beach',
+    target: 'beaches/{uuid} + beaches/{id}/sand/current + beachCodes sentinel',
+    docPath: (r) => `beaches/${str(r, 'id')}`,
+    sentinels: (r) => [{ path: `beachCodes/${str(r, 'code')}`, owner: str(r, 'id') }],
+    blobColumns: ['sand'],
+    notes: 'sand split to subdoc so shore lists never fetch it (plan §4.1)',
+  }),
+  M({
+    table: 'neighbors',
+    target: 'beaches/{id}/neighbors/{side} + neighborSlots sentinel',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/neighbors/${str(r, 'side')}`,
+    sentinels: (r) => [
+      { path: `neighborSlots/${str(r, 'neighbor_beach_id')}_${str(r, 'side')}`, owner: str(r, 'beach_id') },
+    ],
+  }),
+  M({
+    table: 'neighbor_requests',
+    target: 'neighborRequests/{from}_{side}',
+    docPath: (r) => `neighborRequests/${str(r, 'from_beach')}_${str(r, 'side')}`,
+  }),
+  M({
+    table: 'favorites',
+    target: 'users/{id}/favorites/{beachId}',
+    docPath: (r) => `users/${str(r, 'user_id')}/favorites/${str(r, 'beach_id')}`,
+  }),
+  M({
+    table: 'star_first',
+    target: 'users/{id}/starFirst/{beachId}',
+    docPath: (r) => `users/${str(r, 'user_id')}/starFirst/${str(r, 'beach_id')}`,
+  }),
+  M({
+    table: 'ratings',
+    target: 'beaches/{id}/ratings/{raterId}',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/ratings/${str(r, 'rater_id')}`,
+  }),
+  M({
+    table: 'blocks',
+    target: 'users/{id}/blocks/{blockedId}',
+    docPath: (r) => `users/${str(r, 'blocker_id')}/blocks/${str(r, 'blocked_id')}`,
+  }),
+  M({ table: 'notes', target: 'notes/{ts_id}', docPath: (r) => `notes/${logId(r)}` }),
+  M({
+    table: 'reports',
+    target: 'reports/{hash(reporter_note)}',
+    docPath: (r) => `reports/${sha256(`${str(r, 'reporter_id')}_${str(r, 'note_id')}`)}`,
+  }),
+  M({
+    table: 'beach_copies',
+    target: 'beaches/{src}/copies/{copierId}',
+    docPath: (r) => `beaches/${str(r, 'source_beach')}/copies/${str(r, 'copier')}`,
+  }),
+  M({
+    table: 'checkpoints',
+    target: 'users/{id}/checkpoints/{uuid} + sand subdoc + checkpointSlots sentinel',
+    docPath: (r) => `users/${str(r, 'owner_id')}/checkpoints/${str(r, 'id')}`,
+    sentinels: (r) => {
+      const origin = opt(r, 'origin_beach_id');
+      return origin && (r.kind === 'auto' || r.kind === 'tide')
+        ? [{ path: `checkpointSlots/${origin}_${str(r, 'kind')}`, owner: str(r, 'id') }]
+        : [];
+    },
+    blobColumns: ['sand'],
+  }),
+  M({
+    table: 'beach_sections',
+    target: 'beaches/{id}/sections/{row}',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/sections/${str(r, 'row')}`,
+  }),
+  M({ table: 'beach_piers', target: 'beaches/{id}/pier/current', docPath: (r) => `beaches/${str(r, 'beach_id')}/pier/current` }),
+  M({
+    table: 'beach_snacks',
+    target: 'beaches/{id}/snack/current',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/snack/current`,
+  }),
+  M({
+    table: 'castle_designs',
+    target: 'users/{id}/castleDesigns/{hash(name)}',
+    docPath: (r) => `users/${str(r, 'owner_id')}/castleDesigns/${sha256(str(r, 'name'))}`,
+  }),
+  M({ table: 'sim_lease', target: 'beaches/{id}/lease/sim', docPath: (r) => `beaches/${str(r, 'beach_id')}/lease/sim` }),
+  M({
+    table: 'beach_events',
+    target: 'beaches/{id}/events/{ts_id} + TTL 30d',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/events/${logId(r)}`,
+  }),
+  M({
+    table: 'inventory',
+    target: 'users/{id}/inventory/{id} + bagTotals',
+    docPath: (r) => `users/${str(r, 'user_id')}/inventory/${str(r, 'id')}`,
+    notes: 'one-live-unique-item partial index has no equivalent; uniqueItems doc is authoritative (plan §4.2)',
+  }),
+  M({
+    table: 'unique_items',
+    target: 'uniqueItems/{itemId} (authoritative ownership)',
+    docPath: (r) => `uniqueItems/${str(r, 'item_id')}`,
+  }),
+  M({
+    table: 'pulls',
+    target: 'users/{id}/pulls/{ts_id}',
+    docPath: (r) => `users/${str(r, 'user_id')}/pulls/${logId(r)}`,
+  }),
+  M({
+    table: 'pull_state',
+    target: 'users/{id}/pullState/{pool}',
+    docPath: (r) => `users/${str(r, 'user_id')}/pullState/${str(r, 'pool')}`,
+  }),
+  M({ table: 'dig_state', target: 'users/{id}/private/digState', docPath: (r) => `users/${str(r, 'user_id')}/private/digState` }),
+  M({ table: 'gifts', target: 'gifts/{ts_id}', docPath: (r) => `gifts/${logId(r)}` }),
+  M({
+    table: 'trade_ins',
+    target: 'tradeIns/{ts_id} + denorm purchaseId',
+    docPath: (r) => `tradeIns/${logId(r)}`,
+    notes: 'purchaseId denormalized from inventory at copy time for clawback without join',
+  }),
+  M({
+    table: 'guide_steps',
+    target: 'users/{id}/guideSteps/{step}',
+    docPath: (r) => `users/${str(r, 'user_id')}/guideSteps/${str(r, 'step')}`,
+  }),
+  M({
+    table: 'referrals',
+    target: 'referrals/{inviteeId} + referralRanks sentinel',
+    docPath: (r) => `referrals/${str(r, 'invitee_id')}`,
+    sentinels: (r) =>
+      r.reward_rank === null || r.reward_rank === undefined
+        ? []
+        : [{ path: `referralRanks/${str(r, 'inviter_id')}_${str(r, 'reward_rank')}`, owner: str(r, 'invitee_id') }],
+  }),
+  M({
+    table: 'purchases',
+    target: 'purchases/{store}_{hash(txn)} (replay guard)',
+    docPath: (r) => `purchases/${str(r, 'store')}_${sha256(str(r, 'transaction_id'))}`,
+  }),
+  M({
+    table: 'store_refunds',
+    target: 'storeRefunds/{store}_{hash(txn)} (tombstone)',
+    docPath: (r) => `storeRefunds/${str(r, 'store')}_${sha256(str(r, 'transaction_id'))}`,
+  }),
+  M({
+    table: 'web_orders',
+    target: 'webOrders/{uuid} + webOrderProviderIds sentinel',
+    docPath: (r) => `webOrders/${str(r, 'id')}`,
+    sentinels: (r) => {
+      const pid = opt(r, 'provider_order_id');
+      return pid ? [{ path: `webOrderProviderIds/${str(r, 'provider')}_${sha256(pid)}`, owner: str(r, 'id') }] : [];
+    },
+  }),
+  M({
+    table: 'steam_orders',
+    target: 'steamOrders/{orderId} + steamTransIds sentinel',
+    docPath: (r) => `steamOrders/${str(r, 'order_id')}`,
+    sentinels: (r) => {
+      const tid = opt(r, 'trans_id');
+      return tid ? [{ path: `steamTransIds/${sha256(tid)}`, owner: str(r, 'order_id') }] : [];
+    },
+  }),
+  M({
+    table: 'gift_cards',
+    target: 'giftCards/{uuid} + giftCardHashes sentinel (no TTL)',
+    docPath: (r) => `giftCards/${str(r, 'id')}`,
+    sentinels: (r) => [{ path: `giftCardHashes/${str(r, 'code_hash')}`, owner: str(r, 'id') }],
+  }),
+  M({
+    table: 'promo_codes',
+    target: 'promoCodes/{CODE} (hot doc, exact cap)',
+    docPath: (r) => `promoCodes/${str(r, 'code')}`,
+    notes: 'uses is a lifetime counter: never rebuilt from surviving promo_uses (plan §8.3)',
+  }),
+  M({
+    table: 'promo_uses',
+    target: 'promoUses/{ts_id} + promoUseClaims sentinel',
+    docPath: (r) => `promoUses/${logId(r)}`,
+    sentinels: (r) => [{ path: `promoUseClaims/${str(r, 'code')}_${str(r, 'user_id')}`, owner: str(r, 'id') }],
+  }),
+  M({
+    table: 'credit_ledger',
+    target: 'users/{id}/creditLedger/{paddedTs}_{id}',
+    docPath: (r) => `users/${str(r, 'user_id')}/creditLedger/${logId(r)}`,
+  }),
+  M({
+    table: 'credit_shop_orders',
+    target: 'users/{id}/creditShopOrders/{requestId}',
+    docPath: (r) => `users/${str(r, 'user_id')}/creditShopOrders/${str(r, 'request_id')}`,
+  }),
+  M({
+    table: 'creator_royalties',
+    target: 'creatorRoyalties/{hash(purchaseRef)} + royaltyStorePurchases sentinel',
+    docPath: (r) => `creatorRoyalties/${sha256(str(r, 'purchase_ref'))}`,
+    sentinels: (r) => {
+      const sp = opt(r, 'store_purchase_id');
+      return sp ? [{ path: `royaltyStorePurchases/${sp}`, owner: str(r, 'id') }] : [];
+    },
+    notes: 'both unique keys preserved, incl. non-null store_purchase_id (plan §4.2)',
+  }),
+  M({
+    table: 'creator_price_history',
+    target: 'itemSubmissions/{id}/priceHistory/{ts_id}',
+    docPath: (r) => `itemSubmissions/${str(r, 'submission_id')}/priceHistory/${logId(r, 'changed_at')}`,
+  }),
+  M({
+    table: 'item_submissions',
+    target: 'itemSubmissions/{uuid} + GCS blobs + submissionProductIds sentinel',
+    docPath: (r) => `itemSubmissions/${str(r, 'id')}`,
+    sentinels: (r) => {
+      const pid = opt(r, 'product_id');
+      return pid ? [{ path: `submissionProductIds/${pid}`, owner: str(r, 'id') }] : [];
+    },
+    blobColumns: ['asset_bytes', 'preview_bytes', 'replacement_bytes'],
+  }),
+  M({
+    table: 'item_submission_sessions',
+    target: 'itemSubmissionSessions/{tokenHash} + TTL',
+    docPath: (r) => `itemSubmissionSessions/${str(r, 'token_hash')}`,
+  }),
+  M({
+    table: 'item_votes',
+    target: 'items/{itemId}/votes/{userId}',
+    docPath: (r) => `items/${str(r, 'item_id')}/votes/${str(r, 'user_id')}`,
+  }),
+  M({
+    table: 'item_comments',
+    target: 'items/{itemId}/comments/{ts_uuid}',
+    docPath: (r) => `items/${str(r, 'item_id')}/comments/${padTs(r)}_${str(r, 'id')}`,
+  }),
+  M({ table: 'beach_pets', target: 'beaches/{id}/pet/current', docPath: (r) => `beaches/${str(r, 'beach_id')}/pet/current` }),
+  M({
+    table: 'wild_feed_progress',
+    target: 'beaches/{id}/wildFeed/{species}',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/wildFeed/${str(r, 'species')}`,
+  }),
+  M({
+    table: 'pet_feed_log',
+    target: 'beaches/{id}/petFeedLog/{paddedFedAt}_{feederId}',
+    docPath: (r) => `beaches/${str(r, 'beach_id')}/petFeedLog/${padTs(r, 'fed_at')}_${str(r, 'feeder_id')}`,
+  }),
+  M({
+    table: 'pet_bag',
+    target: 'users/{id}/petBag/{id}',
+    docPath: (r) => `users/${str(r, 'user_id')}/petBag/${str(r, 'id')}`,
+  }),
+  M({
+    table: 'merch_orders',
+    target: 'merchOrders/{uuid} + stripe session/intent sentinels',
+    docPath: (r) => `merchOrders/${str(r, 'id')}`,
+    sentinels: (r) => {
+      const out: PlannedSentinel[] = [];
+      const sess = opt(r, 'stripe_session');
+      const intent = opt(r, 'payment_intent');
+      if (sess) out.push({ path: `merchStripeSessions/${sha256(sess)}`, owner: str(r, 'id') });
+      if (intent) out.push({ path: `merchPaymentIntents/${sha256(intent)}`, owner: str(r, 'id') });
+      return out;
+    },
+  }),
+  M({
+    table: 'merch_lines',
+    target: 'merchOrders/{id}/lines/{id} + GCS design + printKeys sentinel',
+    docPath: (r) => `merchOrders/${str(r, 'order_id')}/lines/${str(r, 'id')}`,
+    sentinels: (r) => {
+      const key = opt(r, 'print_key');
+      return key ? [{ path: `printKeys/${sha256(key)}`, owner: str(r, 'id') }] : [];
+    },
+    blobColumns: ['design'],
+  }),
+  M({
+    table: 'inbox',
+    target: 'users/{id}/inbox/{ts_id} + per-recipient sequence',
+    docPath: (r) => `users/${str(r, 'user_id')}/inbox/${logId(r)}`,
+    notes: 'fold identity + numeric-compat sequence assigned at copy time (plan §3.3); legacy id kept as field',
+  }),
+  M({
+    table: 'push_subscriptions',
+    target: 'pushSubscriptions/{hash(endpoint)}',
+    docPath: (r) => `pushSubscriptions/${sha256(str(r, 'endpoint'))}`,
+    secretColumns: ['p256dh', 'auth'],
+  }),
+  M({ table: 'push_state', target: 'users/{id}/private/pushState', docPath: (r) => `users/${str(r, 'user_id')}/private/pushState` }),
+  M({
+    table: 'notify_prefs',
+    target: 'users/{id}/private/notifyPrefs',
+    docPath: (r) => `users/${str(r, 'user_id')}/private/notifyPrefs`,
+  }),
+  M({
+    table: 'system_messages',
+    target: 'systemMessages/{day} + systemMessageRequests sentinel',
+    docPath: (r) => `systemMessages/${str(r, 'day')}`,
+    sentinels: (r) => [{ path: `systemMessageRequests/${str(r, 'request_id')}`, owner: str(r, 'day') }],
+  }),
+  M({ table: 'admin_audit', target: 'adminAudit/{ts_id}', docPath: (r) => `adminAudit/${logId(r)}` }),
+];
+
+export const MAPPER_BY_TABLE = new Map(MAPPERS.map((m) => [m.table, m]));
+
+/**
+ * Appendix B sentinel collections. Deterministic-ID uniqueness (identities,
+ * purchases, favorites, …) needs no separate sentinel doc and is not listed.
+ */
+export const SENTINEL_COLLECTIONS = [
+  'neighborCodes',
+  'beachCodes',
+  'neighborSlots',
+  'checkpointSlots',
+  'referralRanks',
+  'promoUseClaims',
+  'giftCardHashes',
+  'royaltyStorePurchases',
+  'webOrderProviderIds',
+  'steamTransIds',
+  'submissionProductIds',
+  'merchStripeSessions',
+  'merchPaymentIntents',
+  'printKeys',
+  'systemMessageRequests',
+] as const;
+
+/**
+ * Canonical planned-doc form used for hashing: sorted keys, secrets replaced
+ * by their sha256 (change-detectable, not recoverable for high-entropy
+ * tokens), blobs replaced by content hash + byte count. Raw secret/blob
+ * values never appear in a manifest (plan §2.7).
+ */
+export function canonicalDoc(mapper: TableMapper, row: Row): Record<string, unknown> {
+  const secrets = new Set(mapper.secretColumns ?? []);
+  const blobs = new Set(mapper.blobColumns ?? []);
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(row).sort()) {
+    const v = row[key];
+    if (v === null || v === undefined) {
+      out[key] = null;
+    } else if (secrets.has(key)) {
+      out[key] = { secretSha256: sha256(String(v)) };
+    } else if (blobs.has(key) || Buffer.isBuffer(v) || v instanceof Uint8Array) {
+      const buf = Buffer.isBuffer(v) ? v : Buffer.from(v as Uint8Array);
+      out[key] = { blobSha256: createHash('sha256').update(buf).digest('hex'), bytes: buf.length };
+    } else if (typeof v === 'bigint') {
+      out[key] = v.toString();
+    } else if (v instanceof Date) {
+      out[key] = v.toISOString();
+    } else {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
+export function docHash(mapper: TableMapper, row: Row): string {
+  return sha256(JSON.stringify(canonicalDoc(mapper, row)));
+}

@@ -1,5 +1,6 @@
 // Raw-SQL ratchet (Firestore migration plan §3.1, #330): count database
-// query call expressions in server/src outside db.ts and store/ — the code
+// query call expressions in server/src outside db.ts, store/, and migrate/
+// — the code
 // still to extract behind BeechStore. The count must equal BASELINE
 // exactly: above means regrowth, below means extraction landed without
 // lowering the baseline in the same PR (which would let it regrow).
@@ -7,7 +8,11 @@
 // Counting is AST-based (TypeScript compiler API), not grep: a call counts
 // when it is `something.query(...)` where the receiver is not `*.req`
 // (Hono's c.req.query HTTP-parameter accessor — 58 sites — is not SQL).
-// Comments and strings mentioning .query don't count. Baseline measured
+// Comments and strings mentioning .query don't count. migrate/ is excluded
+// like store/: it is offline migration tooling (catalog/source reads for
+// the Firestore copy, plan §8), never imported by the server runtime
+// (guarded in test/migrate.test.ts) and never extracted behind BeechStore.
+// Baseline measured
 // 2027-01-01 at e683811: 544. When extraction PRs lower the count, lower
 // BASELINE in the same PR.
 import ts from 'typescript';
@@ -32,7 +37,7 @@ export function countRawSqlSites() {
   const perFile = new Map();
   for (const file of tsFiles(srcDir)) {
     const rel = relative(srcDir, file);
-    if (rel === 'db.ts' || rel.startsWith(`store/`)) continue;
+    if (rel === 'db.ts' || rel.startsWith(`store/`) || rel.startsWith(`migrate/`)) continue;
     const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
     let n = 0;
     const visit = (node) => {
@@ -56,7 +61,7 @@ export function countRawSqlSites() {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { total, perFile } = countRawSqlSites();
-  console.log(`raw SQL query sites outside db.ts + store/: ${total} (baseline ${BASELINE})`);
+  console.log(`raw SQL query sites outside db.ts + store/ + migrate/: ${total} (baseline ${BASELINE})`);
   if (total > BASELINE) {
     console.error('Ratchet failed: new raw SQL outside the store boundary. Add a BeechStore command instead (plan §3).');
     for (const [file, n] of [...perFile].sort((a, b) => b[1] - a[1]).slice(0, 10)) console.error(`  ${file}: ${n}`);
