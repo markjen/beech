@@ -92,6 +92,13 @@ export const httpLogger: MiddlewareHandler = async (c, next) => {
 
 // ------------------------------------------------------------------ DB stats
 
+export interface TxLabelStats {
+  count: number;
+  large: number; // over a db_large_transaction threshold
+  max_statements: number;
+  max_writes: number; // max rows affected by INSERT/UPDATE/DELETE/MERGE
+}
+
 export interface DbStatsSnapshot {
   queries: number;
   errors: number;
@@ -101,6 +108,66 @@ export interface DbStatsSnapshot {
   pool_total: number | null;
   pool_idle: number | null;
   pool_waiting: number | null;
+  // Transaction-size distribution (Firestore plan §3.4 Stage 0 measurement):
+  // cumulative counts, rolling last-1000 percentiles, all-time maxima.
+  tx_count: number;
+  tx_committed: number;
+  tx_rolled_back: number;
+  tx_large: number; // transactions over a log threshold (see TxThresholds)
+  tx_statements_p50: number | null;
+  tx_statements_p95: number | null;
+  tx_statements_p99: number | null;
+  tx_writes_p50: number | null;
+  tx_writes_p95: number | null;
+  tx_writes_p99: number | null;
+  tx_duration_p95_ms: number | null;
+  tx_max_statements: number;
+  tx_max_writes: number;
+  tx_max_duration_ms: number;
+  tx_by_label: Record<string, TxLabelStats>;
+}
+
+/** One finished transaction, as counted by the db layer (db.ts). */
+export interface TxSample {
+  /** low-cardinality caller label, e.g. 'tradein.buy'; 'unlabeled' if none */
+  label: string;
+  durationMs: number; // BEGIN..COMMIT/ROLLBACK, pool checkout excluded
+  statements: number; // query/exec calls inside, BEGIN/COMMIT excluded
+  writeStatements: number; // statements whose command writes rows
+  rowsAffected: number; // sum of driver row counts over write statements
+  rowsReturned: number; // sum of rows.length over all statements
+  committed: boolean;
+}
+
+export interface TxThresholds {
+  statements: number;
+  durationMs: number;
+  writes: number;
+}
+
+/**
+ * A db_large_transaction line fires when a transaction exceeds any of
+ * these. Defaults follow the §3.4 budgets (p99 ≤50 writes/tx, ceiling
+ * 500): >50 statements, >250 ms, or >500 rows written. Env-tunable so
+ * Stage 0 can lower them for a measurement window without a deploy of
+ * new code (still a revision restart — env is read at stats creation).
+ */
+export function txThresholdsFromEnv(env: Record<string, string | undefined> = process.env): TxThresholds {
+  const num = (v: string | undefined, dflt: number): number => {
+    const n = Number(v);
+    return v !== undefined && Number.isFinite(n) && n > 0 ? n : dflt;
+  };
+  return {
+    statements: num(env.DB_TX_LOG_STATEMENTS, 50),
+    durationMs: num(env.DB_TX_LOG_MS, 250),
+    writes: num(env.DB_TX_LOG_WRITES, 500),
+  };
+}
+
+const TX_LABEL_RE = /^[a-z0-9_.-]{1,64}$/i;
+/** Labels are metric dimensions: low-cardinality or 'unlabeled', never user data. */
+export function sanitizeTxLabel(label: string | undefined): string {
+  return label !== undefined && TX_LABEL_RE.test(label) ? label : 'unlabeled';
 }
 
 export interface DbStats {
@@ -110,6 +177,8 @@ export interface DbStats {
    * param — those can hold user data.
    */
   record(durationMs: number, ok: boolean, operation?: string): void;
+  /** Aggregate one finished transaction; logs db_large_transaction over threshold. */
+  recordTx(sample: TxSample): void;
   snapshot(): DbStatsSnapshot;
   /** current pool state, or null when there is no pool (PGlite) */
   pool(): { total: number; idle: number; waiting: number } | null;
@@ -118,11 +187,26 @@ export interface DbStats {
 /** Rolling query counters + latency percentiles, summarised every minute by server.ts. */
 export function createDbStats(
   getPool?: () => { total: number; idle: number; waiting: number } | null,
+  txThresholds: TxThresholds = txThresholdsFromEnv(),
 ): DbStats {
   let queries = 0;
   let errors = 0;
   let slow = 0;
   const durations: number[] = []; // last 1000, for p50/p95
+  let txCount = 0;
+  let txCommitted = 0;
+  let txLarge = 0;
+  let txMaxStatements = 0;
+  let txMaxWrites = 0;
+  let txMaxDurationMs = 0;
+  const txStatements: number[] = []; // last 1000 transactions
+  const txWrites: number[] = [];
+  const txDurations: number[] = [];
+  const txByLabel = new Map<string, TxLabelStats>();
+  const pushRolling = (arr: number[], v: number) => {
+    arr.push(v);
+    if (arr.length > 1000) arr.shift();
+  };
   return {
     record(durationMs, ok, operation = 'db.query') {
       queries++;
@@ -148,23 +232,84 @@ export function createDbStats(
       durations.push(durationMs);
       if (durations.length > 1000) durations.shift();
     },
+    recordTx(sample) {
+      const label = sanitizeTxLabel(sample.label);
+      txCount++;
+      if (sample.committed) txCommitted++;
+      txMaxStatements = Math.max(txMaxStatements, sample.statements);
+      txMaxWrites = Math.max(txMaxWrites, sample.rowsAffected);
+      txMaxDurationMs = Math.max(txMaxDurationMs, sample.durationMs);
+      pushRolling(txStatements, sample.statements);
+      pushRolling(txWrites, sample.rowsAffected);
+      pushRolling(txDurations, sample.durationMs);
+      const large =
+        sample.statements > txThresholds.statements ||
+        sample.durationMs > txThresholds.durationMs ||
+        sample.rowsAffected > txThresholds.writes;
+      // Cap distinct labels so a stray dynamic label can't grow the map
+      // (or the db_summary line) without bound.
+      const key = txByLabel.has(label) || txByLabel.size < 64 ? label : '__other__';
+      const per = txByLabel.get(key) ?? { count: 0, large: 0, max_statements: 0, max_writes: 0 };
+      per.count++;
+      if (large) per.large++;
+      per.max_statements = Math.max(per.max_statements, sample.statements);
+      per.max_writes = Math.max(per.max_writes, sample.rowsAffected);
+      txByLabel.set(key, per);
+      if (large) {
+        txLarge++;
+        const pool = getPool?.() ?? null;
+        logEvent(
+          'db_large_transaction',
+          {
+            label,
+            duration_ms: Math.round(sample.durationMs),
+            statements: sample.statements,
+            write_statements: sample.writeStatements,
+            rows_affected: sample.rowsAffected,
+            rows_returned: sample.rowsReturned,
+            committed: sample.committed,
+            pool_total: pool?.total ?? null,
+            pool_idle: pool?.idle ?? null,
+            pool_waiting: pool?.waiting ?? null,
+          },
+          'WARNING',
+        );
+      }
+    },
     pool() {
       return getPool?.() ?? null;
     },
     snapshot() {
-      const sorted = [...durations].sort((a, b) => a - b);
-      const pct = (p: number): number | null =>
-        sorted.length ? Math.round(sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))] * 10) / 10 : null;
+      const pctOf = (values: number[], p: number): number | null => {
+        if (!values.length) return null;
+        const sorted = [...values].sort((a, b) => a - b);
+        return Math.round(sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))] * 10) / 10;
+      };
       const pool = getPool?.() ?? null;
       return {
         queries,
         errors,
         slow,
-        p50_ms: pct(50),
-        p95_ms: pct(95),
+        p50_ms: pctOf(durations, 50),
+        p95_ms: pctOf(durations, 95),
         pool_total: pool?.total ?? null,
         pool_idle: pool?.idle ?? null,
         pool_waiting: pool?.waiting ?? null,
+        tx_count: txCount,
+        tx_committed: txCommitted,
+        tx_rolled_back: txCount - txCommitted,
+        tx_large: txLarge,
+        tx_statements_p50: pctOf(txStatements, 50),
+        tx_statements_p95: pctOf(txStatements, 95),
+        tx_statements_p99: pctOf(txStatements, 99),
+        tx_writes_p50: pctOf(txWrites, 50),
+        tx_writes_p95: pctOf(txWrites, 95),
+        tx_writes_p99: pctOf(txWrites, 99),
+        tx_duration_p95_ms: pctOf(txDurations, 95),
+        tx_max_statements: txMaxStatements,
+        tx_max_writes: txMaxWrites,
+        tx_max_duration_ms: Math.round(txMaxDurationMs),
+        tx_by_label: Object.fromEntries(txByLabel),
       };
     },
   };

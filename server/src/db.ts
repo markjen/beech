@@ -1,6 +1,6 @@
 import pg from 'pg';
 
-import { createDbStats, logEvent, type DbStats, type DbStatsSnapshot } from './observability.js';
+import { createDbStats, logEvent, sanitizeTxLabel, type DbStats, type DbStatsSnapshot, type TxSample } from './observability.js';
 
 /**
  * The little database surface the app needs. Production uses Postgres (Cloud
@@ -21,8 +21,13 @@ export interface Db {
   withLock<T>(key: number, fn: () => Promise<T>): Promise<T>;
   /** run fn inside one transaction (COMMIT on success, ROLLBACK on error).
       fn receives a Db bound to that transaction; a nested call joins the
-      same transaction instead of opening another. */
-  withTransaction<T>(fn: (tx: Db) => Promise<T>): Promise<T>;
+      same transaction instead of opening another.
+      label is an optional low-cardinality caller name (e.g. 'tradein.buy')
+      for the transaction-size metrics (db_summary tx_* fields and the
+      db_large_transaction log line); it defaults to 'unlabeled'. A nested
+      call's label is used only when the outer call had none. Never an id
+      or user data. */
+  withTransaction<T>(fn: (tx: Db) => Promise<T>, label?: string): Promise<T>;
   close(): Promise<void>;
   /** query counters + latency percentiles (null pool fields for PGlite) */
   stats?: () => DbStatsSnapshot;
@@ -53,6 +58,66 @@ function pgErrorFields(e: unknown): { code: string; pg_severity: string | null }
   return {
     code: String(err?.code ?? 'unknown'),
     pg_severity: typeof err?.severity === 'string' ? err.severity : null,
+  };
+}
+
+const WRITE_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
+
+/**
+ * Per-transaction counters for the §3.4 size measurement. Hot path is a
+ * few integer increments per statement — no string building, no SQL
+ * inspection: the driver already reports the command tag and row count
+ * (pg: command/rowCount; PGlite: command/affectedRows). BEGIN/COMMIT/
+ * ROLLBACK are not counted as statements. Exported for unit tests.
+ */
+export interface TxCounters {
+  label(): string;
+  /** adopt a nested call's label when the outer call had none */
+  adoptLabel(label: string | undefined): void;
+  recordResult(result: { rows: unknown[]; command?: string; rowCount?: number | null; affectedRows?: number }): void;
+  /** exec() may carry several statements; counted as one, rows unknown */
+  recordExec(): void;
+  /** advisory lock/unlock inside the transaction */
+  recordStatement(): void;
+  sample(durationMs: number, committed: boolean): TxSample;
+}
+
+export function createTxCounters(label: string | undefined): TxCounters {
+  let currentLabel = sanitizeTxLabel(label);
+  let statements = 0;
+  let writeStatements = 0;
+  let rowsAffected = 0;
+  let rowsReturned = 0;
+  return {
+    label: () => currentLabel,
+    adoptLabel(next) {
+      if (currentLabel === 'unlabeled') currentLabel = sanitizeTxLabel(next);
+    },
+    recordResult(result) {
+      statements++;
+      rowsReturned += result.rows.length;
+      if (result.command !== undefined && WRITE_COMMANDS.has(result.command)) {
+        writeStatements++;
+        rowsAffected += result.affectedRows ?? result.rowCount ?? 0;
+      }
+    },
+    recordExec() {
+      statements++;
+    },
+    recordStatement() {
+      statements++;
+    },
+    sample(durationMs, committed) {
+      return {
+        label: currentLabel,
+        durationMs,
+        statements,
+        writeStatements,
+        rowsAffected,
+        rowsReturned,
+        committed,
+      };
+    },
   };
 }
 
@@ -195,21 +260,28 @@ export function createPgDb(cfg: PgConfig): Db {
       if (guard.failure()) throw guard.failure();
       return result;
     },
-    async withTransaction(fn) {
+    async withTransaction(fn, label) {
       const client = await pool.connect();
       const guard = guardCheckedOutClient(client);
+      const counters = createTxCounters(label);
+      const txStart = performance.now();
+      let began = false;
+      let committed = false;
       try {
         await client.query('BEGIN');
+        began = true;
         const tx: Db = {
           query: async (sql, params = [], operation = 'db.query') => {
             // Same timed wrapper as the pool query above, bound to this
             // transaction's client instead of the pool.
             const start = performance.now();
             try {
-              const rows = (await client.query(sql, params)).rows;
+              const result = await client.query(sql, params);
+              counters.recordResult(result);
               stats.record(performance.now() - start, true, operation);
-              return rows;
+              return result.rows;
             } catch (e) {
+              counters.recordStatement(); // failed statements still count
               const ms = performance.now() - start;
               stats.record(ms, false, operation);
               logEvent('db_error', { operation, duration_ms: Math.round(ms), code: String((e as { code?: unknown })?.code ?? 'unknown'), ...poolFields() }, 'ERROR');
@@ -217,27 +289,37 @@ export function createPgDb(cfg: PgConfig): Db {
             }
           },
           exec: async (sql) => {
+            counters.recordExec();
             await client.query(sql);
           },
           withLock: async (key, f) => {
+            counters.recordStatement();
             await client.query('SELECT pg_advisory_lock($1)', [key]);
             try {
               return await f();
             } finally {
+              counters.recordStatement();
               await client.query('SELECT pg_advisory_unlock($1)', [key]).catch(() => {});
             }
           },
-          withTransaction: (f) => f(tx),
+          withTransaction: (f, nestedLabel) => {
+            counters.adoptLabel(nestedLabel);
+            return f(tx);
+          },
           close: () => Promise.resolve(),
           stats: () => stats.snapshot(),
         };
         const result = await fn(tx);
         await client.query('COMMIT');
+        committed = true;
         return result;
       } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
         throw e;
       } finally {
+        // One aggregate sample per transaction; recordTx logs a line only
+        // over threshold, so the common case is counters only.
+        if (began) stats.recordTx(counters.sample(performance.now() - txStart, committed));
         guard.release();
       }
     },
@@ -252,13 +334,15 @@ export async function createPgliteDb(dataDir?: string): Promise<Db> {
   const db = new PGlite(dataDir);
   await db.waitReady;
   const stats: DbStats = createDbStats();
-  const timedQuery = (conn: Pick<typeof db, 'query'>): Db['query'] => async <T>(sql: string, params: unknown[] = [], operation = 'db.query') => {
+  const timedQuery = (conn: Pick<typeof db, 'query'>, counters?: TxCounters): Db['query'] => async <T>(sql: string, params: unknown[] = [], operation = 'db.query') => {
     const start = performance.now();
     try {
-      const rows = (await conn.query<T>(sql, params)).rows;
+      const result = await conn.query<T>(sql, params);
+      counters?.recordResult(result);
       stats.record(performance.now() - start, true, operation);
-      return rows;
+      return result.rows;
     } catch (e) {
+      counters?.recordStatement();
       const ms = performance.now() - start;
       stats.record(ms, false, operation);
       const p = stats.pool();
@@ -272,19 +356,31 @@ export async function createPgliteDb(dataDir?: string): Promise<Db> {
       await db.exec(sql);
     },
     withLock: (_key, fn) => fn(), // single connection: nothing to race with
-    async withTransaction(fn) {
-      // PGlite's transaction owns the connection until commit or rollback.
-      return db.transaction((connection) => {
-        const tx: Db = {
-          query: timedQuery(connection),
-          exec: async (sql) => { await connection.exec(sql); },
-          withLock: (_key, f) => f(),
-          withTransaction: (f) => f(tx),
-          close: () => Promise.resolve(),
-          stats: pgliteDb.stats,
-        };
-        return fn(tx);
-      });
+    async withTransaction(fn, label) {
+      const counters = createTxCounters(label);
+      const txStart = performance.now();
+      let committed = false;
+      try {
+        // PGlite's transaction owns the connection until commit or rollback.
+        const result = await db.transaction((connection) => {
+          const tx: Db = {
+            query: timedQuery(connection, counters),
+            exec: async (sql) => { counters.recordExec(); await connection.exec(sql); },
+            withLock: (_key, f) => f(),
+            withTransaction: (f, nestedLabel) => {
+              counters.adoptLabel(nestedLabel);
+              return f(tx);
+            },
+            close: () => Promise.resolve(),
+            stats: pgliteDb.stats,
+          };
+          return fn(tx);
+        });
+        committed = true;
+        return result;
+      } finally {
+        stats.recordTx(counters.sample(performance.now() - txStart, committed));
+      }
     },
     close: () => db.close(),
     stats: () => stats.snapshot(),
