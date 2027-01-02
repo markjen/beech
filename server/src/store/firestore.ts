@@ -192,14 +192,19 @@
 //   Wave 8 admin remainder: adminSessions/{tokenHash} { email,
 //   createdAt, expiresAt, expireAt TTL } (registry target; prune is
 //   batched <=499/tx, TTL backstop), giftCards/promoCodes admin
-//   list/disable/create on the wave 5 shapes (promo doc must carry
-//   createdAt or listPromos' orderBy excludes it), beach admin
+//   list/disable/create on the wave 5 shapes, beach admin
 //   read/update/new-code on the beach doc (on_shore maintains
 //   publicEligible/stretchEndEligible in-tx; code rotation swaps
 //   beachCodes + neighborCodes sentinels), ledger adjustment/debt
 //   forgiveness on the user money doc + creditLedger append +
 //   audit in one tx, systemMessages orderBy(createdAt desc) list
-//   (fan-out write stays saga-blocked). Stats/redemptions/
+//   (fan-out write stays saga-blocked). Field-presence obligation:
+//   the admin lists orderBy giftCards.issuedAt, promoCodes.createdAt,
+//   systemMessages.createdAt, and adminAudit.createdAt (with explicit
+//   __name__ desc tiebreak) — Firestore orderBy excludes docs missing
+//   the field, so the migrator and every writer must always write
+//   those stamps (a value, or explicit null), never omit them, or
+//   rows silently vanish from the lists. Stats/redemptions/
 //   referrals/bucks/search/detail/unlink/clear/refund/reports and
 //   money.ledger wait (stubs.ts).
 //   users/{userId}.notesSuspendedUntil (epoch ms | null) is the note
@@ -2799,17 +2804,30 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       startSession: async (_ctx: CommandContext, { tokenHash, email, createdAt, expiresAt }: { tokenHash: string; email: string; createdAt: number; expiresAt: number }) => {
         const ref = db.collection('adminSessions').doc(tokenHash);
         const line = { email, createdAt, expiresAt, expireAt: new Date(expiresAt) };
-        if (ambientTx) ambientTx.set(ref, line);
-        else await ref.set(line);
+        if (ambientTx) {
+          // Ambient composition prunes one bounded batch, but the prune
+          // query joins the ambient tx, so it must read before the
+          // session set (Firestore reads-before-writes). A prior expired
+          // doc under this same tokenHash is overwritten by the set, not
+          // pruned — unless the new session is itself already expired,
+          // matching PG's insert-then-DELETE.
+          const snap = await ambientTx.get(db.collection('adminSessions').where('expiresAt', '<', createdAt).limit(499));
+          ambientTx.set(ref, line);
+          for (const doc of snap.docs) {
+            if (doc.id !== tokenHash || expiresAt < createdAt) ambientTx.delete(doc.ref);
+          }
+          return;
+        }
+        await ref.set(line);
         // Prune expired (PG: one DELETE; here batched <=499/tx, TTL
-        // backstop). Ambient composition prunes one bounded batch.
+        // backstop).
         for (;;) {
           const batch = await runTx('admin.startSession', async (tx) => {
             const snap = await tx.get(db.collection('adminSessions').where('expiresAt', '<', createdAt).limit(499));
             for (const doc of snap.docs) tx.delete(doc.ref);
             return snap.docs.length;
           });
-          if (batch < 499 || ambientTx) break;
+          if (batch < 499) break;
         }
       },
       endSession: async (_ctx: CommandContext, { tokenHash }: { tokenHash: string }) => {
@@ -2966,15 +2984,38 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           if (taken.exists && String((taken.data() as Doc).beachId ?? '') !== beachId) {
             throw Object.assign(new Error('beach code already exists'), { code: '23505' });
           }
+          const followsOwner = home && beachId === ownerId && owner.exists;
+          const oldNeighbor = followsOwner
+            ? String((owner.data() as Doc).neighborCode ?? '')
+            : '';
+          // Old sentinels are deleted only if they still point at this
+          // beach/owner — a drifted or reclaimed sentinel is another
+          // beach's live lookup, not this rotation's to remove. Read
+          // them before any write (reads-before-writes).
+          const oldBeachRef = oldCode && oldCode !== code && validId(oldCode)
+            ? db.collection('beachCodes').doc(oldCode) : null;
+          const oldNeighborRef = oldNeighbor && oldNeighbor !== code && validId(oldNeighbor)
+            ? db.collection('neighborCodes').doc(oldNeighbor) : null;
+          const oldRefs = [oldBeachRef, oldNeighborRef].filter(
+            (r): r is NonNullable<typeof r> => r !== null);
+          const oldDocs = oldRefs.length ? await tx.getAll(...oldRefs) : [];
+          const oldBeachSentinel = oldBeachRef ? oldDocs[0] : undefined;
+          const oldNeighborSentinel = oldNeighborRef
+            ? oldDocs[oldBeachRef ? 1 : 0] : undefined;
           tx.update(beachRef(beachId), { code });
-          if (oldCode && oldCode !== code) tx.delete(db.collection('beachCodes').doc(oldCode));
+          if (oldBeachRef && oldBeachSentinel?.exists
+            && String((oldBeachSentinel.data() as Doc).beachId ?? '') === beachId) {
+            tx.delete(oldBeachRef);
+          }
           tx.set(db.collection('beachCodes').doc(code), { beachId });
           // Owner neighbor_code follows best-effort on PG (failure
           // swallowed); here it is the same tx when the owner exists.
-          if (home && beachId === ownerId && owner.exists) {
-            const oldNeighbor = String((owner.data() as Doc).neighborCode ?? '');
+          if (followsOwner) {
             tx.update(userRef(ownerId), { neighborCode: code });
-            if (oldNeighbor && oldNeighbor !== code) tx.delete(db.collection('neighborCodes').doc(oldNeighbor));
+            if (oldNeighborRef && oldNeighborSentinel?.exists
+              && String((oldNeighborSentinel.data() as Doc).userId ?? '') === ownerId) {
+              tx.delete(oldNeighborRef);
+            }
             tx.set(db.collection('neighborCodes').doc(code), { userId: ownerId });
           }
         });
@@ -3071,9 +3112,11 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         });
       },
       listAudit: async () => {
-        const snap = await queryGet(db.collection('adminAudit').orderBy('createdAt', 'desc').limit(100));
-        // PG ties break by id desc; logId embeds padded ts + hash, so
-        // sort equal createdAt by doc id desc to match.
+        // Explicit __name__ desc secondary order: PG ties break by id
+        // desc, and the limit must cut after that tiebreak, not fetch
+        // an arbitrary 100 of a >100 same-createdAt set.
+        const snap = await queryGet(db.collection('adminAudit')
+          .orderBy('createdAt', 'desc').orderBy(FieldPath.documentId(), 'desc').limit(100));
         return snap.docs
           .map((d) => ({ id: d.id, v: d.data() as Doc }))
           .sort((a, b) => Number(b.v.createdAt ?? 0) - Number(a.v.createdAt ?? 0) || (a.id < b.id ? 1 : -1))

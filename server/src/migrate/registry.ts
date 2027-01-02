@@ -329,12 +329,13 @@ export const MAPPERS: TableMapper[] = [
     target: 'giftCards/{uuid} + giftCardHashes sentinel (no TTL)',
     docPath: (r) => `giftCards/${str(r, 'id')}`,
     sentinels: (r) => [{ path: `giftCardHashes/${str(r, 'code_hash')}`, owner: str(r, 'id') }],
+    notes: 'issuedAt always written (value or explicit null): admin listGiftCards orderBy(issuedAt desc) excludes docs missing the field (wave 8 admin)',
   }),
   M({
     table: 'promo_codes',
     target: 'promoCodes/{CODE} (hot doc, exact cap)',
     docPath: (r) => `promoCodes/${str(r, 'code')}`,
-    notes: 'uses is a lifetime counter: never rebuilt from surviving promo_uses (plan §8.3)',
+    notes: 'uses is a lifetime counter: never rebuilt from surviving promo_uses (plan §8.3); createdAt always written (value or explicit null): admin listPromos orderBy(createdAt desc) excludes docs missing the field (wave 8 admin)',
   }),
   M({
     table: 'promo_uses',
@@ -501,8 +502,14 @@ export const MAPPERS: TableMapper[] = [
     target: 'systemMessages/{day} + systemMessageRequests sentinel',
     docPath: (r) => `systemMessages/${str(r, 'day')}`,
     sentinels: (r) => [{ path: `systemMessageRequests/${str(r, 'request_id')}`, owner: str(r, 'day') }],
+    notes: 'createdAt always written (value or explicit null): admin listSystemMessages orderBy(createdAt desc) excludes docs missing the field (wave 8 admin)',
   }),
-  M({ table: 'admin_audit', target: 'adminAudit/{ts_id}', docPath: (r) => `adminAudit/${logId(r)}` }),
+  M({
+    table: 'admin_audit',
+    target: 'adminAudit/{ts_id}',
+    docPath: (r) => `adminAudit/${logId(r)}`,
+    notes: 'createdAt always written (value or explicit null): admin listAudit orderBy(createdAt desc, __name__ desc) excludes docs missing the field (wave 8 admin)',
+  }),
 ];
 
 export const MAPPER_BY_TABLE = new Map(MAPPERS.map((m) => [m.table, m]));

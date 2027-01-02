@@ -1526,7 +1526,6 @@ export interface AdminUserDetail {
   purchases: AdminPurchaseRow[];
 }
 
-
 /** Admin console counts (GET /api/stats), numbers mapped from PG. */
 export interface AdminStats {
   users: number; beaches: number; built: number; hidden: number;

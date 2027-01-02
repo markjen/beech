@@ -1958,6 +1958,21 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
     expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'live' })).toBeNull();
   });
 
+  it('admin startSession composes in an ambient transact (prune reads before the set)', async () => {
+    const { fake, store } = seededAdmin();
+    fake.docs.set('adminSessions/stale', {
+      email: 'a@test', createdAt: ctx.now - 2000, expiresAt: ctx.now - 1,
+    });
+    // The fake enforces reads-before-writes: set-then-prune-query in
+    // the ambient tx would throw here, as real Firestore does.
+    await store.transact(async (uow) => {
+      await uow.admin.startSession(ctx, { tokenHash: 'ambient', email: 'a@test', createdAt: ctx.now, expiresAt: ctx.now + 1000 });
+    });
+    expect(fake.docs.has('adminSessions/stale')).toBe(false);
+    expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'ambient' }))
+      .toEqual({ email: 'a@test', expires_at: String(ctx.now + 1000) });
+  });
+
   it('promo/gift-card admin with 23505 duplicate parity', async () => {
     const { fake, store } = seededAdmin();
     await store.admin.createPromo(ctx, { code: 'W8PROMO', kind: 'bucks', value: 5, appliesTo: null, maxUses: null, expiresAt: null });
@@ -1988,6 +2003,7 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
     // Home beach whose id is the owner id (legacy shape): the owner's
     // neighbor_code follows the rotation.
     fake.docs.set('beaches/u1', { ...fake.docs.get('beaches/b1'), code: 'W8BCH1' });
+    fake.docs.set('beachCodes/W8BCH1', { beachId: 'u1' });
     await store.admin.setBeachCode(ctx, { beachId: 'u1', code: 'W8BCH2', home: true, ownerId: 'u1' });
     expect(fake.docs.get('beaches/u1')?.code).toBe('W8BCH2');
     expect(fake.docs.has('beachCodes/W8BCH1')).toBe(false);
@@ -1995,6 +2011,20 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
     expect(fake.docs.get('users/u1')?.neighborCode).toBe('W8BCH2');
     expect(fake.docs.has('neighborCodes/W8BCH1')).toBe(false);
     expect((await store.admin.beachSand(ctx, { beachId: 'b1' }))?.sand).toBeTruthy();
+  });
+
+  it('setBeachCode leaves old sentinels that no longer point at this beach/owner', async () => {
+    const { fake, store } = seededAdmin();
+    fake.docs.set('beaches/u1', { ...fake.docs.get('beaches/b1'), code: 'W8BCH1' });
+    // Drifted/reclaimed: the old code's sentinels now resolve elsewhere.
+    fake.docs.set('beachCodes/W8BCH1', { beachId: 'someone-else' });
+    fake.docs.set('neighborCodes/W8BCH1', { userId: 'someone-else' });
+    await store.admin.setBeachCode(ctx, { beachId: 'u1', code: 'W8BCH2', home: true, ownerId: 'u1' });
+    expect(fake.docs.get('beaches/u1')?.code).toBe('W8BCH2');
+    expect(fake.docs.get('beachCodes/W8BCH1')).toEqual({ beachId: 'someone-else' });
+    expect(fake.docs.get('neighborCodes/W8BCH1')).toEqual({ userId: 'someone-else' });
+    expect(fake.docs.get('beachCodes/W8BCH2')).toEqual({ beachId: 'u1' });
+    expect(fake.docs.get('neighborCodes/W8BCH2')).toEqual({ userId: 'u1' });
   });
 
   it('adjustLedger/forgiveDebt exact balances + audit; lists', async () => {
@@ -2017,5 +2047,20 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
       day: '2023-11-14', text: 'w8 hello', createdBy: 'a@test', createdAt: ctx.now, legacyId: 7,
     });
     expect((await store.admin.listSystemMessages(ctx))[0]).toMatchObject({ id: '7', text: 'w8 hello' });
+  });
+
+  it('listAudit limit cuts after the id-desc tiebreak (>100 same createdAt)', async () => {
+    const { fake, store } = seededAdmin();
+    for (let i = 0; i < 105; i += 1) {
+      const id = `a${String(i).padStart(3, '0')}`;
+      fake.docs.set(`adminAudit/${id}`, {
+        actor: 'a@test', action: 'w8.tie', targetType: 'user', targetId: id,
+        detail: {}, createdAt: ctx.now,
+      });
+    }
+    const audit = await store.admin.listAudit(ctx);
+    expect(audit).toHaveLength(100);
+    expect(audit[0].target_id).toBe('a104');
+    expect(audit.at(-1)?.target_id).toBe('a005');
   });
 });

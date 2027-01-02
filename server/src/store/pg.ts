@@ -19,13 +19,14 @@
 // section+pier counts, inventory/tradeBag/ownedCounts/itemsElsewhere/
 // placedShort — pgSave.ts), wave 5 merch + admin (order queue
 // claim/complete/fail + tick sweep — pgMerch.ts; user search/detail,
-// audit, note suspension — pgAdmin.ts), wave 8 admin remainder + money.ledger (pgAdmin.ts), wave 6 gameplay (pets
-// aggregate — pgPets.ts; readModels.leaderboard — pgBeaches.ts), and
+// audit, note suspension — pgAdmin.ts), wave 6 gameplay (pets
+// aggregate — pgPets.ts; readModels.leaderboard — pgBeaches.ts),
 // wave 7 push + live + shore (subscribe/unsubscribe, notify prefs,
 // claim/recheck/complete, tick candidates — pgPush.ts; live-sim
 // catch-up/here/viewed/status, shore lists/search/counts/images/
 // random/sitemap, copy provenance, share meta, unique finders —
-// pgShore.ts), whose call sites are migrated.
+// pgShore.ts), and wave 8 admin remainder + money.ledger
+// (pgAdmin.ts), whose call sites are migrated.
 // Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS
 // is the tracked list later waves shrink.
 
