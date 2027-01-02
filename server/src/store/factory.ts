@@ -1,12 +1,15 @@
 // BeechStore construction from env (plan §12 Stage 1, #330).
 //
-// DATA_BACKEND unset/postgres: the Postgres store over the caller's Db —
-// the production path, unchanged. DATA_BACKEND=firestore: the Firestore
-// exemplar store (beaches.byCode, money.balance, money.credit only; the
-// rest throw NotImplementedError) over the explicitly named database.
-// The Firestore module is lazy-imported so a Postgres boot never loads
-// the Firestore/gRPC stack. No production call site consumes the store
-// yet; this is the wiring the Stage 1 proof and later extraction use.
+// DATA_BACKEND unset/postgres: the Postgres store over the caller's Db.
+// DATA_BACKEND=firestore: the Firestore store (beaches.byCode/byId,
+// money.balance/credit implemented; accounts.sessionUser and
+// readModels.voteCounts Postgres-only so far; the rest throw
+// NotImplementedError) over the explicitly named database. The Firestore
+// module is lazy-imported so a Postgres boot never loads the
+// Firestore/gRPC stack. Production call sites pin Postgres until
+// cutover — they construct createPgStore directly (app.ts, shoreSite.ts)
+// and do not consume this factory yet; this is the wiring the Stage 1
+// proof, tests, and the eventual cutover use.
 
 import type { Db } from '../db.js';
 import { assertBackendImplemented } from './backend.js';

@@ -108,7 +108,10 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         return beachRow(doc.id, doc.data() as Record<string, unknown>, code);
       },
       // Point read of beaches/{beachId}; same projection as byCode.
+      // Empty/slash ids read as null, matching PG's no-row result —
+      // Firestore doc() would throw on '' and treat 'a/b' as a path.
       byId: async (_ctx, { beachId }) => {
+        if (!beachId || beachId.includes('/')) return null;
         const doc = await get(db.collection('beaches').doc(beachId));
         if (!doc.exists) return null;
         return beachRow(doc.id, doc.data() as Record<string, unknown>);

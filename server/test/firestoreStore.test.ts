@@ -232,6 +232,10 @@ describe('Firestore BeechStore exemplars', () => {
     const viaCode = await store.beaches.byCode(ctx, { code: 'K7F2QX' });
     expect(await store.beaches.byId(ctx, { beachId: 'b1' })).toEqual(viaCode);
     expect(await store.beaches.byId(ctx, { beachId: 'missing' })).toBeNull();
+    // Empty/slash ids: null like PG's no-row result, never a doc() throw
+    // or a path traversal into a subcollection.
+    expect(await store.beaches.byId(ctx, { beachId: '' })).toBeNull();
+    expect(await store.beaches.byId(ctx, { beachId: 'b1/extra' })).toBeNull();
   });
 
   it('every tracked command throws NotImplementedError on Firestore too', async () => {

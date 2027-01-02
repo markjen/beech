@@ -68,6 +68,17 @@ describe('BeechStore exemplars (Postgres)', () => {
       id: user, name: 'Store Tester', expiresAt: expires,
     });
     expect(await store.accounts.sessionUser(ctx, { tokenHash: 'no-such-hash' })).toBeNull();
+    // Expired row: the command still returns it — expiry is the caller's
+    // call against its clock (requireUser rejects expiresAt < now), so
+    // the command must not filter it out or the caller can't tell an
+    // expired session from an unknown token.
+    const expiredAt = ctx.now - 1;
+    await db.query('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)', [
+      'hash-expired', user, ctx.now - 86_400_000, expiredAt,
+    ]);
+    const expired = await store.accounts.sessionUser(ctx, { tokenHash: 'hash-expired' });
+    expect(expired).toEqual({ id: user, name: 'Store Tester', expiresAt: expiredAt });
+    expect(expired!.expiresAt < ctx.now).toBe(true); // caller decides: reject
   });
 
   it('readModels.voteCounts aggregates item_votes exactly as itemCatalog did', async () => {
