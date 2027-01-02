@@ -1377,7 +1377,10 @@ const MIGRATIONS: string[] = [
   // payload under the same id is a conflict. The truncated basket label
   // in credit_shop_orders.product_id is not the binding. Firestore shape:
   // users/{id}/receipts/{sha256(requestId)} (already the money.credit
-  // receipt shape).
+  // receipt shape). Retention: indefinite, like credit_shop_orders —
+  // pruning a receipt reopens its replay window, so any future prune
+  // needs a horizon past every client's retry lifetime (docs/
+  // BEECH_BUCKS.md), not a size-based sweep.
   `
   CREATE TABLE command_receipts (
     user_id UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,

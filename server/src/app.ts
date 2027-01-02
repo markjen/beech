@@ -4724,6 +4724,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
           { from: me, to: them!.owner_id, toBeach: them!.id, item, perHourLimit: GIFT_PER_HOUR },
         );
         if (gift.status === 'rate-limited') fail(429, 'slow down: 20 gifts an hour is the limit');
+        // 'blocked' is deliberately masked as not-owned here (unlike
+        // /gifts' 403): a visit must not reveal that the beach owner
+        // blocked the visitor.
         if (gift.status !== 'sent') return fail(409, "you don't have one of those to give");
         giftRow = gift.inboxId;
       }

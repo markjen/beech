@@ -117,6 +117,68 @@ export async function pgClawBack(
   );
 }
 
+// Store-command forms of credit/clawBack: bind ctx.requestId through
+// command_receipts exactly as the Firestore forms bind their receipt
+// doc (same op, same digest shape, so a migrated receipt replays
+// identically after cutover) — replay returns the stored delta /
+// no-ops, a different payload under the same id is a conflict, and a
+// missing user writes nothing, receipt included, so a later real
+// credit/clawBack with the same requestId is not suppressed. Without a
+// requestId these are the verbatim statements above (bucksDb's
+// refund paths call those directly; no caller sends a requestId yet).
+// Lock order: user row first, then the receipt — as gift/trade/buy.
+
+export async function pgMoneyCredit(
+  db: Db, ctx: CommandContext, a: { userId: string; cents: number; kind: string; ref: string },
+): Promise<number> {
+  if (a.cents <= 0) return 0;
+  if (!Number.isInteger(a.cents)) {
+    throw new StoreError('conflict', `money.credit cents must be integer cents, got ${a.cents}`);
+  }
+  if (!ctx.requestId) return pgCredit(db, a.userId, a.cents, a.kind, a.ref, ctx.now);
+  const requestId = ctx.requestId;
+  return db.withTransaction(async (tx) => {
+    const [user] = await tx.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [a.userId], 'money.credit');
+    if (!user) return 0;
+    const digest = sha256(JSON.stringify({
+      op: 'money.credit', actorId: ctx.actorId ?? null, userId: a.userId, cents: a.cents, kind: a.kind, ref: a.ref,
+    }));
+    const receipt = await claimReceipt(tx, a.userId, requestId, 'money.credit', digest, ctx.now);
+    if (receipt.state === 'conflict') {
+      throw new StoreError('conflict', 'money.credit requestId replayed with a different payload');
+    }
+    if (receipt.state === 'replay') return Number(receipt.result.delta ?? 0);
+    const delta = await pgCredit(tx, a.userId, a.cents, a.kind, a.ref, ctx.now);
+    await completeReceipt(tx, a.userId, requestId, { delta });
+    return delta;
+  });
+}
+
+export async function pgMoneyClawBack(
+  db: Db, ctx: CommandContext, a: { userId: string; cents: number; kind: string; ref: string },
+): Promise<void> {
+  if (a.cents <= 0) return;
+  if (!Number.isInteger(a.cents)) {
+    throw new StoreError('conflict', `money.clawBack cents must be integer cents, got ${a.cents}`);
+  }
+  if (!ctx.requestId) return pgClawBack(db, a.userId, a.cents, a.kind, a.ref, ctx.now);
+  const requestId = ctx.requestId;
+  await db.withTransaction(async (tx) => {
+    const [user] = await tx.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [a.userId], 'money.clawBack');
+    if (!user) return;
+    const digest = sha256(JSON.stringify({
+      op: 'money.clawBack', actorId: ctx.actorId ?? null, userId: a.userId, cents: a.cents, kind: a.kind, ref: a.ref,
+    }));
+    const receipt = await claimReceipt(tx, a.userId, requestId, 'money.clawBack', digest, ctx.now);
+    if (receipt.state === 'conflict') {
+      throw new StoreError('conflict', 'money.clawBack requestId replayed with a different payload');
+    }
+    if (receipt.state === 'replay') return;
+    await pgClawBack(tx, a.userId, a.cents, a.kind, a.ref, ctx.now);
+    await completeReceipt(tx, a.userId, requestId, {});
+  });
+}
+
 // --------------------------------------------------------------- royalties
 // Verbatim from creatorCredit.ts (award/reverse/lock + per-unit rounding).
 

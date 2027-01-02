@@ -477,6 +477,32 @@ describe('BeechStore wave 3 economy/money (Postgres)', () => {
     expect(await store.money.balance(ctx, { userId: user })).toEqual({ creditCents: 0, debtCents: 150 });
   });
 
+  it('money.credit/clawBack bind ctx.requestId on PG as on Firestore: replay, conflict, missing user', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const c = { ...ctx, requestId: randomUUID(), actorId: user };
+    expect(await store.money.credit(c, { userId: user, cents: 200, kind: 'pack', ref: 'bind' })).toBe(200);
+    // Replay returns the stored delta, applies nothing twice.
+    expect(await store.money.credit(c, { userId: user, cents: 200, kind: 'pack', ref: 'bind' })).toBe(200);
+    expect(await store.money.balance(ctx, { userId: user })).toEqual({ creditCents: 200, debtCents: 0 });
+    // Same id, different payload (or different op): conflict.
+    await expect(store.money.credit(c, { userId: user, cents: 300, kind: 'pack', ref: 'bind' }))
+      .rejects.toThrow(/different payload/);
+    await expect(store.money.clawBack(c, { userId: user, cents: 200, kind: 'pack', ref: 'bind' }))
+      .rejects.toThrow(/different payload/);
+    const c2 = { ...ctx, requestId: randomUUID(), actorId: user };
+    await store.money.clawBack(c2, { userId: user, cents: 250, kind: 'pack_refund', ref: 'bind' });
+    await store.money.clawBack(c2, { userId: user, cents: 250, kind: 'pack_refund', ref: 'bind' });
+    expect(await store.money.balance(ctx, { userId: user })).toEqual({ creditCents: 0, debtCents: 50 });
+    // Missing user writes no receipt, so the id stays usable.
+    const ghost = randomUUID();
+    const c3 = { ...ctx, requestId: randomUUID(), actorId: ghost };
+    expect(await store.money.credit(c3, { userId: ghost, cents: 100, kind: 'pack', ref: 'bind' })).toBe(0);
+    await store.money.clawBack(c3, { userId: ghost, cents: 100, kind: 'pack_refund', ref: 'bind' });
+    const receipts = await db.query('SELECT 1 FROM command_receipts WHERE user_id = $1', [ghost]);
+    expect(receipts).toEqual([]);
+  });
+
   it('economy.giftItem moves one unit + log + inbox; requestId replay/conflict', async () => {
     const store = createPgStore(db);
     const from = await seedUser();

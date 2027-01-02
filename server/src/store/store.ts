@@ -144,9 +144,11 @@ export interface Economy {
       pre-merged by item (<=20 lines, <=50 units each, caller-validated).
       ctx.requestId accepted + bound as giftItem (trade-in clients don't
       send one yet). Write-set bound: per line, <=2 writes per inventory
-      lot touched (lot decrement + trade record) + <=1 royalty reversal
-      per lot + <=2 credit/ledger; with lots consolidated (migration 56)
-      lots touched <= lines x distinct (unit value, royalty ref) groups,
+      lot touched (lot decrement + trade record) + <=4 writes per royalty
+      reversal (royalty row + creator user + ledger + submission
+      counters; <=1 reversal per lot) + <=2 credit/ledger; with lots
+      consolidated (migration 56) lots touched <= lines x distinct
+      (unit value, royalty ref) groups,
       hard-capped by 1,000 units worst case (plan §3.4) + <=1 receipt. */
   tradeIn(ctx: CommandContext, a: { userId: UserId; lines: TradeInLine[] }): Promise<TradeInResult>;
   guideStep(ctx: CommandContext, a: { userId: UserId; step: string }): Promise<{ isNew: boolean; gift: string | null }>;
@@ -172,12 +174,21 @@ export interface Money {
   ledger(ctx: CommandContext, a: { userId: UserId; page: Page }): Promise<PageResult<Dto>>;
   /** Credit exemplar (pg.ts): debt-first credit + ledger, one statement.
       Returns cents actually credited (the rest recovered debt).
-      Write-set bound: ≤2 writes (user row + ≤1 ledger entry); reads 1 user
-      (locked). Missing user credits 0 and writes nothing — deliberate
-      contract, same as bucksDb.creditBalance today. */
+      ctx.requestId, when present, is bound to actor + operation +
+      payload digest with the delta stored as a receipt on BOTH
+      backends (command_receipts / receipts doc, same digest shape):
+      replay returns the stored delta, a different payload under the
+      same id conflicts. No caller sends one yet.
+      Write-set bound: ≤2 writes (user row + ≤1 ledger entry) + ≤1
+      receipt; reads 1 user (locked). Missing user credits 0 and writes
+      nothing, receipt included — deliberate contract, same as
+      bucksDb.creditBalance today. */
   credit(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<number>;
   /** Bucks back out: take what's there, remainder becomes debt, ledger
-      the taken part — one statement. Write-set bound: <=2 writes. */
+      the taken part — one statement. ctx.requestId binds as credit's
+      (replay no-ops, payload mismatch conflicts, missing user writes
+      nothing incl. receipt). Write-set bound: <=2 writes (user row +
+      <=1 ledger entry) + <=1 receipt. */
   clawBack(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<void>;
   settleStorePurchase(ctx: CommandContext, a: { userId: UserId; store: string; transactionId: string; productId: string; promoCode?: string }): Promise<'granted' | 'already' | 'refunded'>;
   settleWebOrder(ctx: CommandContext, a: { orderId: string; provider: 'xsolla' | 'stripe' }): Promise<'granted' | 'already' | 'refunded'>;
@@ -195,9 +206,9 @@ export interface Money {
       and bound to actor + operation + full payload digest — the truncated
       basket label in `ref` is not the binding (plan §3.1). Write-set
       bound: <=3 (user debit, ledger, order) + <=1 lot per grant row
-      (<=20 lines' distinct item/value/ref groups) + <=3 per royalty
-      (royalty row, creator credit/ledger, submission counters; royalties
-      <= distinct creator offers in the basket) + 1 receipt. */
+      (<=20 lines' distinct item/value/ref groups) + <=4 per royalty
+      (royalty row, creator user, creator ledger, submission counters;
+      royalties <= distinct creator offers in the basket) + 1 receipt. */
   claimCreditPurchase(ctx: CommandContext, a: {
     userId: UserId; ref: string; paidCents: number; freeOnly: boolean; payload: unknown;
     grant: CreditPurchaseGrant[]; royalties: CreditPurchaseRoyalty[];

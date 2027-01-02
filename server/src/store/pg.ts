@@ -21,7 +21,7 @@ import { lockPush } from '../push.js';
 import { BEACH, NODE, normalizeCode, type NodeRow } from '../shore.js';
 import { stubArea } from './stubs.js';
 import {
-  pgClaimCreditPurchase, pgClawBack, pgCredit, pgCreditPurchaseReceipt, pgGiftItem, pgTradeIn,
+  pgClaimCreditPurchase, pgCreditPurchaseReceipt, pgGiftItem, pgMoneyClawBack, pgMoneyCredit, pgTradeIn,
 } from './pgEconomy.js';
 export { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, NOT_IMPLEMENTED_COMMANDS } from './stubs.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
@@ -186,10 +186,12 @@ export function createPgStore(db: Db): BeechStore {
           debtCents: Number(rows[0]?.creator_credit_debt_cents ?? 0),
         };
       },
-      // Verbatim SQL in pgEconomy.pgCredit (bucksDb.creditBalance now
-      // delegates there too, so there is one copy).
-      credit: (ctx, { userId, cents, kind, ref }) => pgCredit(db, userId, cents, kind, ref, ctx.now),
-      clawBack: (ctx, { userId, cents, kind, ref }) => pgClawBack(db, userId, cents, kind, ref, ctx.now),
+      // Verbatim SQL in pgEconomy.pgCredit/pgClawBack (bucksDb now
+      // delegates there too, so there is one copy); the pgMoney* forms
+      // additionally bind ctx.requestId through command_receipts,
+      // matching the Firestore receipt contract.
+      credit: (ctx, a) => pgMoneyCredit(db, ctx, a),
+      clawBack: (ctx, a) => pgMoneyClawBack(db, ctx, a),
       creditPurchaseReceipt: (ctx, a) => pgCreditPurchaseReceipt(db, ctx, a),
       claimCreditPurchase: (ctx, a) => pgClaimCreditPurchase(db, ctx, a),
     } as BeechStore['money'],
