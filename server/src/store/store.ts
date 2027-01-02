@@ -698,8 +698,9 @@ export interface Beaches {
       side). 0 writes; Firestore queries neighborRequests by
       fromBeach / toBeach (index neighborRequests(toBeach,
       createdAt desc)) + beach point-gets, dangling beaches dropped
-      (PG JOIN parity). Request docs must carry numeric createdAt
-      or the incoming orderBy drops them (firestoreFinal.ts
+      and incoming paged past them to 50 valid rows (PG
+      JOIN-then-LIMIT parity). Request docs must carry numeric
+      createdAt or the incoming orderBy drops them (firestoreFinal.ts
       header). */
   neighborRequests(ctx: CommandContext, a: { beachId: BeachId }): Promise<{
     outgoing: (NodeRow & { side: Side })[];

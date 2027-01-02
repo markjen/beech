@@ -74,6 +74,7 @@ export interface FirestoreFinalDeps {
   lotsOf: (userId: string, tx?: Transaction) => Promise<Lot[]>;
   pierCountsOf: (lots: Lot[], beaches: { id: string; data: Doc }[], now: number) =>
     { owned: number; placed: number };
+  stripUndefined: (v: unknown) => unknown;
 }
 
 const opposite = (s: Side): Side => (s === 'left' ? 'right' : 'left');
@@ -90,6 +91,7 @@ export function firestoreFinal(db: Firestore, deps: FirestoreFinalDeps): {
   const {
     runTx, get, queryGet, userRef, beachRef, validId, sha256, beachRow,
     planInboxWrite, blockedSet, inboxCol, ownerBeachesTx, lotsOf, pierCountsOf,
+    stripUndefined,
   } = deps;
   const requestsCol = () => db.collection('neighborRequests');
   const requestRef = (fromBeach: string, side: Side) => requestsCol().doc(`${fromBeach}_${side}`);
@@ -159,10 +161,6 @@ export function firestoreFinal(db: Firestore, deps: FirestoreFinalDeps): {
       },
       neighborRequests: async (_ctx, { beachId }) => {
         if (!validId(beachId)) return { outgoing: [], incoming: [] };
-        const [outSnap, inSnap] = await Promise.all([
-          queryGet(requestsCol().where('fromBeach', '==', beachId)),
-          queryGet(requestsCol().where('toBeach', '==', beachId).orderBy('createdAt', 'desc').limit(50)),
-        ]);
         const rows = async (
           docs: { id: string; data: () => unknown }[], other: 'toBeach' | 'fromBeach',
         ): Promise<(NodeRow & { side: Side })[]> => {
@@ -180,9 +178,31 @@ export function firestoreFinal(db: Firestore, deps: FirestoreFinalDeps): {
             return b ? [{ ...beachRow(id, b), side: r.side as Side }] : [];
           });
         };
+        // Incoming caps at 50 valid rows: PG JOINs, then LIMITs, so
+        // page past dangling-beach requests until 50 survive the
+        // drop (or the requests run out) instead of limiting first.
+        const incoming = async (): Promise<(NodeRow & { side: Side })[]> => {
+          const out: (NodeRow & { side: Side })[] = [];
+          let q = requestsCol().where('toBeach', '==', beachId)
+            .orderBy('createdAt', 'desc').limit(50);
+          for (;;) {
+            const snap = await queryGet(q);
+            if (!snap.docs.length) break;
+            out.push(...await rows(snap.docs, 'fromBeach'));
+            if (out.length >= 50 || snap.docs.length < 50) break;
+            const last = snap.docs[snap.docs.length - 1] as unknown as { id: string };
+            q = requestsCol().where('toBeach', '==', beachId)
+              .orderBy('createdAt', 'desc').startAfter(last as never).limit(50);
+          }
+          return out.slice(0, 50);
+        };
+        const [outSnap, incomingRows] = await Promise.all([
+          queryGet(requestsCol().where('fromBeach', '==', beachId)),
+          incoming(),
+        ]);
         return {
           outgoing: await rows(outSnap.docs, 'toBeach'),
-          incoming: await rows(inSnap.docs, 'fromBeach'),
+          incoming: incomingRows,
         };
       },
       hasNeighborRequest: async (_ctx, { fromBeach, toBeach, side }) => {
@@ -205,7 +225,10 @@ export function firestoreFinal(db: Firestore, deps: FirestoreFinalDeps): {
             fields: {
               kind: 'neighbor_request', beachId: toBeach, day: null,
               itemId: null, shells: null, noteId: null,
-              payload: { code, side: opposite(side), beach: toBeach },
+              // code may be undefined (asker's beach gone): strip it
+              // as PG's JSON.stringify dropped the key — Firestore
+              // rejects undefined values outright.
+              payload: stripUndefined({ code, side: opposite(side), beach: toBeach }),
             },
             actorId: fromOwnerId, blocked, now: ctx.now,
           });
@@ -242,13 +265,21 @@ export function firestoreFinal(db: Firestore, deps: FirestoreFinalDeps): {
           if (!doc.exists) return; // PG UPDATE no-op; handler resolved it first
           const oldCode = String((doc.data() as Doc).code ?? '');
           const follows = beachId === userId;
-          const [taken, owner] = await tx.getAll(
+          const [taken, owner, neighborTaken] = await tx.getAll(
             db.collection('beachCodes').doc(code),
             userRef(userId),
+            ...(follows ? [db.collection('neighborCodes').doc(code)] : []),
           );
           if (taken.exists && String((taken.data() as Doc).beachId ?? '') !== beachId) {
             throw Object.assign(new Error('beach code already exists'), { code: '23505' });
           }
+          // Another user holding neighborCodes/{code} (no matching
+          // beach code — diverged state) blocks only the follow:
+          // PG's users.neighbor_code unique violation is swallowed
+          // and the beach rotation still lands, so never overwrite
+          // their sentinel; the owner's neighborCode stays put.
+          const followBlocked = !!neighborTaken?.exists
+            && String((neighborTaken.data() as Doc).userId ?? '') !== userId;
           const oldNeighbor = follows && owner.exists
             ? String((owner.data() as Doc).neighborCode ?? '') : '';
           const oldBeachRef = oldCode && oldCode !== code && validId(oldCode)
@@ -266,7 +297,7 @@ export function firestoreFinal(db: Firestore, deps: FirestoreFinalDeps): {
             tx.delete(oldBeachRef);
           }
           tx.set(db.collection('beachCodes').doc(code), { beachId });
-          if (follows && owner.exists) {
+          if (follows && owner.exists && !followBlocked) {
             tx.update(userRef(userId), { neighborCode: code });
             if (oldNeighborRef && oldNeighborSentinel?.exists
               && String((oldNeighborSentinel.data() as Doc).userId ?? '') === userId) {

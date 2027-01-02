@@ -2621,6 +2621,24 @@ describe('BeechStore wave 9b final remainder (Postgres)', () => {
       return out;
     })).rejects.toThrow('short');
     expect(await store.beaches.count(ctx, { userId: copier })).toBe(before);
+    // New-beach strict short: with allowance headroom and no target,
+    // copyBeach creates the beach first, then reports short — the
+    // handler-style throw must roll the just-created beach back.
+    const shortCopier = await seedUser();
+    const shortBefore = await store.beaches.count(ctx, { userId: shortCopier });
+    let shortOut: { status: string } | undefined;
+    await expect(store.transact(async (uow) => {
+      const out = await uow.beaches.copyBeach(ctx, {
+        userId: shortCopier, fromCode: 'Z9CP01', version: 4, targetId: null,
+        mode: 'strict', newBeachId: randomUUID(), newBeachCode: 'Z9CP06',
+        checkpointId: randomUUID(), allowanceNow: ctx.now,
+      });
+      shortOut = out;
+      if (out.status === 'short') throw new Error('short');
+      return out;
+    })).rejects.toThrow('short');
+    expect(shortOut?.status).toBe('short');
+    expect(await store.beaches.count(ctx, { userId: shortCopier })).toBe(shortBefore);
     const droppedCopy = await copy({ version: 4, mode: 'drop-missing', targetId: copiedId });
     expect(droppedCopy.status).toBe('copied');
     if (droppedCopy.status === 'copied') expect(droppedCopy.dropped).toBe(1);

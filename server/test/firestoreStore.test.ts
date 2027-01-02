@@ -2353,6 +2353,34 @@ describe('Firestore wave 9b final remainder', () => {
     expect(inbox[0][1]).toMatchObject({ kind: 'neighbor_request', actorId: U });
     await store.beaches.declineNeighborRequest(fctx, { fromBeach: B1, toBeach: B2 });
     expect(fake.docs.has(`neighborRequests/${B1}_right`)).toBe(false);
+    // code undefined (asker's beach gone): omitted from the inbox
+    // payload, as PG's JSON.stringify dropped it — real Firestore
+    // rejects undefined values.
+    await store.beaches.askNeighbor(fctx, {
+      fromBeach: B1, toBeach: B2, side: 'left',
+      fromOwnerId: U, toOwnerId: V, code: undefined,
+    });
+    const asks = [...fake.docs.entries()]
+      .filter(([k]) => k.startsWith(`users/${V}/inbox/`))
+      .map(([, v]) => v.payload as Record<string, unknown>);
+    expect(asks).toHaveLength(2);
+    expect(asks.some((p) => !('code' in p))).toBe(true);
+    // Incoming caps at 50 valid rows (PG JOIN-then-LIMIT): the
+    // newest request is dangling, so paging past it still yields
+    // all 50 valid requests behind it.
+    fake.docs.delete(`neighborRequests/${B1}_left`);
+    fake.docs.set('neighborRequests/gone_right', {
+      fromBeach: 'gone', toBeach: B2, side: 'right', createdAt: fctx.now + 1000,
+    });
+    for (let i = 0; i < 50; i++) {
+      fake.docs.set(`beaches/req${i}`, { owner_id: U, code: `REQ${i}` });
+      fake.docs.set(`neighborRequests/req${i}_right`, {
+        fromBeach: `req${i}`, toBeach: B2, side: 'right', createdAt: fctx.now - i,
+      });
+    }
+    const paged = await store.beaches.neighborRequests(fctx, { beachId: B2 });
+    expect(paged.incoming.map((r) => r.id))
+      .toEqual(Array.from({ length: 50 }, (_, i) => `req${i}`));
   });
 
   it('rotateCode sentinel swap + neighbor follow; pier land/lift; copySource', async () => {
@@ -2372,6 +2400,17 @@ describe('Firestore wave 9b final remainder', () => {
     await store.beaches.rotateCode(fctx, { beachId: U, userId: U, code: 'FFFF66' });
     expect(fake.docs.get(`users/${U}`)?.neighborCode).toBe('FFFF66');
     expect(fake.docs.has('neighborCodes/AAAA11')).toBe(false);
+    expect(fake.docs.get('neighborCodes/FFFF66')).toEqual({ userId: U });
+    // Diverged state: V holds neighborCodes/GGGG77 with no matching
+    // beach code. The beach rotation lands (PG swallows the
+    // neighbor_code unique failure) but V's sentinel is not
+    // overwritten and U's neighborCode/old sentinel stay put.
+    fake.docs.set('neighborCodes/GGGG77', { userId: V });
+    await store.beaches.rotateCode(fctx, { beachId: U, userId: U, code: 'GGGG77' });
+    expect(fake.docs.get(`beaches/${U}`)?.code).toBe('GGGG77');
+    expect(fake.docs.get('beachCodes/GGGG77')).toEqual({ beachId: U });
+    expect(fake.docs.get('neighborCodes/GGGG77')).toEqual({ userId: V });
+    expect(fake.docs.get(`users/${U}`)?.neighborCode).toBe('FFFF66');
     expect(fake.docs.get('neighborCodes/FFFF66')).toEqual({ userId: U });
 
     // pier: own neighbors both sides, grant then land/lift

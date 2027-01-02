@@ -807,6 +807,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
   const final = firestoreFinal(db, {
     runTx, get, queryGet, userRef, beachRef, validId, sha256, beachRow,
     planInboxWrite, blockedSet, inboxCol, ownerBeachesTx, lotsOf, pierCountsOf,
+    stripUndefined,
   });
 
   const store: BeechStore = {
