@@ -30,15 +30,27 @@ afterAll(async () => { await db.close(); });
 
 describe('shadow coverage inventory', () => {
   it('classifies every declared command exactly once: 5 participating / 122 read-only / 135 gap', () => {
-    const areaOf: Record<string, string> = {
-      Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
-      MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog',
-      ReadModels: 'readModels', AdminQueries: 'admin',
-    };
     const src = readFileSync(new URL('../src/store/store.ts', import.meta.url), 'utf8');
+    const blockOf = (iface: string) =>
+      src.match(new RegExp(`export interface ${iface}(?: extends \\w+)? \\{([\\s\\S]*?)\\n\\}`))?.[1] ?? '';
+    // Areas are derived from the UnitOfWork/BeechStore fields, so a
+    // command added under a brand-new area enters `declared` (and
+    // fails until classified) instead of slipping past a hardcoded map.
+    const areaOf = new Map<string, string>(); // interface -> area
+    for (const iface of ['UnitOfWork', 'BeechStore']) {
+      for (const m of blockOf(iface).matchAll(/^ {2}(\w+): (\w+);/gm)) areaOf.set(m[2], m[1]);
+    }
+    expect(areaOf.size).toBe(10);
     const declared: string[] = [];
-    for (const [iface, area] of Object.entries(areaOf)) {
-      const block = src.match(new RegExp(`export interface ${iface} \\{([\\s\\S]*?)\\n\\}`))?.[1] ?? '';
+    for (const [iface, area] of areaOf) {
+      const block = blockOf(iface);
+      expect(block, iface).not.toBe('');
+      // Every member line must parse as a command method; a formatting
+      // variant (generics, optional, spacing) fails here rather than
+      // silently dropping the command from the inventory.
+      for (const line of block.split('\n')) {
+        if (/^ {2}[A-Za-z]/.test(line)) expect(line, `${iface}: ${line}`).toMatch(/^ {2}\w+\(/);
+      }
       for (const m of block.matchAll(/^ {2}(\w+)\(/gm)) declared.push(`${area}.${m[1]}`);
     }
     expect(declared.length).toBe(262);
@@ -91,6 +103,15 @@ describe('shadow coverage inventory', () => {
     expect(out.effects).toEqual([{ type: 'gift', from: 'a', to: 'b', item: 'starfish' }]);
     await expect(dispatchShadowCommand(stub, { ...row, command: 'money.credit' }))
       .rejects.toBeInstanceOf(ShadowDispatchGapError);
+    // Replayed gift/trade attempts mutated nothing: no effect, so
+    // §7.4 outcome counts never double-count the original.
+    expect(shadowEffectsOf('economy.giftItem', row.args,
+      { status: 'sent', replayed: true })).toEqual([]);
+    expect(shadowEffectsOf('economy.tradeIn', { userId: 'a' },
+      { status: 'traded', replayed: true, lines: [] })).toEqual([]);
+    expect(shadowEffectsOf('economy.tradeIn', { userId: 'a' },
+      { status: 'traded', replayed: false, lines: [{ item: 'starfish' }] }))
+      .toEqual([{ type: 'trade-in', userId: 'a', lines: [{ item: 'starfish' }] }]);
   });
 });
 
@@ -131,8 +152,9 @@ describe('shadow journaling through serving routes', () => {
     expect((await req('/gifts', json('POST', { code: bCode, item: 'starfish' }), a.token)).status).toBe(200);
     expect((await req(`/favorites/${bCode}`, { method: 'PUT' }, a.token)).status).toBe(200);
     expect((await req('/bag/trade-in', json('POST', { item: 'starfish', quantity: 1 }), a.token)).status).toBe(200);
+    const buyRequestId = randomUUID();
     const buy = await req('/store/buy',
-      json('POST', { productId: 'item_hammock', requestId: randomUUID() }), a.token);
+      json('POST', { productId: 'item_hammock', requestId: buyRequestId }), a.token);
     expect(buy.status).toBe(200);
     expect((await req(`/beaches/${bCode}/visit`,
       json('POST', { shells: 4 }), a.token)).status).toBe(200);
@@ -169,10 +191,22 @@ describe('shadow journaling through serving routes', () => {
     expect(buyArgs.paidCents).toBeGreaterThan(0);
     expect(buyRow.ctx.requestId).toBeTruthy();
 
-    // Snapshot pause: participating route answers 503 and writes nothing.
+    // Buy prior-receipt replay answers the first receipt and journals
+    // nothing; a definite no (insufficient, 402) rolls back unjournaled.
+    expect((await req('/store/buy',
+      json('POST', { productId: 'item_hammock', requestId: buyRequestId }), a.token)).status).toBe(200);
+    expect((await req('/store/buy',
+      json('POST', { productId: 'item_hammock', requestId: randomUUID() }), b.token)).status).toBe(402);
+    expect(await readShadowCommands(db, base + 5, 10)).toEqual([]);
+
+    // Snapshot pause: participating routes answer 503 and write nothing
+    // (gift and star exercised; buy replay still answers, no write).
     const boundary = await establishSnapshotBoundary(db);
     expect(boundary).toBe(base + 5);
     expect((await req('/gifts', json('POST', { code: bCode, item: 'starfish' }), a.token)).status).toBe(503);
+    expect((await req(`/favorites/${bCode}`, { method: 'PUT' }, a.token)).status).toBe(503);
+    expect((await req('/store/buy',
+      json('POST', { productId: 'item_hammock', requestId: buyRequestId }), a.token)).status).toBe(200);
     expect(await readShadowCommands(db, boundary, 10)).toEqual([]);
     await resumeShadowWriters(db);
     expect((await req('/gifts', json('POST', { code: bCode, item: 'starfish' }), a.token)).status).toBe(200);

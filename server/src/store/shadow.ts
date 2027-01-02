@@ -214,8 +214,10 @@ export async function shadowStreamState(db: Db): Promise<ShadowStreamState> {
 
 /**
  * Run one participating command on the stream. Dark (enabled=false):
- * plain transaction, no counter lock, no journal — byte-identical to
- * today. Enabled: counter locked first (drain/pause fence), command
+ * plain transaction, no counter lock, no journal — atomicity-identical
+ * to today (the command's own transaction joins it; call sites that
+ * previously ran unwrapped pay one extra BEGIN/COMMIT round trip).
+ * Enabled: counter locked first (drain/pause fence), command
  * runs, seq assigned + journal row inserted in the same transaction.
  * `fn` receives the tx-bound Db; build the PG store over it as usual.
  * Result/effects/postState extractors default to identity/[]/none.

@@ -148,6 +148,10 @@ export function shadowResultOf(command: string, result: unknown): unknown {
 export function shadowEffectsOf(command: string, args: unknown, result: unknown): unknown {
   const a = (args ?? {}) as Record<string, unknown>;
   const r = (result ?? {}) as Record<string, unknown>;
+  // A replayed attempt mutated nothing; emitting the effect again
+  // would double-count it in §7.4 outcome accounting (buy 'already'
+  // likewise emits [] via its status check below).
+  if (r.replayed === true) return [];
   switch (command) {
     case 'economy.giftItem':
       return r.status === 'sent' ? [{ type: 'gift', from: a.from, to: a.to, item: a.item }] : [];
