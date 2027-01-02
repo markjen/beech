@@ -49,6 +49,11 @@
 // saveSections/takeLease/giveUpLease/leaseState/sectionCounts/pierCounts
 // and economy.inventory/tradeBag/ownedCounts/itemsElsewhere/placedShort on both
 // backends. The rest throw
+// (catalog) adds comments/submissions/offers/price-history below; wave 5
+// (merch + admin) adds the merch order queue (claim/complete/fail + tick
+// sweep) and bounded admin reads/actions (user search/detail incl.
+// ledger, audit append, note suspension toggle — privacy-authoritative,
+// PG-served until cutover). The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -609,14 +614,130 @@ export interface Money {
   issueGiftCard(ctx: CommandContext, a: { id: string; codeHash: string; amountCents: number; expiresAt: number | null; note: string }): Promise<'issued' | 'hash-collision'>;
 }
 
+export type MerchStatus = 'open' | 'expired' | 'paid' | 'sending' | 'sent' | 'shipped' | 'canceled' | 'refunded';
+
+/** Merch order row, snake_case mirroring Postgres (and the JSON the order
+    page builds from it) so extraction changes no wire shape; the
+    Firestore merchOrders/{id} doc is camelCase and maps here. `claim`
+    is the send lease token: claimForSend stamps it, markSent must
+    present it, recoverStaleClaims clears it once stale (plan §5.3
+    claim-lease shape; specs/tla/MerchOrders.tla). */
+export interface MerchOrderRow {
+  id: string;
+  status: MerchStatus;
+  stripe_session: string;
+  payment_intent: string | null;
+  subtotal_cents: number;
+  shipping_cents: number;
+  total_cents: number | null;
+  email: string | null;
+  recipient: Record<string, unknown> | null;
+  claim: string | null;
+  tracking: { carrier?: string | null; number?: string | null; url?: string | null } | null;
+  created_at: string;
+}
+
+export interface MerchLineRow {
+  id: string;
+  product: string;
+  label: string;
+  choice: Record<string, unknown>;
+  parts: Record<string, Record<string, unknown>> | null;
+  quantity: number;
+  unit_cents: number;
+  beach_name: string | null;
+  print_key: string | null;
+}
+
+/** One priced checkout line (caller priced it from merchCatalog). A
+    beachId line snapshots that beach's sand as the print design inside
+    createOrder, only while the shopper still owns it. printKey is
+    caller-minted (purity contract). */
+export interface MerchCheckoutLine {
+  product: string;
+  label: string;
+  choice: Record<string, unknown>;
+  parts: Record<string, Record<string, unknown>> | null;
+  quantity: number;
+  unitCents: number;
+  beachId: BeachId | null;
+  printKey: string | null;
+}
+
+export interface MerchOwnBeach {
+  id: BeachId;
+  name: string;
+  code: string;
+  location: string | null;
+  sand: unknown;
+  pier: boolean;
+  sections: string | null;
+  updated_at: string | null;
+}
+
 export interface MerchStore {
-  createOrder(ctx: CommandContext, a: { id: string; userId: UserId | null; stripeSession: string; lines: Dto[]; subtotalCents: number; shippingCents: number; email: string | null }): Promise<'created' | 'beach-not-yours'>;
-  markPaid(ctx: CommandContext, a: { orderId: string; stripeSession: string; paymentIntent: string | null; totalCents: number | null; taxCents: number | null; recipient: Dto | null }): Promise<WithEffects<boolean>>;
-  claimForSend(ctx: CommandContext, a: { orderId: string; claimToken: string }): Promise<Dto | null>;
-  markSent(ctx: CommandContext, a: { orderId: string; claimToken: string; printfulId: string }): Promise<boolean>;
-  sweepCandidates(ctx: CommandContext, a: { staleMs: number }): Promise<{ staleClaims: string[]; unconfirmed: string[]; paid: string[] }>;
-  order(ctx: CommandContext, a: { orderId: string }): Promise<Dto | null>;
-  printDesign(ctx: CommandContext, a: { printKey: string }): Promise<Dto | null>;
+  /** The shopper behind a shore token hash: item-submission session ->
+      account session -> user, both unexpired at ctx.now. 0 writes;
+      privacy-authoritative, PG-served until cutover. */
+  shoreUser(ctx: CommandContext, a: { tokenHash: string }): Promise<{ id: UserId; name: string } | null>;
+  /** My saved beaches, home first, with sand for print previews.
+      0 writes. Firestore form waits on sand blobs in GCS (stubs.ts). */
+  ownBeaches(ctx: CommandContext, a: { userId: UserId }): Promise<MerchOwnBeach[]>;
+  /** Checkout, one transaction: the order, its lines, and each beach
+      print's snapshot read from a beach the shopper still owns.
+      'beach-not-yours' rolls the whole order back. Write-set bound:
+      1 order + 1 line per cart line. Firestore form waits on the
+      design snapshot blob in GCS (registry blobColumns, stubs.ts). */
+  createOrder(ctx: CommandContext, a: { id: string; userId: UserId | null; stripeSession: string; lines: MerchCheckoutLine[]; subtotalCents: number; shippingCents: number; email: string | null }): Promise<'created' | 'beach-not-yours'>;
+  /** Stripe Completed, one conditional update: open/expired -> paid.
+      True only for the handler that got the row — it kicks the send
+      (the merch.send effect stays the caller's, as today).
+      Write-set bound: <=1 order (+ Firestore payment-intent sentinel). */
+  markPaid(ctx: CommandContext, a: { orderId: string; stripeSession: string; paymentIntent: string | null; totalCents: number | null; taxCents: number | null; email: string | null; recipient: Record<string, unknown> | null }): Promise<boolean>;
+  /** Stripe Expired: open -> expired, else no-op. Write-set: <=1 order. */
+  markExpired(ctx: CommandContext, a: { orderId: string; stripeSession: string }): Promise<void>;
+  /** Stripe Refunded: before sent -> canceled (never printed), after ->
+      refunded; already canceled/refunded is a no-op returning null.
+      Write-set bound: <=1 order. */
+  markRefunded(ctx: CommandContext, a: { orderId: string }): Promise<MerchStatus | null>;
+  /** Order id for a Stripe payment intent (refund-before-completed
+      lookup; the Stripe fetch fallback stays in the handler). 0 writes;
+      Firestore reads the merchPaymentIntents sentinel. */
+  orderIdForPaymentIntent(ctx: CommandContext, a: { paymentIntent: string }): Promise<string | null>;
+  /** One order + its lines in line order (the order page). 0 writes. */
+  order(ctx: CommandContext, a: { orderId: string }): Promise<{ order: MerchOrderRow; lines: MerchLineRow[] } | null>;
+  /** The print snapshot behind a print key, or null. 0 writes.
+      Firestore form waits on the design blob in GCS (stubs.ts). */
+  printDesign(ctx: CommandContext, a: { printKey: string }): Promise<{ product: string; design: unknown; design_location: string | null; design_pier: boolean | null; design_sections: string | null } | null>;
+  /** Claim a paid order for sending: paid -> sending stamping the
+      caller-minted claim lease token + claimed_at, returning the order;
+      null when not paid (another sender, refund, sweep took it).
+      Write-set bound: <=1 order. */
+  claimForSend(ctx: CommandContext, a: { orderId: string; claimToken: string }): Promise<MerchOrderRow | null>;
+  /** An order's lines in line order (the send's Printful items). 0 writes. */
+  orderLines(ctx: CommandContext, a: { orderId: string }): Promise<MerchLineRow[]>;
+  /** Mark sent, only while this claim lease still holds. False = the
+      claim was lost (refund or sweep) and the draft must not confirm.
+      Write-set bound: <=1 order. */
+  markSent(ctx: CommandContext, a: { orderId: string; claimToken: string; printfulId: number }): Promise<boolean>;
+  /** Printful confirm landed: stamp confirmed_at on a sent/shipped
+      order. Write-set bound: <=1 order. */
+  markConfirmed(ctx: CommandContext, a: { orderId: string }): Promise<void>;
+  /** Printful shipped: sent -> shipped with tracking, else no-op.
+      Write-set bound: <=1 order. */
+  markShipped(ctx: CommandContext, a: { orderId: string; tracking: { carrier: string | null; number: string | null; url: string | null } }): Promise<void>;
+  /** Tick step 1 (Recover): stale sending claims back to paid, claim
+      cleared; returns recovered ids. Write-set bound: the stale
+      claims, batched <=500/tx on Firestore (ambient transact: bounded
+      by the caller's composition). */
+  recoverStaleClaims(ctx: CommandContext, a: { staleBefore: number }): Promise<string[]>;
+  /** Tick step 2 candidates: sent, unconfirmed, sent before staleBefore,
+      cap 20. 0 writes. */
+  unconfirmedSends(ctx: CommandContext, a: { staleBefore: number }): Promise<string[]>;
+  /** Tick step 3 candidates: paid orders oldest-paid first, cap 20.
+      0 writes. Read after the confirm step, as today, so an order paid
+      during confirms is picked up in the same tick. */
+  paidQueue(ctx: CommandContext): Promise<string[]>;
 }
 
 export interface Pets {
@@ -919,11 +1040,85 @@ export interface ReadModels {
   toggleVote(ctx: CommandContext, a: { itemId: string; userId: UserId }): Promise<boolean>;
 }
 
+/** Admin user-search row, snake_case mirroring Postgres; beaches/
+    purchases are counts (strings on PG, numbers mapped here). */
+export interface AdminUserRow {
+  id: UserId;
+  name: string;
+  email: string | null;
+  provider: string;
+  credit_cents: number;
+  creator_credit_debt_cents: number;
+  created_at: string;
+  beaches: number;
+  purchases: number;
+}
+
+export interface AdminLedgerRow {
+  id: string;
+  kind: string;
+  amount_cents: number;
+  ref: string;
+  created_at: string;
+  product_id: string | null;
+  traded: string | null;
+  who: string | null;
+}
+
+export interface AdminPurchaseRow {
+  id: string;
+  store: string;
+  transaction_id: string;
+  product_id: string;
+  environment: string;
+  purchased_at: string;
+  granted_at: string;
+  refunded_at: string | null;
+  promo_code: string | null;
+  bonus_cents: number | null;
+}
+
+export interface AdminUserDetail {
+  user: {
+    id: UserId; name: string; email: string | null; provider: string;
+    credit_cents: number; creator_credit_debt_cents: number; created_at: string;
+  };
+  beaches: { id: BeachId; code: string; name: string; home: boolean; on_shore: boolean }[];
+  /** Newest 200 ledger entries with product/traded/inviter enrichment. */
+  ledger: AdminLedgerRow[];
+  /** Newest 100 purchases with promo enrichment. */
+  purchases: AdminPurchaseRow[];
+}
+
 export interface AdminQueries {
   stats(ctx: CommandContext): Promise<Dto>;
-  searchUsers(ctx: CommandContext, a: { query: string; page: Page }): Promise<PageResult<Dto>>;
-  userLedger(ctx: CommandContext, a: { userId: UserId; page: Page }): Promise<PageResult<Dto>>;
-  audit(ctx: CommandContext, a: { actor: string; action: string; targetType: string; targetId: string; detail: unknown }): Promise<void>;
+  /** User lookup for the console: substring match on name/email, plus
+      exact beach code (6 chars) and exact user id when the query has
+      those shapes; newest first, limit+1 rows so the caller can flag
+      `more`. 0 writes. Firestore form waits on search parity
+      (substring ILIKE has no Firestore form; stubs.ts). */
+  searchUsers(ctx: CommandContext, a: { query: string; limit: number; offset: number }): Promise<AdminUserRow[]>;
+  /** One user: profile, beaches, ledger, purchases. Null = no such
+      user. 0 writes. Firestore form waits on the purchases shape +
+      ledger enrichment joins (stubs.ts). */
+  userDetail(ctx: CommandContext, a: { userId: UserId }): Promise<AdminUserDetail | null>;
+  /** Append one admin audit line. `detail` must never hold a gift card
+      code. Composes inside the caller's transaction on Postgres (the
+      tx-bound store); Firestore appends adminAudit/{logId}.
+      Write-set bound: 1 audit row/doc. */
+  audit(ctx: CommandContext, a: { actor: string; action: string; targetType: string; targetId: string; detail: Record<string, unknown> }): Promise<void>;
+  /** Suspend a sender's notes until `until`, optionally hiding every
+      note of theirs still shown, with its audit line — one transaction,
+      user row first: a visit checks the suspension under that row's
+      lock, so no note of theirs lands after this commits
+      (specs/tla/NoteSuspension.tla). Privacy-authoritative (§2.7):
+      PG-served until cutover. 'not-found' writes nothing.
+      Write-set bound: 1 user + hidden notes (batched <=500/tx on
+      Firestore; ambient transact: bounded by the composition) + 1 audit. */
+  suspendNotes(ctx: CommandContext, a: { userId: UserId; until: number; hide: boolean; actor: string; days: number }): Promise<{ hidden: number } | 'not-found'>;
+  /** Lift a note suspension, with its audit line. Privacy-authoritative
+      as suspendNotes. Write-set bound: 1 user + 1 audit. */
+  liftNotes(ctx: CommandContext, a: { userId: UserId; actor: string }): Promise<'lifted' | 'not-found'>;
 }
 
 /** The tx-bound view handed to `transact` callbacks: same command areas,

@@ -19,8 +19,11 @@
 // section+pier counts, inventory/tradeBag/ownedCounts/itemsElsewhere/
 // placedShort — pgSave.ts), whose
 // call sites are migrated. Everything else
-// throws NotImplementedError;
-// NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
+// history — pgCatalog.ts), and wave 5 merch + admin (order queue
+// claim/complete/fail + tick sweep — pgMerch.ts; user search/detail,
+// audit, note suspension — pgAdmin.ts), whose call sites are migrated.
+// Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS
+// is the tracked list later waves shrink.
 
 import type { Db } from '../db.js';
 import { INBOX_KEEP, INBOX_READ_TTL_MS } from '../inbox.js';
@@ -50,6 +53,8 @@ import {
   pgOwnedCounts, pgPierCounts, pgPlacedShort, pgSaveSand, pgSaveSections,
   pgSectionCounts, pgTakeLease, pgTradeBag,
 } from './pgSave.js';
+import { pgMerch } from './pgMerch.js';
+import { pgAdmin } from './pgAdmin.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
 // Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
@@ -267,7 +272,7 @@ export function createPgStore(db: Db): BeechStore {
       claimCreditPurchase: (ctx, a) => pgClaimCreditPurchase(db, ctx, a),
       ...pgPayments(db, (tx) => createPgStore(tx)),
     } as BeechStore['money'],
-    merch: stubArea('merch') as unknown as BeechStore['merch'],
+    merch: pgMerch(db),
     pets: stubArea('pets') as unknown as BeechStore['pets'],
     comms: {
       ...stubArea('comms'),
@@ -449,7 +454,7 @@ export function createPgStore(db: Db): BeechStore {
       publicAnchor: () => pgPublicAnchor(db),
       beachRating: (_ctx: CommandContext, a: { beachId: string; raterId?: string }) => pgBeachRating(db, a),
     } as unknown as BeechStore['readModels'],
-    admin: stubArea('admin') as unknown as BeechStore['admin'],
+    admin: pgAdmin(db),
     // One Postgres transaction; nested transact joins it (db.withTransaction
     // semantics). The callback still obeys the purity contract so the same
     // composition is legal on Firestore, where it may re-run.

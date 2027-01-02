@@ -40,23 +40,12 @@ import {
   type StripeSession,
 } from './merchProviders.js';
 import { logEvent } from './observability.js';
-import { PIER_SHOWN, SECTIONS_OF } from './shore.js';
 import { verifyGoogleOidc } from './store.js';
+import { createPgStore } from './store/pg.js';
+import type { MerchLineRow, MerchOrderRow, MerchStatus } from './store/store.js';
 
-/**
- * The merch tick's three queue queries, exported for the EXPLAIN regression
- * test (test/tickPlans.test.ts). Each is served by its own partial index
- * (migration 55): the queue predicate is the index predicate, so an idle
- * tick touches only rows actually in that queue.
- */
-export const MERCH_TICK_RECOVER_SQL =
-  `UPDATE merch_orders SET status = 'paid', claim = NULL WHERE status = 'sending' AND claimed_at < $1 RETURNING id`;
-export const MERCH_TICK_UNCONFIRMED_SQL =
-  `SELECT id FROM merch_orders WHERE status = 'sent' AND confirmed_at IS NULL AND sent_at < $1 LIMIT 20`;
-export const MERCH_TICK_PAID_QUEUE_SQL =
-  `SELECT id FROM merch_orders WHERE status = 'paid' ORDER BY paid_at LIMIT 20`;
-
-export type MerchStatus = 'open' | 'expired' | 'paid' | 'sending' | 'sent' | 'shipped' | 'canceled' | 'refunded';
+export { MERCH_TICK_PAID_QUEUE_SQL, MERCH_TICK_RECOVER_SQL, MERCH_TICK_UNCONFIRMED_SQL } from './store/pgMerch.js';
+export type { MerchStatus };
 
 export interface MerchDeps {
   cfg?: MerchConfig;
@@ -71,31 +60,8 @@ export interface MerchDeps {
   tick?: { audience: string; email: string };
 }
 
-interface OrderRow {
-  id: string;
-  status: MerchStatus;
-  stripe_session: string;
-  payment_intent: string | null;
-  subtotal_cents: number;
-  shipping_cents: number;
-  total_cents: number | null;
-  email: string | null;
-  recipient: Recipient | null;
-  claim: string | null;
-  tracking: { carrier?: string; number?: string; url?: string } | null;
-  created_at: string;
-}
-interface LineRow {
-  id: string;
-  product: string;
-  label: string;
-  choice: Choice;
-  parts: Record<string, Choice> | null;
-  quantity: number;
-  unit_cents: number;
-  beach_name: string | null;
-  print_key: string | null;
-}
+type OrderRow = MerchOrderRow & { recipient: Recipient | null };
+type LineRow = MerchLineRow & { choice: Choice; parts: Record<string, Choice> | null };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const fail = (status: 400 | 401 | 403 | 404 | 409 | 503, message: string): never => {
@@ -107,13 +73,7 @@ const randomKey = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) 
 async function shoreUser(db: Db, c: Context, now: number): Promise<{ id: string; name: string } | null> {
   const m = /^Bearer\s+(\S+)$/.exec(c.req.header('Authorization') ?? '');
   if (!m) return null;
-  const [row] = await db.query<{ id: string; name: string }>(
-    `SELECT u.id, u.name FROM item_submission_sessions i JOIN sessions s ON s.token_hash = i.session_hash
-       JOIN users u ON u.id = s.user_id WHERE i.token_hash = $1 AND i.expires_at > $2 AND s.expires_at > $2`,
-    [await hashToken(m[1]), now],
-    'merch.shore_user',
-  );
-  return row ?? null;
+  return createPgStore(db).merch.shoreUser({ now }, { tokenHash: await hashToken(m[1]) });
 }
 
 /** Stripe's shipping details → Printful's recipient (newer API versions nest them under collected_information). */
@@ -169,13 +129,9 @@ export function createMerch(db: Db, deps: MerchDeps) {
   );
 
   // ---------------------------------------------- your beaches, for a print
-  const ownBeaches = (userId: string) =>
-    db.query<{ id: string; name: string; code: string; location: string | null; sand: unknown; pier: boolean; sections: string | null; updated_at: string | null }>(
-      `SELECT b.id, b.name, b.code, b.location, b.sand, ${PIER_SHOWN} AS pier, ${SECTIONS_OF} AS sections, b.updated_at
-         FROM beach b WHERE b.owner_id = $1 AND b.sand IS NOT NULL ORDER BY b.home DESC, b.created_at`,
-      [userId],
-      'merch.own_beaches',
-    );
+  const store = createPgStore(db);
+  const ctx = () => ({ now: now() });
+  const ownBeaches = (userId: string) => store.merch.ownBeaches(ctx(), { userId });
   app.get('/my-beaches', async (c) => {
     const me = await shoreUser(db, c, now());
     if (!me) fail(401, 'Sign in to print your beach.');
@@ -219,33 +175,25 @@ export function createMerch(db: Db, deps: MerchDeps) {
     });
     // Checkout (one transaction): the order, its lines, and each beach print's
     // snapshot, read from a beach the shopper still owns
-    await db.withTransaction(async (tx) => {
-      await tx.query(
-        `INSERT INTO merch_orders (id, status, user_id, stripe_session, subtotal_cents, shipping_cents, email, created_at)
-         VALUES ($1, 'open', $2, $3, $4, $5, $6, $7)`,
-        [id, me?.id ?? null, session.id, priced.subtotalCents, priced.shippingCents, email ?? null, now()],
-        'merch.checkout',
-      );
-      for (const l of priced.lines) {
-        const args = [id, l.product, l.label, JSON.stringify(l.choice), l.parts ? JSON.stringify(l.parts) : null, l.quantity, l.unitCents];
-        if (!l.beachId) {
-          await tx.query(
-            `INSERT INTO merch_lines (order_id, product, label, choice, parts, quantity, unit_cents) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            args,
-            'merch.checkout_line',
-          );
-          continue;
-        }
-        const got = await tx.query(
-          `INSERT INTO merch_lines (order_id, product, label, choice, parts, quantity, unit_cents, beach_id, beach_name, design, design_location, design_pier, design_sections, print_key)
-           SELECT $1, $2, $3, $4, $5, $6, $7, b.id, b.name, b.sand, b.location, ${PIER_SHOWN}, ${SECTIONS_OF}, $10
-             FROM beach b WHERE b.id = $8 AND b.owner_id = $9 AND b.sand IS NOT NULL RETURNING id`,
-          [...args, l.beachId, me!.id, randomKey()],
-          'merch.checkout_beach',
-        );
-        if (!got.length) fail(409, 'That beach isn’t yours any more.');
-      }
+    const created = await store.merch.createOrder(ctx(), {
+      id,
+      userId: me?.id ?? null,
+      stripeSession: session.id,
+      subtotalCents: priced.subtotalCents,
+      shippingCents: priced.shippingCents,
+      email: email ?? null,
+      lines: priced.lines.map((l) => ({
+        product: l.product,
+        label: l.label,
+        choice: l.choice as unknown as Record<string, unknown>,
+        parts: (l.parts ?? null) as unknown as Record<string, Record<string, unknown>> | null,
+        quantity: l.quantity,
+        unitCents: l.unitCents,
+        beachId: l.beachId ?? null,
+        printKey: l.beachId ? randomKey() : null,
+      })),
     });
+    if (created === 'beach-not-yours') fail(409, 'That beach isn’t yours any more.');
     logEvent('merch_checkout', { order: id, lines: priced.lines.length, cents: priced.subtotalCents, beach_prints: beachIds.length });
     return c.json({ id, url: session.url });
   });
@@ -255,14 +203,16 @@ export function createMerch(db: Db, deps: MerchDeps) {
   async function markPaid(s: StripeSession, via: 'hook' | 'page'): Promise<boolean> {
     const id = s.metadata?.order_id ?? s.client_reference_id ?? '';
     if (!UUID.test(id) || s.payment_status !== 'paid') return false;
-    const rows = await db.query<{ id: string }>(
-      `UPDATE merch_orders SET status = 'paid', paid_at = $3, payment_intent = $4, total_cents = $5, tax_cents = $6,
-              email = COALESCE($7, email), recipient = $8
-        WHERE id = $1 AND stripe_session = $2 AND status IN ('open', 'expired') RETURNING id`,
-      [id, s.id, now(), s.payment_intent ?? null, s.amount_total ?? null, s.total_details?.amount_tax ?? null, s.customer_details?.email ?? null, JSON.stringify(recipientOf(s))],
-      'merch.paid',
-    );
-    if (!rows.length) return false;
+    const paid = await store.merch.markPaid(ctx(), {
+      orderId: id,
+      stripeSession: s.id,
+      paymentIntent: s.payment_intent ?? null,
+      totalCents: s.amount_total ?? null,
+      taxCents: s.total_details?.amount_tax ?? null,
+      email: s.customer_details?.email ?? null,
+      recipient: recipientOf(s) as unknown as Record<string, unknown> | null,
+    });
+    if (!paid) return false;
     logEvent('merch_paid', { order: id, via, cents: s.amount_total ?? null });
     const go = send(id).catch((e) => logEvent('merch_send_error', { order: id, message: (e as Error).message }, 'WARNING'));
     if (deps.awaitSend) await go;
@@ -272,23 +222,18 @@ export function createMerch(db: Db, deps: MerchDeps) {
   async function markExpired(s: StripeSession) {
     const id = s.metadata?.order_id ?? s.client_reference_id ?? '';
     if (!UUID.test(id)) return;
-    await db.query(`UPDATE merch_orders SET status = 'expired' WHERE id = $1 AND stripe_session = $2 AND status = 'open'`, [id, s.id], 'merch.expired');
+    await store.merch.markExpired(ctx(), { orderId: id, stripeSession: s.id });
   }
 
   /** Refunded (one statement): before it was sent it's canceled and never printed; after, it's a refund after production. */
   async function markRefunded(orderId: string) {
-    const [r] = await db.query<{ status: MerchStatus }>(
-      `UPDATE merch_orders SET status = CASE WHEN status IN ('sent', 'shipped') THEN 'refunded' ELSE 'canceled' END, refunded_at = $2
-        WHERE id = $1 AND status NOT IN ('canceled', 'refunded') RETURNING status`,
-      [orderId, now()],
-      'merch.refunded',
-    );
-    if (r) logEvent('merch_refunded', { order: orderId, status: r.status }, r.status === 'refunded' ? 'WARNING' : 'INFO');
+    const status = await store.merch.markRefunded(ctx(), { orderId });
+    if (status) logEvent('merch_refunded', { order: orderId, status }, status === 'refunded' ? 'WARNING' : 'INFO');
   }
 
   async function orderForPaymentIntent(pi: string): Promise<string | null> {
-    const [r] = await db.query<{ id: string }>('SELECT id FROM merch_orders WHERE payment_intent = $1', [pi], 'merch.by_intent');
-    if (r) return r.id;
+    const found = await store.merch.orderIdForPaymentIntent(ctx(), { paymentIntent: pi });
+    if (found) return found;
     // the refund came before "completed": the payment intent carries our id
     const f = cfg!.fetch ?? fetch;
     const res = await f(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(pi)}`, { headers: { Authorization: `Bearer ${cfg!.stripeSecretKey}` } });
@@ -330,14 +275,15 @@ export function createMerch(db: Db, deps: MerchDeps) {
   app.get('/orders/:id', async (c) => {
     const id = c.req.param('id');
     if (!UUID.test(id)) fail(404, 'no such order');
-    let [o] = await db.query<OrderRow>('SELECT * FROM merch_orders WHERE id = $1', [id], 'merch.order');
-    if (!o) fail(404, 'no such order');
+    let got = await store.merch.order(ctx(), { orderId: id });
+    if (!got) fail(404, 'no such order');
     // back from Stripe before its webhook: ask Stripe (Completed, h = page)
-    if (cfg && (o.status === 'open' || o.status === 'expired')) {
-      const s = await retrieveCheckoutSession(cfg, o.stripe_session).catch(() => null);
-      if (s && (await markPaid(s, 'page'))) [o] = await db.query<OrderRow>('SELECT * FROM merch_orders WHERE id = $1', [id], 'merch.order');
+    if (cfg && (got!.order.status === 'open' || got!.order.status === 'expired')) {
+      const s = await retrieveCheckoutSession(cfg, got!.order.stripe_session).catch(() => null);
+      if (s && (await markPaid(s, 'page'))) got = await store.merch.order(ctx(), { orderId: id });
     }
-    const lines = await db.query<LineRow>('SELECT * FROM merch_lines WHERE order_id = $1 ORDER BY id', [id], 'merch.order_lines');
+    const o = got!.order as OrderRow;
+    const lines = got!.lines as LineRow[];
     return c.json({
       id: o.id,
       status: o.status,
@@ -365,11 +311,7 @@ export function createMerch(db: Db, deps: MerchDeps) {
     if (!/^[0-9a-f]{32}$/.test(key)) fail(404, 'not found');
     let png = printCache.get(key);
     if (!png) {
-      const [l] = await db.query<{ product: string; design: unknown; design_location: string | null; design_pier: boolean | null; design_sections: string | null }>(
-        'SELECT product, design, design_location, design_pier, design_sections FROM merch_lines WHERE print_key = $1 AND design IS NOT NULL',
-        [key],
-        'merch.print',
-      );
+      const l = await store.merch.printDesign(ctx(), { printKey: key });
       if (!l) fail(404, 'not found');
       const own = productById(l!.product)?.own?.prints.find((x) => 'beach' in x.art)?.art;
       const cut: PrintCut = own && 'beach' in own ? own.beach : 'flat';
@@ -385,28 +327,20 @@ export function createMerch(db: Db, deps: MerchDeps) {
   async function send(id: string): Promise<'sent' | 'not_paid' | 'lost_claim'> {
     if (!cfg) return 'not_paid';
     const token = crypto.randomUUID();
-    const [o] = await db.query<OrderRow>(
-      `UPDATE merch_orders SET status = 'sending', claim = $2, claimed_at = $3 WHERE id = $1 AND status = 'paid' RETURNING *`,
-      [id, token, now()],
-      'merch.claim',
-    );
+    const o = (await store.merch.claimForSend(ctx(), { orderId: id, claimToken: token })) as OrderRow | null;
     if (!o) return 'not_paid';
     if (!o.recipient) {
       // Stripe always collects the address for these sessions; this is a bug, not a retry
       logEvent('merch_send_error', { order: id, message: 'no shipping address' }, 'ERROR');
       return 'lost_claim';
     }
-    const lines = await db.query<LineRow>('SELECT * FROM merch_lines WHERE order_id = $1 ORDER BY id', [id], 'merch.send_lines');
+    const lines = (await store.merch.orderLines(ctx(), { orderId: id })) as LineRow[];
     const art = (file: string) => `${storeUrl}/merch-art/${file}`;
     const items = lines.flatMap((l) => printItems({ product: l.product, quantity: l.quantity, unitCents: l.unit_cents, choice: l.choice, parts: l.parts }, avail, art, l.print_key ? `${storeUrl}/api/print/${l.print_key}.png` : undefined));
     const pf = await printfulDraft(cfg, id, o.recipient, items, o.shipping_cents);
     // Mark: only while this claim still holds (a refund or the sweep may have taken it)
-    const marked = await db.query(
-      `UPDATE merch_orders SET status = 'sent', sent_at = $3, printful_id = $4 WHERE id = $1 AND status = 'sending' AND claim = $2 RETURNING id`,
-      [id, token, now(), pf.id],
-      'merch.mark',
-    );
-    if (!marked.length) {
+    const marked = await store.merch.markSent(ctx(), { orderId: id, claimToken: token, printfulId: pf.id });
+    if (!marked) {
       logEvent('merch_send', { order: id, outcome: 'lost_claim' }, 'WARNING');
       return 'lost_claim';
     }
@@ -420,7 +354,7 @@ export function createMerch(db: Db, deps: MerchDeps) {
       return;
     }
     await printfulConfirm(cfg!, id);
-    await db.query(`UPDATE merch_orders SET confirmed_at = $2 WHERE id = $1 AND status IN ('sent', 'shipped')`, [id, now()], 'merch.confirmed');
+    await store.merch.markConfirmed(ctx(), { orderId: id });
     logEvent('merch_send', { order: id, outcome: 'confirmed' });
   }
 
@@ -428,34 +362,26 @@ export function createMerch(db: Db, deps: MerchDeps) {
   async function tick(): Promise<{ recovered: number; confirmed: number; sent: number }> {
     if (!cfg) return { recovered: 0, confirmed: 0, sent: 0 };
     const t = now();
-    const recovered = await db.query(
-      MERCH_TICK_RECOVER_SQL,
-      [t - MERCH.staleClaimMs],
-      'merch.recover',
-    );
+    const recovered = await store.merch.recoverStaleClaims(ctx(), { staleBefore: t - MERCH.staleClaimMs });
     let confirmed = 0;
     if (!cfg.printfulDraftsOnly) {
-      const stuck = await db.query<{ id: string }>(
-        MERCH_TICK_UNCONFIRMED_SQL,
-        [t - MERCH.staleClaimMs],
-        'merch.unconfirmed',
-      );
-      for (const r of stuck) {
+      const stuck = await store.merch.unconfirmedSends(ctx(), { staleBefore: t - MERCH.staleClaimMs });
+      for (const id of stuck) {
         try {
-          await confirm(r.id);
+          await confirm(id);
           confirmed++;
         } catch (e) {
-          logEvent('merch_send_error', { order: r.id, message: (e as Error).message }, 'WARNING');
+          logEvent('merch_send_error', { order: id, message: (e as Error).message }, 'WARNING');
         }
       }
     }
     let sent = 0;
-    const paid = await db.query<{ id: string }>(MERCH_TICK_PAID_QUEUE_SQL, [], 'merch.paid_queue');
-    for (const r of paid) {
+    const paid = await store.merch.paidQueue(ctx());
+    for (const id of paid) {
       try {
-        if ((await send(r.id)) === 'sent') sent++;
+        if ((await send(id)) === 'sent') sent++;
       } catch (e) {
-        logEvent('merch_send_error', { order: r.id, message: (e as Error).message }, 'WARNING');
+        logEvent('merch_send_error', { order: id, message: (e as Error).message }, 'WARNING');
       }
     }
     return { recovered: recovered.length, confirmed, sent };
@@ -496,11 +422,10 @@ export function createMerch(db: Db, deps: MerchDeps) {
     const id = `${ext.slice(0, 8)}-${ext.slice(8, 12)}-${ext.slice(12, 16)}-${ext.slice(16, 20)}-${ext.slice(20)}`;
     if (ev.type === 'package_shipped') {
       const s = ev.data?.shipment ?? {};
-      await db.query(
-        `UPDATE merch_orders SET status = 'shipped', shipped_at = $2, tracking = $3 WHERE id = $1 AND status = 'sent'`,
-        [id, now(), JSON.stringify({ carrier: s.carrier ?? null, number: s.tracking_number ?? null, url: s.tracking_url ?? null })],
-        'merch.shipped',
-      );
+      await store.merch.markShipped(ctx(), {
+        orderId: id,
+        tracking: { carrier: s.carrier ?? null, number: s.tracking_number ?? null, url: s.tracking_url ?? null },
+      });
     } else if (ev.type === 'order_failed' || ev.type === 'order_canceled' || ev.type === 'order_put_hold') {
       // a person sorts these out in Printful's dashboard (docs/MERCH_STORE.md, "When something goes wrong")
       logEvent('merch_printful_problem', { order: id, type: ev.type, reason: ev.data?.reason ?? null }, 'ERROR');

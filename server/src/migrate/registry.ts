@@ -157,7 +157,12 @@ export const MAPPERS: TableMapper[] = [
     target: 'users/{id}/blocks/{blockedId}',
     docPath: (r) => `users/${str(r, 'blocker_id')}/blocks/${str(r, 'blocked_id')}`,
   }),
-  M({ table: 'notes', target: 'notes/{ts_id}', docPath: (r) => `notes/${logId(r)}` }),
+  M({
+    table: 'notes',
+    target: 'notes/{ts_id}',
+    docPath: (r) => `notes/${logId(r)}`,
+    notes: 'explicit hiddenAt: null for visible notes: suspension hide sweep queries hiddenAt == null, which excludes docs missing the field (wave 5 admin)',
+  }),
   M({
     table: 'reports',
     target: 'reports/{hash(reporter_note)} (null reporter: hash(deleted_id_note))',
@@ -419,6 +424,7 @@ export const MAPPERS: TableMapper[] = [
     table: 'merch_orders',
     target: 'merchOrders/{uuid} + stripe session/intent sentinels',
     docPath: (r) => `merchOrders/${str(r, 'id')}`,
+    notes: 'explicit nulls for unset lifecycle stamps (paidAt/confirmedAt/sentAt/shippedAt/refundedAt/claimedAt): tick queries confirmedAt == null and orderBy(paidAt) exclude docs missing the field (wave 5 merch)',
     sentinels: (r) => {
       const out: PlannedSentinel[] = [];
       const sess = opt(r, 'stripe_session');
