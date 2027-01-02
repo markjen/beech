@@ -65,6 +65,8 @@ await a.evaluate(() => window.__beech.sheet.setTab('beach'));
 // The sheet redraws as the shore updates. Activate the visible button
 // in the same browser task that resolves it.
 await a.locator('button[data-act="new-beach"]:visible').evaluate((button) => button.click());
+await a.fill('.name-dialog input', 'A beach');
+await a.click('[data-act="name-ok"]');
 await a.waitForFunction((h) => window.__beech.beachId() !== h && window.__beech.sync().state === 'saved', home, { timeout: 20000 });
 const second = await a.evaluate(() => window.__beech.beachId());
 await a.waitForTimeout(800);

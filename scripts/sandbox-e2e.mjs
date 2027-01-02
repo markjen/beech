@@ -51,6 +51,8 @@ check(d0 > 1 && d1 > d0 * 0.7, `the beach is kept on the device: dug ${d0.toFixe
 await page.evaluate(() => window.__beech.sheet.show('checkpoints'));
 await page.waitForSelector('button[data-act="cp-save"]');
 await page.click('button[data-act="cp-save"]');
+await page.fill('.name-dialog input', 'castle');
+await page.click('[data-act="name-ok"]');
 await page.evaluate(() => window.__beech.sheet.setTab('checkpoints'));
 await page.waitForSelector('.cp-row .cp-thumb[data-drawn]', { timeout: 10000 });
 check((await page.textContent('.cp-row')).includes('castle'), 'saved a checkpoint on the device, with a thumbnail');

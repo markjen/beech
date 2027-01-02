@@ -19,7 +19,7 @@ describe('naming dialogs (Steam/Electron)', () => {
       );
     for (const file of walk(path.join(ROOT, 'src'))) {
       const src = readFileSync(file, 'utf8');
-      expect(src, path.relative(ROOT, file)).not.toMatch(/window\.prompt\s*\(/);
+      expect(src, path.relative(ROOT, file)).not.toMatch(/(^|[^\w.])prompt\s*\(/);
     }
   });
 

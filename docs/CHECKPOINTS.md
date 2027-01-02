@@ -392,7 +392,7 @@ the client helper flushes before snapshotting, skips fenced / signed-out
   "checkpoints" section rendered by a new `src/ui/checkpoints.ts`. Not in the
   bag: checkpoints are about beaches, and the bag tray is for placing things.
 - **Save:** "save a checkpoint of <this beach>" asks for a name
-  (`prompt()`, like naming a beach). Each beach row in "your beaches" also
+  (an in-app name dialog, like naming a beach — Electron has no prompt()). Each beach row in "your beaches" also
   gets a small "checkpoint" action for the beaches not shown here.
 - **List:** name, "from Home · 2 h ago", and chips for the non-free items
   (a chip turns red when you'd be short restoring here, computed locally from
