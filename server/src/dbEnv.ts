@@ -6,9 +6,11 @@
 //   PGLITE_DIR                                 embedded PGlite (dev only; "memory" for in-memory)
 
 import { createPgDb, createPgliteDb, type Db } from './db.js';
+import { assertBackendImplemented } from './store/backend.js';
 import { logEvent } from './observability.js';
 
 export async function openDbFromEnv(env: NodeJS.ProcessEnv, defaultPgliteDir: string): Promise<Db> {
+  assertBackendImplemented(env); // DATA_BACKEND unset/postgres: no-op; firestore: fail fast (#330)
   if (env.DATABASE_URL) return createPgDb({ url: env.DATABASE_URL });
   if (env.DB_SOCKET) return createPgDb({ socket: env.DB_SOCKET, user: env.DB_USER, password: env.DB_PASSWORD, database: env.DB_NAME });
   if (env.NODE_ENV === 'production') throw new Error('no database configured (DATABASE_URL or DB_SOCKET)');

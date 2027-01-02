@@ -1,0 +1,64 @@
+// Raw-SQL ratchet (Firestore migration plan §3.1, #330): count database
+// query call expressions in server/src outside db.ts and store/ — the code
+// still to extract behind BeechStore. The count may only fall.
+//
+// Counting is AST-based (TypeScript compiler API), not grep: a call counts
+// when it is `something.query(...)` where the receiver is not `*.req`
+// (Hono's c.req.query HTTP-parameter accessor — 58 sites — is not SQL).
+// Comments and strings mentioning .query don't count. Baseline measured
+// 2027-01-01 at e683811: 544. When extraction PRs lower the count, lower
+// BASELINE in the same PR.
+import ts from 'typescript';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const BASELINE = 544;
+
+const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
+
+function tsFiles(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const path = join(dir, e.name);
+    if (e.isDirectory()) return tsFiles(path);
+    return e.name.endsWith('.ts') ? [path] : [];
+  });
+}
+
+export function countRawSqlSites() {
+  let total = 0;
+  const perFile = new Map();
+  for (const file of tsFiles(srcDir)) {
+    const rel = relative(srcDir, file);
+    if (rel === 'db.ts' || rel.startsWith(`store/`)) continue;
+    const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    let n = 0;
+    const visit = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === 'query'
+      ) {
+        const receiver = node.expression.expression;
+        const isReqQuery = ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'req';
+        if (!isReqQuery) n++;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    if (n) perFile.set(rel, n);
+    total += n;
+  }
+  return { total, perFile };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const { total, perFile } = countRawSqlSites();
+  console.log(`raw SQL query sites outside db.ts + store/: ${total} (baseline ${BASELINE})`);
+  if (total > BASELINE) {
+    console.error('Ratchet failed: new raw SQL outside the store boundary. Add a BeechStore command instead (plan §3).');
+    for (const [file, n] of [...perFile].sort((a, b) => b[1] - a[1]).slice(0, 10)) console.error(`  ${file}: ${n}`);
+    process.exit(1);
+  }
+  if (total < BASELINE) console.log(`Below baseline — lower BASELINE to ${total} in scripts/rawSqlRatchet.mjs.`);
+}

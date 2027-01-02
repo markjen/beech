@@ -1,0 +1,130 @@
+// BeechStore skeleton contract tests (Firestore migration #330): the three
+// implemented exemplars behave exactly as the code they were lifted from,
+// everything else is a tracked NotImplemented, DATA_BACKEND parsing fails
+// fast, and the raw-SQL ratchet holds its baseline.
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Db } from '../src/db.js';
+import { creditBalance } from '../src/bucksDb.js';
+import { shoreGraph } from '../src/shore.js';
+import { createPgStore, NOT_IMPLEMENTED_COMMANDS } from '../src/store/pg.js';
+import { NotImplementedError } from '../src/store/types.js';
+import { assertBackendImplemented, parseDataBackend } from '../src/store/backend.js';
+import { openTestDb } from './testDb.js';
+// @ts-expect-error plain .mjs script, no types
+import { BASELINE, countRawSqlSites } from '../scripts/rawSqlRatchet.mjs';
+
+let db: Db;
+beforeAll(async () => {
+  db = await openTestDb();
+});
+afterAll(async () => {
+  await db.close();
+});
+
+const ctx = { now: 1_700_000_000_000 };
+
+async function seedUser(debtCents = 0): Promise<string> {
+  const id = randomUUID();
+  const code = id.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+  await db.query(
+    'INSERT INTO users (id, provider, provider_sub, name, neighbor_code, created_at, creator_credit_debt_cents) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+    [id, 'dev', id, 'Store Tester', code, ctx.now, debtCents],
+  );
+  return id;
+}
+
+describe('BeechStore exemplars (Postgres)', () => {
+  it('beaches.byCode matches shoreGraph().nodeByCode, incl. normalization', async () => {
+    const owner = await seedUser();
+    const beachId = randomUUID();
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, 'K7F2QX', 'Exemplar', true, $3)",
+      [beachId, owner, ctx.now],
+    );
+    const store = createPgStore(db);
+    const viaStore = await store.beaches.byCode(ctx, { code: 'k7f 2qx' });
+    const viaShore = await shoreGraph(db).nodeByCode('k7f 2qx');
+    expect(viaStore).toEqual(viaShore);
+    expect(viaStore?.id).toBe(beachId);
+    expect(await store.beaches.byCode(ctx, { code: 'short' })).toBeNull();
+    expect(await store.beaches.byCode(ctx, { code: 'ZZZZZZ' })).toBeNull();
+  });
+
+  it('money.credit + money.balance: debt paid first, ledger written, parity with creditBalance', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser(300);
+    expect(await store.money.balance(ctx, { userId: user })).toEqual({ creditCents: 0, debtCents: 300 });
+
+    // 500 in against 300 debt: 300 recovered, 200 credited + logged.
+    expect(await store.money.credit(ctx, { userId: user, cents: 500, kind: 'pack', ref: 'store-test' })).toBe(200);
+    expect(await store.money.balance(ctx, { userId: user })).toEqual({ creditCents: 200, debtCents: 0 });
+    const ledger = await db.query<{ amount_cents: number; kind: string }>(
+      'SELECT amount_cents, kind FROM credit_ledger WHERE user_id = $1',
+      [user],
+    );
+    expect(ledger).toEqual([{ amount_cents: 200, kind: 'pack' }]);
+
+    // Non-positive credit is a no-op, same as creditBalance.
+    expect(await store.money.credit(ctx, { userId: user, cents: 0, kind: 'pack', ref: 'store-test' })).toBe(0);
+
+    // Parity: same starting state through the original function, same result.
+    const twin = await seedUser(300);
+    expect(await creditBalance(db, twin, 500, 'pack', 'store-test', ctx.now)).toBe(200);
+    expect(await store.money.balance(ctx, { userId: twin })).toEqual({ creditCents: 200, debtCents: 0 });
+  });
+
+  it('transact composes exemplars atomically and rolls back on throw', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const credited = await store.transact(async (uow) => {
+      const n = await uow.money.credit(ctx, { userId: user, cents: 100, kind: 'pack', ref: 'tx-test' });
+      const bal = await uow.money.balance(ctx, { userId: user });
+      expect(bal.creditCents).toBe(100);
+      return n;
+    });
+    expect(credited).toBe(100);
+
+    await expect(
+      store.transact(async (uow) => {
+        await uow.money.credit(ctx, { userId: user, cents: 100, kind: 'pack', ref: 'tx-test' });
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect((await store.money.balance(ctx, { userId: user })).creditCents).toBe(100);
+  });
+
+  it('every tracked command throws NotImplementedError; exemplars are not tracked', async () => {
+    const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBeGreaterThan(50);
+    for (const cmd of NOT_IMPLEMENTED_COMMANDS) {
+      const [area, name] = cmd.split('.');
+      await expect(store[area][name](), cmd).rejects.toBeInstanceOf(NotImplementedError);
+    }
+    for (const implemented of ['beaches.byCode', 'money.balance', 'money.credit']) {
+      expect(NOT_IMPLEMENTED_COMMANDS).not.toContain(implemented);
+    }
+  });
+});
+
+describe('DATA_BACKEND parsing', () => {
+  it('defaults to postgres, recognizes firestore, rejects anything else', () => {
+    expect(parseDataBackend({})).toBe('postgres');
+    expect(parseDataBackend({ DATA_BACKEND: '' })).toBe('postgres');
+    expect(parseDataBackend({ DATA_BACKEND: 'postgres' })).toBe('postgres');
+    expect(parseDataBackend({ DATA_BACKEND: ' Firestore ' })).toBe('firestore');
+    expect(() => parseDataBackend({ DATA_BACKEND: 'mysql' })).toThrow(/DATA_BACKEND/);
+  });
+
+  it('firestore fails fast until implemented; postgres passes through', () => {
+    expect(assertBackendImplemented({})).toBe('postgres');
+    expect(() => assertBackendImplemented({ DATA_BACKEND: 'firestore' })).toThrow(/not implemented yet/);
+  });
+});
+
+describe('raw-SQL ratchet', () => {
+  it('count outside db.ts + store/ does not exceed the baseline', () => {
+    const { total } = countRawSqlSites() as { total: number };
+    expect(total).toBeLessThanOrEqual(BASELINE);
+  });
+});
