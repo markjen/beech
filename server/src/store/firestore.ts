@@ -9,7 +9,10 @@
 // readModels.shoreWalk/publicAnchor/beachRating, accounts.isNewAccount;
 // deleteMine/allowance/visitBeach tracked gaps in stubs.ts), wave 5
 // payments (web/Steam orders, promo claim, gift cards —
-// firestorePayments.ts; settle/revoke tracked gaps) — implemented
+// firestorePayments.ts; settle/revoke tracked gaps) and wave 5
+// save/editor + inventory reads (loadSand/saveSand/saveSections/lease/
+// section+pier counts, inventory/tradeBag/ownedCounts/itemsElsewhere/placedShort)
+// — implemented
 // against real Firestore document shapes from plan §4, everything else a
 // tracked NotImplemented. No call sites use this yet; it exists to prove
 // feasibility (parity, worst-case fan-out, contention, latency) on the
@@ -129,6 +132,29 @@
 // - users/{userId}/private/editSession: { token, createdAt, lastSeenAt }
 //   fencing doc, no TTL (§4.7); beach saves must read it when they
 //   extract, so a claim fences in-flight editors.
+// - beaches/{id}/sand/current: { sand: bytes } (<=768 KiB, plan §4.5
+//   gate <900 KiB with overhead); save metadata (location, nx, ny,
+//   version, updated_at, epoch, simulated_until, items map, saved)
+//   lives on the beach doc and saveSand writes both in one tx, so
+//   version/epoch/items never pair with another save's bytes. The
+//   items map's distinct ids are bounded by the save object cap
+//   (2,000; catalog-sized in practice). The migrator must populate
+//   nx/ny/epoch/simulated_until/items/saved + the sand subdoc
+//   (registry.ts beach note). beaches/{id}/lease/sim: { holder,
+//   expiresAt } save lease (registry sim_lease). beaches/{id}/
+//   sections/{row}: { itemId, ownerId, placedAt } rows (<=4,
+//   SECTION_ROWS), denormalized onto the beach doc as the `sections`
+//   comma string + sections_rev the shore/listMine projections read;
+//   saveSections maintains both in one tx (rev compare-and-set), the
+//   migrator populates both (registry beach_sections note).
+// - users/{id}/inventory/{lotId}: { itemId, quantity, source,
+//   acquiredAt, expiresAt, ...provenance } lots (migration 56 shape;
+//   gift/trade/buy writers still tracked and must maintain these
+//   fields + bagTotals when they land). Wave 5 reads them for the bag
+//   and placed-item validation; uniqueItems/{itemId} { foundBy,
+//   foundAt } joins in by point read. Placed counts come from beach
+//   docs (items map, pier_attached, sections string), so pier/section
+//   writers must maintain those denorms in-tx (registry notes).
 // - users/{userId}/receipts/{sha256(requestId)}: idempotency receipt,
 //   written in the same transaction as the balance/ledger mutation when
 //   the caller supplies ctx.requestId, bound to actor + operation +
@@ -152,7 +178,8 @@ import { endOfWalk, shoreWalk } from './shoreWalk.js';
 import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { firestorePayments } from './firestorePayments.js';
 import { StoreError } from './types.js';
-import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, MyBeach, UnitOfWork } from './store.js';
+import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
+import type { AdminSubmissionDetail, BeechStore, Catalog, CommandContext, CreatorOffer, InboxEntry, InboxSummary, InventoryRow, MyBeach, SandSave, UnitOfWork } from './store.js';
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
@@ -445,6 +472,104 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     reviewed_by: (d.reviewedBy as string | null) ?? null,
     reviewed_at: d.reviewedAt == null ? null : String(d.reviewedAt),
   });
+
+  // --- save/editor + inventory helpers (wave 5) ---
+  const sandRef = (beachId: string) => beachRef(beachId).collection('sand').doc('current');
+  const leaseRef = (beachId: string) => beachRef(beachId).collection('lease').doc('sim');
+  const editSessionRef = (userId: string) => userRef(userId).collection('private').doc('editSession');
+  const inventoryCol = (userId: string) => userRef(userId).collection('inventory');
+
+  /** Sand bytes off a doc field: Buffer/Uint8Array as written here, or
+      a Firestore Bytes value (toUint8Array) as read back from real
+      Firestore. */
+  const sandBytes = (v: unknown): Uint8Array | null => {
+    if (v instanceof Uint8Array) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    const to = (v as { toUint8Array?: () => Uint8Array } | null)?.toUint8Array;
+    return typeof to === 'function' ? to.call(v) : null;
+  };
+
+  type Lot = { id: string; data: Doc };
+  const lotsOf = async (userId: string, tx?: Transaction): Promise<Lot[]> => {
+    if (!validId(userId)) return [];
+    const snap = tx ? await tx.get(inventoryCol(userId)) : await queryGet(inventoryCol(userId));
+    return snap.docs.map((d) => ({ id: d.id, data: d.data() as Doc }));
+  };
+  const liveLots = (lots: Lot[], now: number): Lot[] =>
+    lots.filter(
+      (l) => Number(l.data.quantity ?? 0) > 0 && (l.data.expiresAt == null || Number(l.data.expiresAt) > now),
+    );
+  const ownedCountsOf = (lots: Lot[], now: number): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const l of liveLots(lots, now)) {
+      const item = String(l.data.itemId ?? '');
+      if (item) out[item] = (out[item] ?? 0) + Number(l.data.quantity);
+    }
+    return out;
+  };
+  const sectionsOf = (d: Doc): string[] => (d.sections ? String(d.sections).split(',') : []);
+  /** itemsElsewhere over beach docs: other beaches' items maps, plus
+      pier/section placed counts across ALL beaches (target included —
+      PG's quirk, preserved). */
+  const itemsElsewhereOf = (
+    beaches: { id: string; data: Doc }[],
+    exceptBeachId: string,
+  ): Record<string, number> => {
+    const out: Record<string, number> = {};
+    let piers = 0;
+    for (const b of beaches) {
+      if (b.id !== exceptBeachId) {
+        for (const [k, v] of Object.entries((b.data.items as Record<string, number>) ?? {})) {
+          out[k] = (out[k] ?? 0) + Number(v);
+        }
+      }
+      if (b.data.pier_attached) piers++;
+      for (const t of sectionsOf(b.data)) out[t] = (out[t] ?? 0) + 1;
+    }
+    if (piers) out.pier = (out.pier ?? 0) + piers;
+    return out;
+  };
+  const ownerBeachesTx = async (
+    userId: string,
+    tx?: Transaction,
+  ): Promise<{ id: string; data: Doc }[]> => {
+    if (!validId(userId)) return [];
+    const q = db.collection('beaches').where('owner_id', '==', userId);
+    const snap = tx ? await tx.get(q) : await queryGet(q);
+    return snap.docs.map((d) => ({ id: d.id, data: d.data() as Doc }));
+  };
+  const placedShortOf = (
+    stored: Record<string, number>,
+    placed: Record<string, number>,
+    lots: Lot[],
+    beaches: { id: string; data: Doc }[],
+    beachId: string,
+    now: number,
+  ): Short[] => {
+    if (nothingGrew(placed, stored)) return [];
+    return saveShort(placed, stored, ownedCountsOf(lots, now), itemsElsewhereOf(beaches, beachId));
+  };
+  const sectionCountsOf = (
+    lots: Lot[],
+    beaches: { id: string; data: Doc }[],
+    sectionIds: readonly string[],
+    now: number,
+  ): { owned: Record<string, number>; placed: Record<string, number> } => {
+    const ownedAll = ownedCountsOf(lots, now);
+    const owned: Record<string, number> = {};
+    for (const id of sectionIds) if (ownedAll[id]) owned[id] = ownedAll[id];
+    const placed: Record<string, number> = {};
+    for (const b of beaches) for (const t of sectionsOf(b.data)) placed[t] = (placed[t] ?? 0) + 1;
+    return { owned, placed };
+  };
+  const pierCountsOf = (
+    lots: Lot[],
+    beaches: { id: string; data: Doc }[],
+    now: number,
+  ): { owned: number; placed: number } => ({
+    owned: ownedCountsOf(lots, now).pier ?? 0,
+    placed: beaches.filter((b) => b.data.pier_attached).length,
+  });
+
 
   const store: BeechStore = {
     accounts: {
@@ -1013,9 +1138,239 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         const mine = await ownerBeaches(userId);
         return mine[0]?.id ?? userId;
       },
+      // Beach doc + sand/current in one snapshot (read-only tx or the
+      // ambient tx): metadata and bytes from the same save.
+      loadSand: async (_ctx, { beachId }) => {
+        if (!validId(beachId)) return null;
+        const readBoth = async (txGet: typeof get) => {
+          const beach = await txGet(beachRef(beachId));
+          const sand = beach.exists ? await txGet(sandRef(beachId)) : null;
+          return { beach, sand };
+        };
+        const { beach, sand } = ambientTx
+          ? await readBoth(get)
+          : await db.runTransaction((tx) => readBoth((ref) => tx.get(ref)), { readOnly: true });
+        if (!beach.exists) return null;
+        const d = beach.data() as Doc;
+        const out: SandSave = {
+          location: (d.location as string | null) ?? null,
+          nx: Number(d.nx ?? 0),
+          ny: Number(d.ny ?? 0),
+          version: Number(d.version ?? 0),
+          updatedAt: d.updated_at == null ? null : Number(d.updated_at),
+          epoch: Number(d.epoch ?? 0),
+          simulatedUntil: d.simulated_until == null ? null : Number(d.simulated_until),
+          items: (d.items as Record<string, number>) ?? {},
+          sand: sand?.exists ? sandBytes((sand.data() as Doc).sand) : null,
+        };
+        return out;
+      },
+      // One tx, reads first: beach doc, fencing doc (lease or edit
+      // session — the serializing read set, so a claim/takeover aborts
+      // and retries this save rather than landing between check and
+      // write), owner's beaches + inventory lots for within-bag
+      // validation. Lease renewal commits even on over-bag/restored,
+      // as on Postgres. A missing beach reads not-found (Postgres'
+      // lease INSERT would FK-throw in that race; the handler resolved
+      // ownership first, so this is the deleted-mid-save corner).
+      // Write set: beach doc + sand/current + <=1 lease doc.
+      saveSand: async (ctx, a) => {
+        if (!validId(a.beachId) || !validId(a.userId)) return { status: 'not-found' as const };
+        return runTx('beaches.saveSand', async (tx) => {
+          const insideNow = ctx.nowAfterLock?.() ?? ctx.now;
+          const [beach, fence, beaches, lots] = await Promise.all([
+            tx.get(beachRef(a.beachId)),
+            tx.get(a.leaseHolder ? leaseRef(a.beachId) : editSessionRef(a.userId)),
+            ownerBeachesTx(a.userId, tx),
+            lotsOf(a.userId, tx),
+          ]);
+          if (a.leaseHolder) {
+            const cur = fence.exists ? (fence.data() as Doc) : null;
+            if (cur && cur.holder !== a.leaseHolder && Number(cur.expiresAt ?? 0) > insideNow) {
+              return { status: 'leased' as const };
+            }
+            tx.set(leaseRef(a.beachId), { holder: a.leaseHolder, expiresAt: insideNow + a.leaseTtlMs });
+          } else if (!fence.exists || (fence.data() as Doc).token !== a.editToken) {
+            return { status: 'fenced' as const };
+          }
+          const d = beach.exists ? (beach.data() as Doc) : null;
+          const short = placedShortOf(
+            (d?.items as Record<string, number>) ?? {}, a.items, lots, beaches, a.beachId, insideNow,
+          );
+          if (short.length) return { status: 'over-bag' as const, short };
+          if (!d) return { status: 'not-found' as const };
+          if (a.epoch !== null && Number(d.epoch ?? 0) > a.epoch) return { status: 'restored' as const };
+          const version = Number(d.version ?? 0) + 1;
+          const neighbors = (d.neighbors as Doc | undefined) ?? {};
+          tx.update(beachRef(a.beachId), {
+            location: a.location,
+            nx: a.nx,
+            ny: a.ny,
+            version,
+            updated_at: ctx.now,
+            items: a.items,
+            simulated_until: a.simulatedUntil,
+            saved: true,
+            // ENDS/public eligibility flip on saved (wave 4 obligation):
+            // after a save, saved is true, so both reduce to on_shore
+            // (stretch end also needs no right neighbor).
+            publicEligible: Boolean(d.on_shore),
+            stretchEndEligible: Boolean(d.on_shore) && !neighbors.right,
+          });
+          tx.set(sandRef(a.beachId), {
+            sand: Buffer.from(a.sand.buffer, a.sand.byteOffset, a.sand.byteLength),
+          });
+          return { status: 'saved' as const, version, epoch: Number(d.epoch ?? 0) };
+        });
+      },
+      // One tx: edit-session fencing doc + beach doc (sections_rev
+      // compare-and-set) + owner's beaches/lots for placed-vs-owned.
+      // Writes the sections denorm (comma string + rev) and the
+      // sections/{row} docs together. Write set: beach doc + <=4 row
+      // sets + <=4 stale row deletes.
+      saveSections: async (ctx, a) => {
+        if (!validId(a.beachId) || !validId(a.userId)) return { status: 'not-found' as const };
+        return runTx('beaches.saveSections', async (tx) => {
+          const [fence, beach, beaches, lots] = await Promise.all([
+            tx.get(editSessionRef(a.userId)),
+            tx.get(beachRef(a.beachId)),
+            ownerBeachesTx(a.userId, tx),
+            lotsOf(a.userId, tx),
+          ]);
+          if (!fence.exists || (fence.data() as Doc).token !== a.editToken) {
+            return { status: 'fenced' as const };
+          }
+          if (!beach.exists) return { status: 'not-found' as const };
+          const d = beach.data() as Doc;
+          if (Number(d.sections_rev ?? 0) !== a.rev) return { status: 'stale-rev' as const };
+          const { owned, placed } = sectionCountsOf(lots, beaches, a.sectionIds, ctx.nowAfterLock?.() ?? ctx.now);
+          const mineHere = sectionsOf(d);
+          const count = (list: string[], t: string) => list.filter((x) => x === t).length;
+          for (const t of new Set(a.rows)) {
+            if ((placed[t] ?? 0) - count(mineHere, t) + count(a.rows, t) > (owned[t] ?? 0)) {
+              return { status: 'over-bag' as const };
+            }
+          }
+          const now = ctx.nowAfterLock?.() ?? ctx.now;
+          const rev = Number(d.sections_rev ?? 0) + 1;
+          tx.update(beachRef(a.beachId), {
+            sections: a.rows.length ? a.rows.join(',') : null,
+            sections_rev: rev,
+          });
+          const sectionsCol = beachRef(a.beachId).collection('sections');
+          a.rows.forEach((itemId, row) => {
+            tx.set(sectionsCol.doc(String(row)), { itemId, ownerId: a.userId, placedAt: now });
+          });
+          for (let row = a.rows.length; row < Math.max(mineHere.length, a.rows.length); row++) {
+            tx.delete(sectionsCol.doc(String(row)));
+          }
+          return { status: 'saved' as const, rev };
+        });
+      },
+      sectionCounts: async (ctx, { userId, sectionIds }) => {
+        const [beaches, lots] = await Promise.all([ownerBeachesTx(userId), lotsOf(userId)]);
+        return sectionCountsOf(lots, beaches, sectionIds, ctx.now);
+      },
+      pierCounts: async (ctx, { userId }) => {
+        const [beaches, lots] = await Promise.all([ownerBeachesTx(userId), lotsOf(userId)]);
+        return pierCountsOf(lots, beaches, ctx.now);
+      },
+      // Lease doc read+write in one tx; a missing beach throws
+      // not-found (Postgres' sim_lease FK), never a dangling lease.
+      takeLease: async (ctx, { beachId, holder, force, ttlMs }) => {
+        if (!validId(beachId)) throw new StoreError('not-found', 'beaches.takeLease beach does not exist');
+        return runTx('beaches.takeLease', async (tx) => {
+          const [beach, lease] = await tx.getAll(beachRef(beachId), leaseRef(beachId));
+          if (!beach.exists) throw new StoreError('not-found', 'beaches.takeLease beach does not exist');
+          const cur = lease.exists ? (lease.data() as Doc) : null;
+          if (cur && cur.holder !== holder && Number(cur.expiresAt ?? 0) > ctx.now && !force) {
+            return { ok: false as const };
+          }
+          const expiresAt = ctx.now + ttlMs;
+          tx.set(leaseRef(beachId), { holder, expiresAt });
+          return { ok: true as const, expiresAt };
+        });
+      },
+      giveUpLease: async (_ctx, { beachId, holder }) => {
+        if (!validId(beachId)) return;
+        await runTx('beaches.giveUpLease', async (tx) => {
+          const lease = await tx.get(leaseRef(beachId));
+          if (lease.exists && (lease.data() as Doc).holder === holder) tx.delete(leaseRef(beachId));
+        });
+      },
+      leaseState: async (_ctx, { beachId }) => {
+        if (!validId(beachId)) return null;
+        const doc = await get(leaseRef(beachId));
+        if (!doc.exists) return null;
+        const d = doc.data() as Doc;
+        return { holder: String(d.holder ?? ''), expiresAt: Number(d.expiresAt ?? 0) };
+      },
       linkedNeighbor: async (_ctx, { beachId, side }) => linkedFs(beachId, side),
     } as BeechStore['beaches'],
-    economy: stubArea('economy', FIRESTORE_NOT_IMPLEMENTED_COMMANDS) as unknown as BeechStore['economy'],
+    economy: {
+      ...stubArea('economy', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      // Bag lots oldest first; unique-item provenance point-read and
+      // joined in (PG's LEFT JOIN). Expired/zero lots drop out.
+      inventory: async (ctx, { userId }) => {
+        const lots = liveLots(await lotsOf(userId), ctx.now).sort(
+          (x, y) => Number(x.data.acquiredAt ?? 0) - Number(y.data.acquiredAt ?? 0),
+        );
+        const itemIds = [...new Set(lots.map((l) => String(l.data.itemId ?? '')).filter(validId))];
+        const uniques = itemIds.length
+          ? ambientTx
+            ? await ambientTx.getAll(...itemIds.map((id) => db.collection('uniqueItems').doc(id)))
+            : await db.getAll(...itemIds.map((id) => db.collection('uniqueItems').doc(id)))
+          : [];
+        const byItem = new Map(uniques.filter((d) => d.exists).map((d) => [d.id, d.data() as Doc]));
+        const rows: InventoryRow[] = lots.map((l) => {
+          const u = byItem.get(String(l.data.itemId ?? ''));
+          return {
+            item: String(l.data.itemId ?? ''),
+            quantity: Number(l.data.quantity ?? 0),
+            source: String(l.data.source ?? ''),
+            acquiredAt: Number(l.data.acquiredAt ?? 0),
+            expiresAt: l.data.expiresAt == null ? null : Number(l.data.expiresAt),
+            ...(u && u.foundBy != null
+              ? { foundBy: String(u.foundBy), foundAt: Number(u.foundAt ?? 0) }
+              : {}),
+          };
+        });
+        return rows;
+      },
+      // Lots newest first (acquiredAt desc, lot id desc — PG's
+      // acquired_at DESC, id DESC; lot ids are the legacy row ids) +
+      // my unique items (uniqueItems(ownerId) index).
+      tradeBag: async (ctx, { userId }) => {
+        const lots = liveLots(await lotsOf(userId), ctx.now).sort((x, y) => {
+          const at = Number(y.data.acquiredAt ?? 0) - Number(x.data.acquiredAt ?? 0);
+          return at !== 0 ? at : Number(y.id) - Number(x.id) || (y.id < x.id ? -1 : 1);
+        });
+        const uniques = validId(userId)
+          ? await queryGet(db.collection('uniqueItems').where('ownerId', '==', userId))
+          : { docs: [] };
+        return {
+          lots: lots.map((l) => ({
+            item: String(l.data.itemId ?? ''),
+            quantity: Number(l.data.quantity ?? 0),
+            unitCents: l.data.unitCents == null ? null : Number(l.data.unitCents),
+          })),
+          uniqueItems: uniques.docs.map((d) => d.id),
+        };
+      },
+      ownedCounts: async (ctx, { userId }) => ownedCountsOf(await lotsOf(userId), ctx.now),
+      itemsElsewhere: async (_ctx, { userId, exceptBeachId }) =>
+        itemsElsewhereOf(await ownerBeachesTx(userId), exceptBeachId),
+      placedShort: async (ctx, { userId, beachId, placed }) => {
+        const [beach, beaches, lots] = await Promise.all([
+          validId(beachId) ? get(beachRef(beachId)) : Promise.resolve(null),
+          ownerBeachesTx(userId),
+          lotsOf(userId),
+        ]);
+        const stored =
+          beach?.exists ? ((beach.data() as Doc).items as Record<string, number>) ?? {} : {};
+        return placedShortOf(stored, placed, lots, beaches, beachId, ctx.now);
+      },
+    } as BeechStore['economy'],
     money: {
       ...stubArea('money', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       // Missing user -> {0, 0}: deliberate contract, see store.ts.

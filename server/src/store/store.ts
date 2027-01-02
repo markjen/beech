@@ -44,8 +44,11 @@
 // cascade saga / inventory-lot shapes are not yet committed); wave 4
 // (catalog) adds comments/submissions/offers/price-history; wave 5
 // (payments/webhooks) adds store/web/Steam settle, refund obligations,
-// promo/gift-card below (Firestore settle/revoke tracked in stubs.ts).
-// The rest throw
+// promo/gift-card (Firestore settle/revoke tracked in stubs.ts); wave 5
+// (save/editor + inventory reads) adds beaches.loadSand/saveSand/
+// saveSections/takeLease/giveUpLease/leaseState/sectionCounts/pierCounts
+// and economy.inventory/tradeBag/ownedCounts/itemsElsewhere/placedShort on both
+// backends. The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -220,15 +223,101 @@ export interface MyBeach {
   sectionsRev: number;
 }
 
+/** A beach's saved sand + save metadata (sendBeach / save probes).
+    sand is null for a beach that exists but was never saved; the whole
+    result is null for no such beach. items is the placed-item count map
+    the last save stored (distinct ids bounded by the save's object cap,
+    2,000 — in practice catalog-sized; Firestore keeps it on the beach
+    doc and the <=768 KiB sand bytes in beaches/{id}/sand/current, plan
+    §4.5, so shore lists never fetch the blob). */
+export interface SandSave {
+  location: string | null;
+  nx: number;
+  ny: number;
+  version: number;
+  updatedAt: number | null;
+  epoch: number;
+  simulatedUntil: number | null;
+  items: Record<string, number>;
+  sand: Uint8Array | null;
+}
+
+export type SaveSandResult =
+  | { status: 'saved'; version: number; epoch: number }
+  | { status: 'fenced' | 'leased' | 'restored' | 'not-found' }
+  | { status: 'over-bag'; short: { item: string; need: number; have: number }[] };
+
+export type SaveSectionsResult =
+  | { status: 'saved'; rev: number }
+  | { status: 'fenced' | 'not-found' | 'stale-rev' | 'over-bag' };
+
+/** One bag row as GET /inventory serves it (a lot since migration 56). */
+export interface InventoryRow {
+  item: string;
+  quantity: number;
+  source: string;
+  acquiredAt: number;
+  expiresAt: number | null;
+  foundBy?: string;
+  foundAt?: number;
+}
+
 export interface Beaches {
   /** Shore read exemplar (pg.ts): beach node by its 6-char shore code.
       Write-set bound: 0 writes; reads ≤1 beach. */
   byCode(ctx: CommandContext, a: { code: string }): Promise<NodeRow | null>;
   /** Same projection as byCode, by beach id. 0 writes; reads ≤1 beach. */
   byId(ctx: CommandContext, a: { beachId: BeachId }): Promise<NodeRow | null>;
-  loadSand(ctx: CommandContext, a: { beachId: BeachId }): Promise<Dto | null>;
-  saveSand(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; editToken: string; sand: Uint8Array; items: Record<string, number>; objects: number }): Promise<'saved' | 'fenced' | 'over-bag' | 'not-found'>;
-  takeLease(ctx: CommandContext, a: { beachId: BeachId; holder: string; force: boolean }): Promise<{ ok: true; expiresAt: number } | { ok: false }>;
+  /** Saved sand + metadata, or null for no such beach (sand null =
+      never saved). 0 writes; Firestore reads beach doc + sand/current
+      subdoc in one snapshot so version/epoch/items never pair with
+      another save's bytes. */
+  loadSand(ctx: CommandContext, a: { beachId: BeachId }): Promise<SandSave | null>;
+  /** The save write itself, one transaction holding the player's lock:
+      fencing first (lease claim/renew when leaseHolder is set, else
+      the edit-session token must still be current — read inside the
+      tx, so a claim/takeover cannot land between check and write),
+      then the within-bag validation (placedShort's reads, same tx),
+      then the epoch compare-and-set update (epoch null = unchecked,
+      as an app that sends no epoch header). Caller resolved ownership
+      and validated the blob/grid; snapshots and stale-app probes stay
+      in the handler, before this. A lease claim/renewal commits even
+      on 'over-bag'/'restored', as today (the claim precedes the
+      checks inside the tx). ctx.now is updated_at; simulatedUntil is
+      the caller's live clock. Write-set bound: 1 beach row/doc +
+      <=1 sand subdoc + <=1 lease row/doc. */
+  saveSand(ctx: CommandContext, a: {
+    beachId: BeachId; userId: UserId;
+    editToken: string | null; leaseHolder: string | null; leaseTtlMs: number;
+    location: string; nx: number; ny: number;
+    sand: Uint8Array; items: Record<string, number>;
+    epoch: number | null; simulatedUntil: number;
+  }): Promise<SaveSandResult>;
+  /** Replace the inland-sections layout made from revision `rev`, one
+      transaction holding the player's lock: edit-session fencing read
+      inside the tx, sections_rev compare-and-set ('stale-rev' — a
+      second device's change is not silently undone), placed-vs-owned
+      validation counting every other beach, rows replaced, revision
+      bumped. Caller validated row ids/count and token presence.
+      Write-set bound: <=4 section row inserts/sets + <=4 stale row
+      deletes (SECTION_ROWS) + 1 beach row/doc (sections denorm +
+      sections_rev). */
+  saveSections(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; editToken: string; rows: string[]; rev: number; sectionIds: readonly string[] }): Promise<SaveSectionsResult>;
+  /** Per section type: owned (unexpired lots) and placed (all my
+      beaches). 0 writes. */
+  sectionCounts(ctx: CommandContext, a: { userId: UserId; sectionIds: readonly string[] }): Promise<{ owned: Record<string, number>; placed: Record<string, number> }>;
+  /** Piers owned (unexpired lots) and placed (all my beaches). 0 writes. */
+  pierCounts(ctx: CommandContext, a: { userId: UserId }): Promise<{ owned: number; placed: number }>;
+  /** Take/renew a beach's save lease: grant when none, lapsed, already
+      mine, or forced; one statement/tx so two takes cannot both win.
+      The caller holds the player's lock (or composes in transact) so
+      a take cannot land between a save's lease claim and its write.
+      Write-set bound: <=1 lease row/doc. */
+  takeLease(ctx: CommandContext, a: { beachId: BeachId; holder: string; force: boolean; ttlMs: number }): Promise<{ ok: true; expiresAt: number } | { ok: false }>;
+  /** Give the lease up; only its holder can. Write-set: <=1 delete. */
+  giveUpLease(ctx: CommandContext, a: { beachId: BeachId; holder: string }): Promise<void>;
+  /** Current lease holder/expiry, for the save fast-refusal. 0 writes. */
+  leaseState(ctx: CommandContext, a: { beachId: BeachId }): Promise<{ holder: string; expiresAt: number } | null>;
   /** Atomic mutual link step (the ask/accept/block checks stay in the
       handler, as today): both beaches locked in id order, paired check,
       both neighbor rows, obsolete requests deleted — one transaction.
@@ -318,7 +407,25 @@ export type TradeInResult =
   | { status: 'request-conflict' };
 
 export interface Economy {
-  inventory(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
+  /** The bag: unexpired lots, oldest first, unique-item provenance
+      joined in. 0 writes; reads the user's inventory lots (+
+      uniqueItems point reads on Firestore). */
+  inventory(ctx: CommandContext, a: { userId: UserId }): Promise<InventoryRow[]>;
+  /** Trade-in bag read: unexpired lots newest first with per-unit
+      values, plus the item ids that are one-of-a-kind mine (never
+      tradeable). 0 writes. */
+  tradeBag(ctx: CommandContext, a: { userId: UserId }): Promise<{ lots: { item: string; quantity: number; unitCents: number | null }[]; uniqueItems: string[] }>;
+  /** What you own of each item (unexpired lots summed). 0 writes. */
+  ownedCounts(ctx: CommandContext, a: { userId: UserId }): Promise<Record<string, number>>;
+  /** What's placed on your beaches other than `exceptBeachId`, plus
+      every pier/section row you own (those count across ALL beaches,
+      target included — today's itemsElsewhere quirk, preserved).
+      0 writes. */
+  itemsElsewhere(ctx: CommandContext, a: { userId: UserId; exceptBeachId: BeachId }): Promise<Record<string, number>>;
+  /** What a save placing `placed` on this beach is short of, beyond
+      what the beach already holds (checkpoints.saveShort). 0 writes;
+      the same reads saveSand re-checks inside its transaction. */
+  placedShort(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; placed: Record<string, number> }): Promise<{ item: string; need: number; have: number }[]>;
   claimPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<'granted' | 'cooling-down'>;
   claimPaidPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<Dto>;
   recordDigFind(ctx: CommandContext, a: { userId: UserId; beachId?: BeachId; found: string | null; meterM: number }): Promise<Dto>;

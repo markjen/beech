@@ -126,11 +126,8 @@ import {
   countObjects,
   dropMissing,
   inspectBlob,
-  nothingGrew,
   sandDiff,
-  saveShort,
   shortfall,
-  type Short,
 } from './checkpoints.js';
 import {
   CASTLE_DESIGNS_MAX,
@@ -163,7 +160,7 @@ import {
   ladderReward,
 } from './referrals.js';
 import { createRateLimiter, logEvent, parseClientEvent, routeLabel } from './observability.js';
-import { createLiveBeaches, giveUpLease, liveConfig, takeLease, type LiveConfig } from './liveBeach.js';
+import { createLiveBeaches, LEASE_TTL_MS, liveConfig, type LiveConfig } from './liveBeach.js';
 import { createPaymentToken, payStationUrl, verifyWebhookSignature, xsollaError, type CreateToken, type XsollaConfig, type XsollaWebhook } from './xsolla.js';
 import { createCheckoutSession, verifyStripeSignature, type CreateCheckoutSession, type StripeConfig, type StripeEvent } from './stripe.js';
 import { finalizeSteamTxn, initSteamTxn, type SteamStoreConfig } from './steamStore.js';
@@ -919,19 +916,9 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       logEvent('catchup_failed', { beach: beachId, error: String(e) }, 'ERROR');
     }
     const loadStart = performance.now();
-    const rows = await db.query<{
-      location: string;
-      nx: number;
-      ny: number;
-      version: number;
-      updated_at: string;
-      epoch: number;
-      simulated_until: string | null;
-      sand: unknown;
-    }>('SELECT location, nx, ny, version, updated_at, epoch, simulated_until, sand FROM beach WHERE id = $1 AND sand IS NOT NULL', [beachId], 'beach.load');
-    const row = rows[0];
-    if (!row) return c.json({ error: 'no saved beach yet' }, 404);
-    const bytes = toBytes(row.sand);
+    const row = await store.beaches.loadSand(sctx(), { beachId });
+    if (!row?.sand) return c.json({ error: 'no saved beach yet' }, 404);
+    const bytes = row.sand;
     // Payload size + DB time, so a slow load can be correlated with the
     // beach's bytes (no ids — the load path is per-beach by construction).
     logEvent('beach_load', { bytes: bytes.byteLength, duration_ms: Math.round((performance.now() - loadStart) * 10) / 10 });
@@ -939,13 +926,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       headers: {
         'Content-Type': 'application/octet-stream',
         'Cache-Control': 'no-store',
-        'X-Beach-Location': row.location,
+        'X-Beach-Location': String(row.location),
         'X-Beach-Nx': String(row.nx),
         'X-Beach-Ny': String(row.ny),
         'X-Beach-Version': String(row.version),
-        'X-Beach-Updated': String(row.updated_at),
+        'X-Beach-Updated': String(row.updatedAt),
         'X-Beach-Epoch': String(row.epoch),
-        'X-Beach-Simulated-Until': String(row.simulated_until ?? row.updated_at),
+        'X-Beach-Simulated-Until': String(row.simulatedUntil ?? row.updatedAt),
       },
     });
   };
@@ -1074,23 +1061,6 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     }
   };
 
-  /**
-   * What a save holds beyond the bag. Only counts that go up are checked,
-   * so most saves cost no query. Whatever this beach already holds stays
-   * allowed (things since gifted away, refunded or expired keep their
-   * place), and the app saves its other beaches and retries once on a
-   * refusal, which settles a move across a seam whose two saves arrived in
-   * the wrong order (docs/MULTI_BEACH.md).
-   */
-  const overBag = async (user: string, beachId: string, placed: Record<string, number>, q: Db = db): Promise<Short[]> => {
-    const row = (await q.query<{ items: Record<string, number> | string | null }>('SELECT items FROM beach WHERE id = $1', [beachId]))[0];
-    const stored = jsonMap(row?.items);
-    if (nothingGrew(placed, stored)) return [];
-    const owned = await ownedItems(user, q);
-    const elsewhere = await itemsElsewhere(user, beachId, q);
-    return saveShort(placed, stored, owned, elsewhere);
-  };
-
   const saveBeach = async (c: Context<Env>, beachId: string) => {
     const location = (c.req.header('X-Beach-Location') ?? '').slice(0, 40);
     const nx = Number(c.req.header('X-Beach-Nx'));
@@ -1147,12 +1117,8 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // snapshot is taken; the transaction below checks again.
     const holder = (c.req.header('X-Lease-Holder') ?? '').slice(0, 128) || null;
     if (holder) {
-      const leased = await db.query<{ holder: string; expires_at: string }>(
-        'SELECT holder, expires_at FROM sim_lease WHERE beach_id = $1',
-        [beachId],
-      );
-      const row = leased[0];
-      if (row && row.holder !== holder && Number(row.expires_at) > liveClock()) fail(409, 'lease');
+      const row = await store.beaches.leaseState(sctx(), { beachId });
+      if (row && row.holder !== holder && row.expiresAt > liveClock()) fail(409, 'lease');
     } else {
       // only the current editor may save: an older tab or device, or an app
       // too old to send the token, must not overwrite what the editor has done
@@ -1166,14 +1132,14 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // X-Beach-Max. Loading a beach that holds more, they kept only the first
     // 400, so their save would drop the rest for good: refuse it ("reload").
     if (!c.req.header('X-Beach-Max')) {
-      const cur = (await db.query<{ sand: unknown }>('SELECT sand FROM beach WHERE id = $1 AND sand IS NOT NULL', [beachId]))[0];
-      if (cur && countObjects(toBytes(cur.sand)) > OLD_MAX_OBJECTS) outdated(c, 'no X-Beach-Max');
+      const cur = await store.beaches.loadSand(sctx(), { beachId });
+      if (cur?.sand && countObjects(cur.sand) > OLD_MAX_OBJECTS) outdated(c, 'no X-Beach-Max');
     }
     // Apps from before sand rows inland send no X-Beach-Deep. Loading a beach
     // saved deeper, they squeezed it into the square: refuse their save.
     if (!c.req.header('X-Beach-Deep')) {
-      const cur = (await db.query<{ nx: number; ny: number }>('SELECT nx, ny FROM beach WHERE id = $1 AND sand IS NOT NULL', [beachId]))[0];
-      if (cur && Number(cur.ny) > Number(cur.nx)) outdated(c, 'no X-Beach-Deep');
+      const cur = await store.beaches.loadSand(sctx(), { beachId });
+      if (cur?.sand && cur.ny > cur.nx) outdated(c, 'no X-Beach-Deep');
     }
     const epochHeader = c.req.header('X-Beach-Epoch');
     const epoch = epochHeader === undefined || epochHeader === '' ? null : Number(epochHeader);
@@ -1185,12 +1151,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     // below stays as the race backstop (a restore landing between this
     // check and the UPDATE).
     if (epoch !== null) {
-      const cur = (await db.query<{ epoch: number }>('SELECT epoch FROM beach WHERE id = $1', [beachId]))[0];
-      if (cur && Number(cur.epoch) > epoch) fail(409, 'restored');
+      const cur = await store.beaches.loadSand(sctx(), { beachId });
+      if (cur && cur.epoch > epoch) fail(409, 'restored');
     }
     // within the bag: a save can't put more of a thing on this beach than
     // you own, less what's on your other beaches (as a restore checks)
-    const short = await overBag(c.get('user').id, beachId, placed);
+    const short = await store.economy.placedShort(sctx(), { userId: c.get('user').id, beachId, placed });
     if (short.length) {
       logEvent('save_over_bag', { items: short.length }, 'WARNING');
       return c.json({ error: 'short', short }, 409);
@@ -1203,46 +1169,45 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (!big.large) await maybeAutoSave(beachId, c.get('user').id, now);
     const saveStart = performance.now();
     // the checks above answer most refusals before any snapshot is taken;
-    // the lease (or token) and the bag are checked again here, with the write
-    const writeSave = async (tx: Db): Promise<{ short: Short[]; rows: { version: number; epoch: number }[]; leased?: boolean }> => {
-      const shortNow = await overBag(c.get('user').id, beachId, placed, tx);
-      if (shortNow.length) return { short: shortNow, rows: [] as { version: number; epoch: number }[] };
-      const rows = await tx.query<{ version: number; epoch: number }>(
-        `UPDATE beach SET location = $2, nx = $3, ny = $4, version = version + 1, updated_at = $5, sand = $6, items = $7, simulated_until = $9
-          WHERE id = $1 AND ($8::int IS NULL OR epoch <= $8::int) RETURNING version, epoch`,
-        [beachId, location, nx, ny, now, bytes, JSON.stringify(placed), epoch, liveClock()],
-        'beach.save',
-      );
-      return { short: [] as Short[], rows };
-    };
-    // A lease holder's save claims the lease first, in the same transaction
-    // as the write, so a forced takeover cannot land between the claim and
-    // the write (specs/tla/BeachEditing.tla, SaveAtomic). The claim also
-    // renews the lease, so saving is itself a renewal.
-    const written = holder
-      ? await withPlayerWriteLock(c.get('user').id, async (tx) => {
-          const claimed = await takeLease(tx, beachId, holder, false, liveClock());
-          if (!claimed.ok) return { short: [] as Short[], rows: [] as { version: number; epoch: number }[], leased: false };
-          return { ...(await writeSave(tx)), leased: true };
-        })
-      : await asEditor(c, writeSave);
-    if (holder && written.leased === false) fail(409, 'lease');
-    if (written.short.length) {
-      logEvent('save_over_bag', { items: written.short.length }, 'WARNING');
-      return c.json({ error: 'short', short: written.short }, 409);
-    }
-    const rows = written.rows;
+    // the lease (or token) and the bag are checked again inside the
+    // save transaction, with the write (beaches.saveSand): a lease
+    // holder's save claims/renews the lease in that transaction, so a
+    // forced takeover cannot land between the claim and the write
+    // (specs/tla/BeachEditing.tla, SaveAtomic), and an edit-token save
+    // re-reads the fencing token under the player's lock.
+    const written = await store.beaches.saveSand(
+      { now, nowAfterLock: liveClock },
+      {
+        beachId,
+        userId: c.get('user').id,
+        editToken: holder ? null : (c.req.header('X-Edit-Token') ?? null),
+        leaseHolder: holder,
+        leaseTtlMs: LEASE_TTL_MS,
+        location,
+        nx,
+        ny,
+        sand: bytes,
+        items: placed,
+        epoch,
+        simulatedUntil: liveClock(),
+      },
+    );
     // Payload size + DB time, so a slow PUT /sand can be correlated with
     // the beach's bytes (no ids — the save path is per-beach by construction).
     logEvent('beach_save', { bytes: bytes.byteLength, duration_ms: Math.round((performance.now() - saveStart) * 10) / 10 });
-    if (!rows[0]) {
-      if ((await db.query('SELECT 1 FROM beach WHERE id = $1', [beachId])).length) fail(409, 'restored');
-      fail(404, 'no such beach');
+    if (written.status === 'leased') return fail(409, 'lease');
+    if (written.status === 'fenced') return fail(409, 'fenced');
+    if (written.status === 'over-bag') {
+      logEvent('save_over_bag', { items: written.short.length }, 'WARNING');
+      return c.json({ error: 'short', short: written.short }, 409);
     }
+    if (written.status === 'restored') return fail(409, 'restored');
+    if (written.status === 'not-found') return fail(404, 'no such beach');
+    if (written.status !== 'saved') return fail(500, 'save failed');
     return c.json({
-      version: rows[0].version,
+      version: written.version,
       updatedAt: now,
-      epoch: Number(rows[0].epoch),
+      epoch: written.epoch,
       ...(big.large ? { largeEdit: true, largeEditCheckpoint: big.snapshotted } : {}),
     });
   };
@@ -1276,14 +1241,16 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       .json()
       .then((b) => (b as { force?: unknown }).force === true)
       .catch(() => false);
-    const taken = await withPlayerWriteLock(c.get('user').id, (tx) => takeLease(tx, beachId, holder, force, liveClock()));
+    const taken = await withPlayerWriteLock(c.get('user').id, (tx) =>
+      createPgStore(tx).beaches.takeLease({ now: liveClock() }, { beachId, holder, force, ttlMs: LEASE_TTL_MS }),
+    );
     if (!taken.ok) return c.json({ error: 'lease' }, 409);
     return c.json({ ok: true, expiresAt: taken.expiresAt });
   };
   const unlease = async (c: Context<Env>, beachId: string) => {
     const holder = (c.req.header('X-Lease-Holder') ?? '').slice(0, 128);
     if (!holder) fail(400, 'expected X-Lease-Holder');
-    await giveUpLease(db, beachId, holder);
+    await store.beaches.giveUpLease(sctx(), { beachId, holder });
     return c.body(null, 204);
   };
   app.post('/beach/lease', requireUser, async (c) => lease(c, await homeOf(c.get('user').id)));
@@ -1497,32 +1464,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   // what you own beyond the free items (empty until the shop and pulls exist)
   app.get('/inventory', requireUser, async (c) => {
-    const rows = await db.query<{
-      item_id: string;
-      quantity: number;
-      source: string;
-      acquired_at: string;
-      expires_at: string | null;
-      found_by: string | null;
-      found_at: string | null;
-    }>(
-      `SELECT i.item_id, i.quantity, i.source, i.acquired_at, i.expires_at, u.found_by, u.found_at
-         FROM inventory i LEFT JOIN unique_items u ON u.item_id = i.item_id
-        WHERE i.user_id = $1 AND i.quantity > 0 AND (i.expires_at IS NULL OR i.expires_at > $2)
-        ORDER BY i.acquired_at`,
-      [c.get('user').id, Date.now()],
-    );
-    return c.json({
-      items: rows.map((r) => ({
-        item: r.item_id,
-        quantity: Number(r.quantity),
-        source: r.source,
-        acquiredAt: Number(r.acquired_at),
-        expiresAt: r.expires_at === null ? null : Number(r.expires_at),
-        // one of a kind: who found it first
-        ...(r.found_by !== null ? { foundBy: r.found_by, foundAt: Number(r.found_at) } : {}),
-      })),
-    });
+    return c.json({ items: await store.economy.inventory(sctx(), { userId: c.get('user').id }) });
   });
 
   // ---------------------------------------------------------------- the shore
@@ -2335,7 +2277,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
 
   app.get('/beaches/mine', requireUser, async (c) => {
     const me = c.get('user').id;
-    const [beaches, allowed, piers, sections] = await Promise.all([myBeaches(me), allowance(me), pierCounts(me), sectionCounts(me)]);
+    const [beaches, allowed, piers, sections] = await Promise.all([
+      myBeaches(me),
+      allowance(me),
+      store.beaches.pierCounts(sctx(), { userId: me }),
+      store.beaches.sectionCounts(sctx(), { userId: me, sectionIds: SECTION_IDS }),
+    ]);
     return c.json({ allowance: allowed, cap: BEACH_CAP, beaches, piers, sections });
   });
 
@@ -2395,18 +2342,6 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // docs/PIERS.md, specs/tla/Piers.tla. A pier is a bag item ('pier', bought
   // with beech bucks); a beach_piers row lands one on a beach. Rows count as
   // placed against what's owned, so the bag, trade-ins and gifts see them.
-  /** piers you own, and how many are on beaches (active or paused) */
-  const pierCounts = async (user: string, q: Db = db): Promise<{ owned: number; placed: number }> => {
-    const r = (
-      await q.query<{ owned: string | null; placed: string }>(
-        `SELECT (SELECT SUM(quantity) FROM inventory WHERE user_id = $1 AND item_id = 'pier' AND quantity > 0 AND (expires_at IS NULL OR expires_at > $2)) AS owned,
-                (SELECT COUNT(*) FROM beach_piers WHERE owner_id = $1) AS placed`,
-        [user, clock()],
-      )
-    )[0];
-    return { owned: Number(r?.owned ?? 0), placed: Number(r?.placed ?? 0) };
-  };
-
   // Land: one transaction holding the player's lock (with the edit token
   // check), the beach's row, and its two links and the beaches on them
   // (FOR SHARE), so an unlink or a deletion of a supporting beach can't land
@@ -2426,11 +2361,11 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       const own = (s: Side) => sides.some((r) => r.side === s && r.owner_id === me);
       if (!own('left') || !own('right')) fail(409, 'a pier needs one of your beaches on each side');
       if ((await tx.query('SELECT 1 FROM beach_piers WHERE beach_id = $1', [id])).length) fail(409, 'this beach already has a pier');
-      const { owned, placed } = await pierCounts(me, tx);
+      const { owned, placed } = await createPgStore(tx).beaches.pierCounts(sctx(), { userId: me });
       if (owned <= placed) fail(409, 'no pier in your bag');
       await tx.query('INSERT INTO beach_piers (beach_id, owner_id, placed_at) VALUES ($1, $2, $3)', [id, me, clock()]);
     });
-    return c.json({ pier: 'active', piers: await pierCounts(me) });
+    return c.json({ pier: 'active', piers: await store.beaches.pierCounts(sctx(), { userId: me }) });
   });
 
   // Lift: active or paused, the pier goes back to the bag.
@@ -2441,7 +2376,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       const gone = await tx.query('DELETE FROM beach_piers WHERE beach_id = $1 AND owner_id = $2 RETURNING beach_id', [id, me]);
       if (!gone.length) fail(404, 'no pier on this beach');
     });
-    return c.json({ pier: null, piers: await pierCounts(me) });
+    return c.json({ pier: null, piers: await store.beaches.pierCounts(sctx(), { userId: me }) });
   });
 
   // ---------------------------------------------------------------- inland sections
@@ -2449,19 +2384,6 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   // item ('section-*', bought with beech bucks); beach_sections rows place
   // them in rows behind a beach. Rows count as placed against what's owned,
   // per type, so the bag, trade-ins and gifts see them.
-  /** per section type: how many you own, and how many are on your beaches */
-  const sectionCounts = async (user: string, q: Db = db): Promise<{ owned: Record<string, number>; placed: Record<string, number> }> => {
-    // one after the other: `q` may be a transaction's single connection
-    const owned = await q.query<{ item_id: string; n: string }>(
-      `SELECT item_id, SUM(quantity) AS n FROM inventory
-        WHERE user_id = $1 AND item_id = ANY($2) AND quantity > 0 AND (expires_at IS NULL OR expires_at > $3) GROUP BY item_id`,
-      [user, SECTION_IDS, clock()],
-    );
-    const placed = await q.query<{ item_id: string; n: string }>('SELECT item_id, COUNT(*) AS n FROM beach_sections WHERE owner_id = $1 GROUP BY item_id', [user]);
-    const map = (rows: { item_id: string; n: string }[]) => Object.fromEntries(rows.map((r) => [r.item_id, Number(r.n)]));
-    return { owned: map(owned), placed: map(placed) };
-  };
-
   // Write (InlandSections.tla): the whole layout in one request, made from
   // the layout at `rev`. One transaction holding the player's lock (asEditor,
   // with the edit token) and the beach row: the revision must still match
@@ -2478,26 +2400,28 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
     if (!Number.isInteger(rev)) fail(400, 'say which layout this was made from');
     const want = rows as string[];
     if (want.length > SECTION_ROWS) fail(409, `a beach has room for ${SECTION_ROWS} sections`);
-    const out = await asEditor(c, async (tx) => {
-      const [b] = await tx.query<{ sections_rev: number }>('SELECT sections_rev FROM beach WHERE id = $1 FOR NO KEY UPDATE', [id]);
-      if (!b) fail(404, 'no such beach');
-      if (Number(b.sections_rev) !== rev) fail(409, 'this beach changed: look again');
-      const here = await tx.query<{ item_id: string }>('SELECT item_id FROM beach_sections WHERE beach_id = $1', [id]);
-      const { owned, placed } = await sectionCounts(me, tx);
-      const count = (list: string[], t: string) => list.filter((x) => x === t).length;
-      const mineHere = here.map((r) => r.item_id);
-      for (const t of new Set(want)) {
-        if ((placed[t] ?? 0) - count(mineHere, t) + count(want, t) > (owned[t] ?? 0)) fail(409, 'not enough of that section in your bag');
-      }
-      const now = clock();
-      await tx.query('DELETE FROM beach_sections WHERE beach_id = $1', [id]);
-      for (let i = 0; i < want.length; i++) {
-        await tx.query('INSERT INTO beach_sections (beach_id, row, owner_id, item_id, placed_at) VALUES ($1, $2, $3, $4, $5)', [id, i, me, want[i], now]);
-      }
-      const [next] = await tx.query<{ sections_rev: number }>('UPDATE beach SET sections_rev = sections_rev + 1 WHERE id = $1 RETURNING sections_rev', [id]);
-      return Number(next.sections_rev);
+    // no token at all: an app from before edit sessions (426, as
+    // requireEditToken); a stale one is fenced inside the save tx
+    const sent = c.req.header('X-Edit-Token');
+    if (!sent) outdated(c, 'no X-Edit-Token');
+    const out = await store.beaches.saveSections(sctx(), {
+      beachId: id,
+      userId: me,
+      editToken: sent!,
+      rows: want,
+      rev: rev as number,
+      sectionIds: SECTION_IDS,
     });
-    return c.json({ rows: want, rev: out, sections: await sectionCounts(me) });
+    if (out.status === 'fenced') return fail(409, 'fenced');
+    if (out.status === 'not-found') return fail(404, 'no such beach');
+    if (out.status === 'stale-rev') return fail(409, 'this beach changed: look again');
+    if (out.status === 'over-bag') return fail(409, 'not enough of that section in your bag');
+    if (out.status !== 'saved') return fail(500, 'sections save failed');
+    return c.json({
+      rows: want,
+      rev: out.rev,
+      sections: await store.beaches.sectionCounts(sctx(), { userId: me, sectionIds: SECTION_IDS }),
+    });
   });
 
   app.get('/beaches/mine/:id/sand', requireUser, async (c) => sendBeach(c, await mine(c, c.req.param('id'))));
@@ -2593,30 +2517,13 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   const makeLimiter = createRateLimiter(60, 3600000);
   const restoreLimiter = createRateLimiter(30, 3600000);
 
-  /** what you own of each non-free item (unexpired) */
-  const ownedItems = async (user: string, q: Db = db): Promise<Record<string, number>> => {
-    const rows = await q.query<{ item_id: string; n: string }>(
-      `SELECT item_id, SUM(quantity) AS n FROM inventory WHERE user_id = $1 AND quantity > 0 AND (expires_at IS NULL OR expires_at > $2) GROUP BY item_id`,
-      [user, clock()],
-    );
-    return Object.fromEntries(rows.map((r) => [r.item_id, Number(r.n)]));
-  };
-  /** what's on your beaches other than `except` */
-  const itemsElsewhere = async (user: string, except: string, q: Db = db): Promise<Record<string, number>> => {
-    const rows = await q.query<{ items: Record<string, number> | string }>('SELECT items FROM beach WHERE owner_id = $1 AND id <> $2', [user, except]);
-    const out: Record<string, number> = {};
-    for (const r of rows) for (const [k, v] of Object.entries(jsonMap(r.items))) out[k] = (out[k] ?? 0) + Number(v);
-    // piers aren't in any save: they're placed by beach_piers rows (docs/PIERS.md)
-    const piers = Number((await q.query<{ n: string }>('SELECT COUNT(*) AS n FROM beach_piers WHERE owner_id = $1', [user]))[0]?.n ?? 0);
-    if (piers) out.pier = (out.pier ?? 0) + piers;
-    // nor are inland sections: beach_sections rows (docs/INLAND_SECTIONS.md)
-    const secs = await q.query<{ item_id: string; n: string }>('SELECT item_id, COUNT(*) AS n FROM beach_sections WHERE owner_id = $1 GROUP BY item_id', [user]);
-    for (const r of secs) out[r.item_id] = (out[r.item_id] ?? 0) + Number(r.n);
-    return out;
-  };
+  // Placed-item validation reads (economy.ownedCounts/itemsElsewhere):
+  // what you own of each item, and what's on your beaches other than
+  // the target (piers/sections count across all beaches, as before).
   const fitOf = async (user: string, need: Record<string, number>, target: string, q: Db = db) => {
-    const owned = await ownedItems(user, q);
-    const elsewhere = await itemsElsewhere(user, target, q);
+    const bound = createPgStore(q);
+    const owned = await bound.economy.ownedCounts({ now: clock() }, { userId: user });
+    const elsewhere = await bound.economy.itemsElsewhere(sctx(), { userId: user, exceptBeachId: target });
     return { need, owned, elsewhere, short: shortfall(need, owned, elsewhere) };
   };
 
@@ -3899,26 +3806,18 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
   app.get('/bag', requireUser, async (c) => {
     const me = c.get('user').id;
     const now = clock();
-    const rows = await db.query<{ item_id: string; quantity: number; unit_cents: number | null }>(
-      `SELECT item_id, quantity, unit_cents FROM inventory
-        WHERE user_id = $1 AND quantity > 0 AND (expires_at IS NULL OR expires_at > $2)
-        ORDER BY acquired_at DESC, id DESC`,
-      [me, now],
-    );
-    const placed = await itemsElsewhere(me, NO_BEACH);
-    const [count, uniques] = await Promise.all([
-      beachCount(me),
-      db.query<{ item_id: string }>('SELECT item_id FROM unique_items WHERE owner_id = $1', [me]),
-    ]);
-    const unique = new Set(uniques.map((u) => u.item_id));
+    const { lots: rows, uniqueItems } = await store.economy.tradeBag({ now }, { userId: me });
+    const placed = await store.economy.itemsElsewhere(sctx(), { userId: me, exceptBeachId: NO_BEACH });
+    const count = await beachCount(me);
+    const unique = new Set(uniqueItems);
     const items = new Map<string, { item: string; owned: number; placed: number; values: number[] }>();
     for (const r of rows) {
-      const list = listBucks(r.item_id);
-      if (list === null || unique.has(r.item_id)) continue;
-      const e = items.get(r.item_id) ?? { item: r.item_id, owned: 0, placed: r.item_id === 'beach' ? Math.max(0, count - 1) : (placed[r.item_id] ?? 0), values: [] };
-      e.owned += Number(r.quantity);
-      for (let i = 0; i < Number(r.quantity) && e.values.length < 50; i++) e.values.push(r.unit_cents === null ? list : centsToBucks(Number(r.unit_cents)));
-      items.set(r.item_id, e);
+      const list = listBucks(r.item);
+      if (list === null || unique.has(r.item)) continue;
+      const e = items.get(r.item) ?? { item: r.item, owned: 0, placed: r.item === 'beach' ? Math.max(0, count - 1) : (placed[r.item] ?? 0), values: [] };
+      e.owned += r.quantity;
+      for (let i = 0; i < r.quantity && e.values.length < 50; i++) e.values.push(r.unitCents === null ? list : centsToBucks(r.unitCents));
+      items.set(r.item, e);
     }
     return c.json({
       items: [...items.values()].map((e) => ({ ...e, free: Math.max(0, e.owned - e.placed) })),

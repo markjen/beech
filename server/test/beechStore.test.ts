@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 143 declared - 98
-    // implemented = 45 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 152 declared - 111
+    // implemented = 41 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -211,9 +211,14 @@ describe('BeechStore exemplars (Postgres)', () => {
       'money.cancelSteamOrder', 'money.markSteamOrderRefunded',
       'money.claimPromo', 'money.promoPreview', 'money.giftCardState',
       'money.redeemGiftCard', 'money.issueGiftCard',
+      'beaches.loadSand', 'beaches.saveSand', 'beaches.saveSections',
+      'beaches.sectionCounts', 'beaches.pierCounts', 'beaches.takeLease',
+      'beaches.giveUpLease', 'beaches.leaseState', 'economy.inventory',
+      'economy.tradeBag', 'economy.ownedCounts', 'economy.itemsElsewhere',
+      'economy.placedShort',
     ];
-    expect(declared.length).toBe(143);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(45);
+    expect(declared.length).toBe(152);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(41);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -1149,5 +1154,152 @@ describe('BeechStore wave 5 payments/webhooks (Postgres)', () => {
     });
     await store.money.cancelSteamOrder(ctx, { orderId: order2, userId: buyer });
     expect((await store.money.steamOrder(ctx, { orderId: order2, userId: buyer }))?.status).toBe('canceled');
+describe('BeechStore wave 5 save/editor + inventory reads (Postgres)', () => {
+  const SECTION_IDS = ['section-sand', 'section-boardwalk'];
+  async function seedBeach(owner: string, code: string, items: Record<string, number> = {}): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at, items) VALUES ($1, $2, $3, $4, false, $5, $6)',
+      [id, owner, code, 'Save Tester', ctx.now, JSON.stringify(items)],
+    );
+    return id;
+  }
+  async function seedLot(user: string, item: string, quantity: number, opts: { expiresAt?: number | null; unitCents?: number | null; acquiredAt?: number } = {}) {
+    await db.query(
+      'INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at, unit_cents) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      [user, item, quantity, 'shop', opts.acquiredAt ?? ctx.now, opts.expiresAt ?? null, opts.unitCents ?? null],
+    );
+  }
+  const saveArgs = (beachId: string, userId: string, over: Record<string, unknown> = {}) => ({
+    beachId, userId, editToken: 'tok-1', leaseHolder: null, leaseTtlMs: 60_000,
+    location: 'cove', nx: 32, ny: 32, sand: new Uint8Array([1, 2, 3]),
+    items: {}, epoch: null, simulatedUntil: ctx.now, ...over,
+  });
+
+  it('saveSand: fencing, epoch CAS, over-bag, loadSand round-trip', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beach = await seedBeach(owner, 'SAVE01', { chair: 1 });
+    await seedLot(owner, 'chair', 2);
+    // No edit session yet: fenced, nothing written.
+    expect(await store.beaches.saveSand(ctx, saveArgs(beach, owner))).toEqual({ status: 'fenced' });
+    await store.accounts.claimEditSession(ctx, { userId: owner, token: 'tok-1' });
+    // Placing 3 chairs with 2 owned (1 already here) is over-bag.
+    expect(await store.beaches.saveSand(ctx, saveArgs(beach, owner, { items: { chair: 3 } })))
+      .toEqual({ status: 'over-bag', short: [{ item: 'chair', need: 3, have: 2 }] });
+    expect(await store.economy.placedShort(ctx, { userId: owner, beachId: beach, placed: { chair: 3 } }))
+      .toEqual([{ item: 'chair', need: 3, have: 2 }]);
+    // Keeping what's here is always allowed, even unowned.
+    const saved = await store.beaches.saveSand(ctx, saveArgs(beach, owner, { items: { chair: 2 }, epoch: 0 }));
+    expect(saved).toEqual({ status: 'saved', version: 1, epoch: 0 });
+    const loaded = await store.beaches.loadSand(ctx, { beachId: beach });
+    expect(loaded).toMatchObject({ location: 'cove', nx: 32, ny: 32, version: 1, epoch: 0, items: { chair: 2 } });
+    expect([...loaded!.sand!]).toEqual([1, 2, 3]);
+    // A takeover fences the old token; the new editor saves.
+    await store.accounts.claimEditSession(ctx, { userId: owner, token: 'tok-2' });
+    expect(await store.beaches.saveSand(ctx, saveArgs(beach, owner))).toEqual({ status: 'fenced' });
+    // Epoch CAS: a save from before a restore is refused.
+    await db.query('UPDATE beach SET epoch = 1 WHERE id = $1', [beach]);
+    expect(await store.beaches.saveSand(ctx, saveArgs(beach, owner, { editToken: 'tok-2', epoch: 0 })))
+      .toEqual({ status: 'restored' });
+    expect((await store.beaches.saveSand(ctx, saveArgs(beach, owner, { editToken: 'tok-2', epoch: 1 }))).status)
+      .toBe('saved');
+    expect(await store.beaches.saveSand(ctx, saveArgs(randomUUID(), owner, { editToken: 'tok-2' })))
+      .toEqual({ status: 'not-found' });
+    expect(await store.beaches.loadSand(ctx, { beachId: randomUUID() })).toBeNull();
+    const unsaved = await seedBeach(owner, 'SAVE02');
+    expect((await store.beaches.loadSand(ctx, { beachId: unsaved }))?.sand).toBeNull();
+  });
+
+  it('saveSand lease path: claim, leased refusal, renewal commits on over-bag', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beach = await seedBeach(owner, 'SAVE03');
+    const leaseArgs = (holder: string, over: Record<string, unknown> = {}) =>
+      saveArgs(beach, owner, { editToken: null, leaseHolder: holder, ...over });
+    expect((await store.beaches.saveSand(ctx, leaseArgs('dev-a'))).status).toBe('saved');
+    expect(await store.beaches.leaseState(ctx, { beachId: beach }))
+      .toEqual({ holder: 'dev-a', expiresAt: ctx.now + 60_000 });
+    expect(await store.beaches.saveSand(ctx, leaseArgs('dev-b'))).toEqual({ status: 'leased' });
+    // Over-bag still renews the holder's lease (claim precedes checks).
+    const later = { now: ctx.now + 30_000 };
+    expect((await store.beaches.saveSand(later, leaseArgs('dev-a', { items: { chair: 1 } }))).status)
+      .toBe('over-bag');
+    expect((await store.beaches.leaseState(ctx, { beachId: beach }))?.expiresAt).toBe(ctx.now + 90_000);
+    // takeLease/giveUpLease: force steals, only the holder gives up.
+    expect(await store.beaches.takeLease(ctx, { beachId: beach, holder: 'dev-b', force: false, ttlMs: 60_000 }))
+      .toEqual({ ok: false });
+    expect((await store.beaches.takeLease(ctx, { beachId: beach, holder: 'dev-b', force: true, ttlMs: 60_000 })).ok)
+      .toBe(true);
+    await store.beaches.giveUpLease(ctx, { beachId: beach, holder: 'dev-a' });
+    expect((await store.beaches.leaseState(ctx, { beachId: beach }))?.holder).toBe('dev-b');
+    await store.beaches.giveUpLease(ctx, { beachId: beach, holder: 'dev-b' });
+    expect(await store.beaches.leaseState(ctx, { beachId: beach })).toBeNull();
+  });
+
+  it('saveSections: rev CAS, fencing, over-bag, counts', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beach = await seedBeach(owner, 'SAVE04');
+    const other = await seedBeach(owner, 'SAVE05');
+    await seedLot(owner, 'section-sand', 2);
+    await seedLot(owner, 'section-boardwalk', 1, { expiresAt: ctx.now - 1 }); // expired: not owned
+    await store.accounts.claimEditSession(ctx, { userId: owner, token: 'tok-1' });
+    const args = (over: Record<string, unknown> = {}) => ({
+      beachId: beach, userId: owner, editToken: 'tok-1',
+      rows: ['section-sand'], rev: 0, sectionIds: SECTION_IDS, ...over,
+    });
+    expect(await store.beaches.saveSections(ctx, args({ editToken: 'stale' }))).toEqual({ status: 'fenced' });
+    expect(await store.beaches.saveSections(ctx, args({ rev: 7 }))).toEqual({ status: 'stale-rev' });
+    expect(await store.beaches.saveSections(ctx, args({ rows: ['section-boardwalk'] })))
+      .toEqual({ status: 'over-bag' });
+    expect(await store.beaches.saveSections(ctx, args())).toEqual({ status: 'saved', rev: 1 });
+    // The layout at rev 0 is gone: replaying it is a stale rev, not a lost update.
+    expect(await store.beaches.saveSections(ctx, args())).toEqual({ status: 'stale-rev' });
+    expect(await store.beaches.saveSections(ctx, args({ rev: 1, rows: ['section-sand', 'section-sand'] })))
+      .toEqual({ status: 'saved', rev: 2 });
+    // Both owned sand sections are placed here; the other beach gets none.
+    expect(await store.beaches.saveSections(ctx, args({ beachId: other, rev: 0 })))
+      .toEqual({ status: 'over-bag' });
+    expect(await store.beaches.sectionCounts(ctx, { userId: owner, sectionIds: SECTION_IDS }))
+      .toEqual({ owned: { 'section-sand': 2 }, placed: { 'section-sand': 2 } });
+    expect(await store.beaches.saveSections(ctx, args({ beachId: randomUUID(), rev: 0 })))
+      .toEqual({ status: 'not-found' });
+  });
+
+  it('inventory/bag/validation reads: lots, uniques, elsewhere, pier counts', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beach = await seedBeach(owner, 'SAVE06', { chair: 1 });
+    const other = await seedBeach(owner, 'SAVE07', { chair: 2, table: 1 });
+    await seedLot(owner, 'chair', 3, { unitCents: 150, acquiredAt: ctx.now - 1000 });
+    await seedLot(owner, 'chair', 1, { acquiredAt: ctx.now });
+    await seedLot(owner, 'nautilus', 1, { acquiredAt: ctx.now - 500 });
+    await seedLot(owner, 'pier', 2);
+    await seedLot(owner, 'gone', 5, { expiresAt: ctx.now - 1 });
+    await db.query(
+      'INSERT INTO unique_items (item_id, owner_id, found_by, found_at) VALUES ($1, $2, $3, $4)',
+      ['nautilus', owner, 'Store Tester', ctx.now - 500],
+    );
+    await db.query('INSERT INTO beach_piers (beach_id, owner_id, placed_at) VALUES ($1, $2, $3)', [other, owner, ctx.now]);
+    await db.query(
+      'INSERT INTO beach_sections (beach_id, row, owner_id, item_id, placed_at) VALUES ($1, 0, $2, $3, $4)',
+      [other, owner, 'section-sand', ctx.now],
+    );
+
+    const bag = await store.economy.inventory(ctx, { userId: owner });
+    expect(bag.map((r) => [r.item, r.quantity])).toEqual([
+      ['chair', 3], ['nautilus', 1], ['chair', 1], ['pier', 2],
+    ]);
+    expect(bag[1]).toMatchObject({ foundBy: 'Store Tester', foundAt: ctx.now - 500 });
+    const trade = await store.economy.tradeBag(ctx, { userId: owner });
+    expect(trade.uniqueItems).toEqual(['nautilus']);
+    expect(trade.lots[0]).toEqual({ item: 'pier', quantity: 2, unitCents: null }); // newest first
+    expect(await store.economy.ownedCounts(ctx, { userId: owner }))
+      .toEqual({ chair: 4, nautilus: 1, pier: 2 });
+    // Elsewhere from `beach`: other's items + pier/section rows anywhere.
+    expect(await store.economy.itemsElsewhere(ctx, { userId: owner, exceptBeachId: beach }))
+      .toEqual({ chair: 2, table: 1, pier: 1, 'section-sand': 1 });
+    expect(await store.beaches.pierCounts(ctx, { userId: owner })).toEqual({ owned: 2, placed: 1 });
   });
 });

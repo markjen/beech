@@ -12,10 +12,9 @@ export type Area = (typeof AREAS)[number];
 export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'accounts.planMerge', 'accounts.executeMerge',
   'accounts.deleteAccount',
-  'beaches.loadSand', 'beaches.saveSand', 'beaches.takeLease',
   'beaches.checkpoints', 'beaches.putCheckpoint', 'beaches.castleDesigns',
   'beaches.putCastleDesign',
-  'economy.inventory', 'economy.claimPull', 'economy.claimPaidPull',
+  'economy.claimPull', 'economy.claimPaidPull',
   'economy.recordDigFind',
   'economy.guideStep', 'economy.claimReferral',
   'money.ledger',

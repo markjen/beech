@@ -1037,3 +1037,139 @@ describe('Firestore BeechStore exemplars', () => {
     }
   });
 });
+
+describe('Firestore wave 5 save/editor + inventory reads', () => {
+  const SECTION_IDS = ['section-sand', 'section-boardwalk'];
+  function seededSave() {
+    const fake = new FakeFirestore();
+    fake.docs.set('users/u1', { creditCents: 0, debtCents: 0, beachCount: 2 });
+    fake.docs.set('users/u1/private/editSession', { token: 'tok-1', createdAt: ctx.now, lastSeenAt: ctx.now });
+    fake.docs.set('beaches/b1', {
+      name: 'Store Tester', beach_name: 'One', owner_id: 'u1', code: 'SAVE01',
+      created_at: ctx.now, location: null, nx: 32, ny: 32, version: 3,
+      updated_at: ctx.now, epoch: 1, simulated_until: ctx.now,
+      on_shore: true, saved: true, pier: false, sections: 'section-sand',
+      sections_rev: 2, pier_attached: false, pier_site: false,
+      items: { chair: 1 }, neighbors: { left: null, right: null },
+      stretchEndEligible: true, publicEligible: true, stars: 0,
+    });
+    fake.docs.set('beaches/b1/sand/current', { sand: Buffer.from([9, 8, 7]) });
+    fake.docs.set('beaches/b2', {
+      name: 'Store Tester', beach_name: 'Two', owner_id: 'u1', code: 'SAVE02',
+      created_at: ctx.now, location: null, version: 0, updated_at: null,
+      epoch: 0, on_shore: true, saved: false, sections: null, sections_rev: 0,
+      pier_attached: true, items: { chair: 2 }, neighbors: { left: null, right: null },
+    });
+    fake.docs.set('users/u1/inventory/10', {
+      itemId: 'chair', quantity: 2, source: 'shop', acquiredAt: ctx.now - 1000, expiresAt: null, unitCents: 150,
+    });
+    fake.docs.set('users/u1/inventory/11', {
+      itemId: 'section-sand', quantity: 2, source: 'shop', acquiredAt: ctx.now, expiresAt: null,
+    });
+    fake.docs.set('users/u1/inventory/12', {
+      itemId: 'pier', quantity: 2, source: 'shop', acquiredAt: ctx.now, expiresAt: null,
+    });
+    fake.docs.set('users/u1/inventory/13', {
+      itemId: 'nautilus', quantity: 1, source: 'pull', acquiredAt: ctx.now - 500, expiresAt: null,
+    });
+    fake.docs.set('uniqueItems/nautilus', { ownerId: 'u1', foundBy: 'Store Tester', foundAt: ctx.now - 500 });
+    return { fake, store: createFirestoreStore(fake as unknown as Firestore) };
+  }
+  const saveArgs = (over: Record<string, unknown> = {}) => ({
+    beachId: 'b1', userId: 'u1', editToken: 'tok-1', leaseHolder: null, leaseTtlMs: 60_000,
+    location: 'cove', nx: 32, ny: 32, sand: new Uint8Array([1, 2, 3]),
+    items: { chair: 1 }, epoch: 1, simulatedUntil: ctx.now, ...over,
+  });
+
+  it('loadSand pairs metadata with sand/current; missing/unsaved read honestly', async () => {
+    const { store } = seededSave();
+    const loaded = await store.beaches.loadSand(ctx, { beachId: 'b1' });
+    expect(loaded).toMatchObject({ version: 3, epoch: 1, items: { chair: 1 }, nx: 32 });
+    expect([...loaded!.sand!]).toEqual([9, 8, 7]);
+    expect((await store.beaches.loadSand(ctx, { beachId: 'b2' }))?.sand).toBeNull();
+    expect(await store.beaches.loadSand(ctx, { beachId: 'nope' })).toBeNull();
+  });
+
+  it('saveSand: fencing read in tx, epoch CAS, over-bag, version bump', async () => {
+    const { fake, store } = seededSave();
+    expect(await store.beaches.saveSand(ctx, saveArgs({ editToken: 'stale' }))).toEqual({ status: 'fenced' });
+    // 2 chairs owned, 2 placed on b2: placing a 2nd here is over-bag
+    // (keeping the 1 already here is fine).
+    expect(await store.beaches.saveSand(ctx, saveArgs({ items: { chair: 2 } })))
+      .toEqual({ status: 'over-bag', short: [{ item: 'chair', need: 2, have: 1 }] });
+    expect(await store.beaches.saveSand(ctx, saveArgs({ epoch: 0 }))).toEqual({ status: 'restored' });
+    expect(await store.beaches.saveSand(ctx, saveArgs())).toEqual({ status: 'saved', version: 4, epoch: 1 });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({ version: 4, location: 'cove', saved: true });
+    expect([...(fake.docs.get('beaches/b1/sand/current')!.sand as Buffer)]).toEqual([1, 2, 3]);
+    // A claim after the save fences the old token on the next save.
+    await store.accounts.claimEditSession(ctx, { userId: 'u1', token: 'tok-2' });
+    expect(await store.beaches.saveSand(ctx, saveArgs())).toEqual({ status: 'fenced' });
+    expect(await store.beaches.saveSand(ctx, saveArgs({ beachId: 'nope', editToken: 'tok-2', items: {} })))
+      .toEqual({ status: 'not-found' });
+  });
+
+  it('saveSand lease path + takeLease/giveUpLease/leaseState', async () => {
+    const { store } = seededSave();
+    const leaseArgs = (holder: string, over: Record<string, unknown> = {}) =>
+      saveArgs({ editToken: null, leaseHolder: holder, ...over });
+    expect((await store.beaches.saveSand(ctx, leaseArgs('dev-a'))).status).toBe('saved');
+    expect(await store.beaches.leaseState(ctx, { beachId: 'b1' }))
+      .toEqual({ holder: 'dev-a', expiresAt: ctx.now + 60_000 });
+    expect(await store.beaches.saveSand(ctx, leaseArgs('dev-b'))).toEqual({ status: 'leased' });
+    // Over-bag renews the holder's lease, as on Postgres.
+    expect((await store.beaches.saveSand({ now: ctx.now + 30_000 }, leaseArgs('dev-a', { items: { chair: 9 } }))).status)
+      .toBe('over-bag');
+    expect((await store.beaches.leaseState(ctx, { beachId: 'b1' }))?.expiresAt).toBe(ctx.now + 90_000);
+    expect(await store.beaches.takeLease(ctx, { beachId: 'b1', holder: 'dev-b', force: false, ttlMs: 60_000 }))
+      .toEqual({ ok: false });
+    expect((await store.beaches.takeLease(ctx, { beachId: 'b1', holder: 'dev-b', force: true, ttlMs: 60_000 })).ok)
+      .toBe(true);
+    await store.beaches.giveUpLease(ctx, { beachId: 'b1', holder: 'dev-a' });
+    expect((await store.beaches.leaseState(ctx, { beachId: 'b1' }))?.holder).toBe('dev-b');
+    await store.beaches.giveUpLease(ctx, { beachId: 'b1', holder: 'dev-b' });
+    expect(await store.beaches.leaseState(ctx, { beachId: 'b1' })).toBeNull();
+    await expect(store.beaches.takeLease(ctx, { beachId: 'nope', holder: 'dev-a', force: false, ttlMs: 1 }))
+      .rejects.toBeInstanceOf(StoreError);
+  });
+
+  it('saveSections: rev CAS, fencing, over-bag, denorm + row docs', async () => {
+    const { fake, store } = seededSave();
+    const args = (over: Record<string, unknown> = {}) => ({
+      beachId: 'b1', userId: 'u1', editToken: 'tok-1',
+      rows: ['section-sand', 'section-sand'], rev: 2, sectionIds: SECTION_IDS, ...over,
+    });
+    expect(await store.beaches.saveSections(ctx, args({ editToken: 'stale' }))).toEqual({ status: 'fenced' });
+    expect(await store.beaches.saveSections(ctx, args({ rev: 1 }))).toEqual({ status: 'stale-rev' });
+    expect(await store.beaches.saveSections(ctx, args({ rows: ['section-boardwalk'] })))
+      .toEqual({ status: 'over-bag' });
+    expect(await store.beaches.saveSections(ctx, args())).toEqual({ status: 'saved', rev: 3 });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({ sections: 'section-sand,section-sand', sections_rev: 3 });
+    expect(fake.docs.get('beaches/b1/sections/0')).toMatchObject({ itemId: 'section-sand', ownerId: 'u1' });
+    expect(fake.docs.get('beaches/b1/sections/1')).toMatchObject({ itemId: 'section-sand' });
+    // Shrinking deletes stale row docs and clears the denorm.
+    expect(await store.beaches.saveSections(ctx, args({ rev: 3, rows: [] }))).toEqual({ status: 'saved', rev: 4 });
+    expect(fake.docs.get('beaches/b1')).toMatchObject({ sections: null, sections_rev: 4 });
+    expect(fake.docs.has('beaches/b1/sections/0')).toBe(false);
+    expect(await store.beaches.sectionCounts(ctx, { userId: 'u1', sectionIds: SECTION_IDS }))
+      .toEqual({ owned: { 'section-sand': 2 }, placed: {} });
+  });
+
+  it('inventory/bag/validation reads over lots + beach denorms', async () => {
+    const { store } = seededSave();
+    const bag = await store.economy.inventory(ctx, { userId: 'u1' });
+    expect(bag.map((r) => r.item)).toEqual(['chair', 'nautilus', 'section-sand', 'pier']);
+    expect(bag[1]).toMatchObject({ foundBy: 'Store Tester' });
+    const trade = await store.economy.tradeBag(ctx, { userId: 'u1' });
+    expect(trade.uniqueItems).toEqual(['nautilus']);
+    expect(trade.lots[0].item).toBe('pier'); // newest first
+    expect(await store.economy.ownedCounts(ctx, { userId: 'u1' }))
+      .toEqual({ chair: 2, 'section-sand': 2, pier: 2, nautilus: 1 });
+    expect(await store.economy.itemsElsewhere(ctx, { userId: 'u1', exceptBeachId: 'b1' }))
+      .toEqual({ chair: 2, pier: 1, 'section-sand': 1 });
+    expect(await store.economy.placedShort(ctx, { userId: 'u1', beachId: 'b1', placed: { chair: 2 } }))
+      .toEqual([{ item: 'chair', need: 2, have: 1 }]);
+    expect(await store.beaches.pierCounts(ctx, { userId: 'u1' })).toEqual({ owned: 2, placed: 1 });
+    expect(await store.beaches.sectionCounts(ctx, { userId: 'u1', sectionIds: SECTION_IDS }))
+      .toEqual({ owned: { 'section-sand': 2 }, placed: { 'section-sand': 1 } });
+  });
+});
