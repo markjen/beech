@@ -33,7 +33,7 @@ import path from 'node:path';
 
 import { beachIsoPng, beachPng, pictureHeight, placeById, PLACES } from './beachImage.js';
 import { DISCORD_INVITE_URL, INSTAGRAM_PROFILE_URL, X_PROFILE_URL } from './community.js';
-import { toBytes, type Db } from './db.js';
+import type { Db } from './db.js';
 import {
   CATALOG_ITEMS,
   catalogDetailHtml,
@@ -46,7 +46,8 @@ import {
   RARITY_LABEL,
 } from './itemCatalog.js';
 import { createRateLimiter, logEvent } from './observability.js';
-import { BEACH, NODE, imageVersion, normalizeCode, shoreGraph, type NodeRow, type Step } from './shore.js';
+import { imageVersion, normalizeCode, shoreGraph, type NodeRow, type Step } from './shore.js';
+import type { ShoreListRow } from './store/store.js';
 import { createPgStore } from './store/pg.js';
 import { LEADERBOARD_RISING_HALF_LIFE, LEADERBOARD_RISING_WINDOW } from './store/store.js';
 import { createItemSubmission, limitUpload, multipart, requireSubmissionSession } from './itemSubmissions.js';
@@ -93,11 +94,6 @@ const THUMB = { width: 480, height: 300 };
 
 type Sort = 'top' | 'rising' | 'new';
 type NavKey = 'home' | 'beaches' | 'items' | 'account' | 'other';
-interface ListRow extends NodeRow {
-  stars: string | number;
-  recent: string | number;
-  velocity: string | number;
-}
 export interface ShoreBeach {
   code: string;
   name: string;
@@ -179,91 +175,42 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
   const rowsClass = (sections: readonly string[] | undefined) => (sections?.length ? ` rows-${Math.min(4, sections.length)}` : '');
 
   // ------------------------------------------------------------ data
-  const SCORE = `
-    LEFT JOIN (
-      SELECT f.beach_id,
-             COUNT(*) AS stars,
-             COUNT(*) FILTER (WHERE s.at > $1) AS recent,
-             COALESCE(SUM(POWER(0.5, GREATEST(0, $2::bigint - s.at)::float8 / $3)) FILTER (WHERE s.at > $1), 0) AS velocity
-        FROM favorites f
-        JOIN beach fb ON fb.id = f.beach_id
-        JOIN star_first s ON s.user_id = f.user_id AND s.beach_id = f.beach_id
-       WHERE f.user_id <> fb.owner_id
-       GROUP BY f.beach_id
-    ) sc ON sc.beach_id = b.id`;
-  const COLS = `${NODE}, COALESCE(sc.stars, 0) AS stars, COALESCE(sc.recent, 0) AS recent, COALESCE(sc.velocity, 0) AS velocity`;
-  const PUBLIC = `b.on_shore AND b.sand IS NOT NULL`;
-  const toBeach = (r: ListRow): ShoreBeach => ({
+  // Public-shore reads are BeechStore readModels commands (wave 7);
+  // public = on shore + saved, enforced inside each command.
+  const toBeach = (r: ShoreListRow): ShoreBeach => ({
     code: r.code,
     name: r.name,
     beachName: r.beach_name || undefined,
     location: r.location,
     updatedAt: r.updated_at === null ? null : Number(r.updated_at),
     version: Number(r.version ?? 0),
-    stars: Number(r.stars),
-    recent: Number(r.recent),
+    stars: r.stars,
+    recent: r.recent,
     pier: !!r.pier,
     ...(r.sections ? { sections: r.sections.split(',') } : {}),
   });
-  const scoreArgs = () => {
-    const t = now();
-    return [t - LEADERBOARD_RISING_WINDOW, t, LEADERBOARD_RISING_HALF_LIFE];
+  const windows = {
+    risingWindowMs: LEADERBOARD_RISING_WINDOW,
+    risingHalfLifeMs: LEADERBOARD_RISING_HALF_LIFE,
   };
 
   async function list(sort: Sort, limit: number, offset: number, place?: string): Promise<ShoreBeach[]> {
-    const args: unknown[] = scoreArgs();
-    let where = PUBLIC;
-    if (place) {
-      args.push(place);
-      where += ` AND b.location = $${args.length}`;
-    }
-    if (sort === 'rising') where += ' AND COALESCE(sc.recent, 0) > 0';
-    const order =
-      sort === 'top'
-        ? 'stars DESC, velocity DESC, b.updated_at DESC'
-        : sort === 'rising'
-          ? 'velocity DESC, stars DESC'
-          : 'b.updated_at DESC';
-    args.push(limit, offset);
-    const rows = await db.query<ListRow>(
-      `SELECT ${COLS} FROM ${BEACH} ${SCORE} WHERE ${where} ORDER BY ${order}, b.id LIMIT $${args.length - 1} OFFSET $${args.length}`,
-      args,
-    );
+    const rows = await store.readModels.shoreList({ now: now() }, { sort, limit, offset, place, ...windows });
     return rows.map(toBeach);
   }
 
   async function search(q: string, limit: number): Promise<ShoreBeach[]> {
-    const escaped = q.replace(/[\\%_]/g, '\\$&').toLowerCase();
-    const args: unknown[] = [...scoreArgs(), `%${escaped}%`, limit];
-    const rows = await db.query<ListRow>(
-      `SELECT ${COLS} FROM ${BEACH} ${SCORE}
-        WHERE ${PUBLIC}
-          AND (LOWER(b.name) LIKE $4 ESCAPE '\\' OR LOWER(u.name) LIKE $4 ESCAPE '\\')
-        ORDER BY stars DESC, b.updated_at DESC, b.id
-        LIMIT $5`,
-      args,
-    );
+    const rows = await store.readModels.searchBeaches({ now: now() }, { query: q, limit, ...windows });
     return rows.map(toBeach);
   }
 
   async function one(code: string): Promise<{ beach: ShoreBeach; node: NodeRow } | null> {
-    const c = normalizeCode(code);
-    if (c.length !== 6) return null;
-    const rows = await db.query<ListRow>(`SELECT ${COLS} FROM ${BEACH} ${SCORE} WHERE b.code = $4 AND ${PUBLIC}`, [...scoreArgs(), c]);
-    if (!rows[0]) return null;
-    return { beach: toBeach(rows[0]), node: rows[0] };
+    const row = await store.readModels.shoreBeach({ now: now() }, { code, ...windows });
+    if (!row) return null;
+    return { beach: toBeach(row), node: row };
   }
 
-  async function counts(): Promise<{ beaches: number; places: Record<string, number> }> {
-    const rows = await db.query<{ location: string | null; n: string }>(`SELECT b.location, COUNT(*) AS n FROM beach b WHERE ${PUBLIC} GROUP BY b.location`);
-    const places: Record<string, number> = {};
-    let beaches = 0;
-    for (const r of rows) {
-      beaches += Number(r.n);
-      if (r.location) places[r.location] = Number(r.n);
-    }
-    return { beaches, places };
-  }
+  const counts = () => store.readModels.shoreCounts({ now: now() });
 
   // ------------------------------------------------------------ images
   // Drawing a card takes tens of milliseconds, so recent ones are kept.
@@ -312,11 +259,10 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
 
   async function image(c: Context, raw: string, kind: 'card' | 'thumb' | 'plan' | 'iso' | 'iso-ocean') {
     const code = normalizeCode(raw);
-    const read = () => db.query<NodeRow & { sand: unknown }>(`SELECT ${NODE}, b.sand FROM ${BEACH} WHERE b.code = $1 AND ${PUBLIC}`, [code]);
-    let rows = await read();
+    const read = () => store.readModels.publicBeachSand({ now: now() }, { code });
+    let row = await read();
     // the sea kept working since it was saved: draw it as it is now
-    if (rows[0] && (await caughtUp(rows[0].id))) rows = await read();
-    const row = rows[0];
+    if (row && (await caughtUp(row.id))) row = await read();
     if (!row) return c.text('no such beach on the shore', 404);
     const inland = kind === 'thumb' || kind === 'plan' ? row.sections?.split(',') ?? [] : [];
     const v = imageVersion(row.updated_at, row.pier, row.version, inland);
@@ -331,14 +277,14 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
       const fetchOne = async (s: Step | undefined) => {
         if (!s) return null;
         await caughtUp(s.id);
-        const r = await db.query<NodeRow & { sand: unknown }>(`SELECT ${NODE}, b.sand FROM ${BEACH} WHERE b.code = $1 AND ${PUBLIC}`, [s.code]);
-        if (!r[0]) return null; // walked past it, or it went private since
+        const r = await store.readModels.publicBeachSand({ now: now() }, { code: s.code });
+        if (!r) return null; // walked past it, or it went private since
         return {
-          bytes: toBytes(r[0].sand),
-          location: r[0].location,
+          bytes: r.sand,
+          location: r.location,
           linked: s.linked,
-          pier: !!r[0].pier,
-          version: imageVersion(r[0].updated_at, r[0].pier, r[0].version),
+          pier: !!r.pier,
+          version: imageVersion(r.updated_at, r.pier, r.version),
         };
       };
       const l = await fetchOne(wl[0]);
@@ -358,10 +304,10 @@ export function createShoreSite(db: Db, cfg: ShoreSiteConfig): Hono<any, any, an
       const t0 = Date.now();
       png =
         kind === 'iso'
-          ? beachIsoPng({ bytes: toBytes(row.sand), location: row.location, pier: !!row.pier }, left, right, CARD, 'land')
+          ? beachIsoPng({ bytes: row.sand, location: row.location, pier: !!row.pier }, left, right, CARD, 'land')
           : kind === 'iso-ocean'
-            ? beachIsoPng({ bytes: toBytes(row.sand), location: row.location, pier: !!row.pier }, left, right, CARD, 'ocean')
-            : beachPng(toBytes(row.sand), { ...(kind === 'thumb' ? THUMB : CARD), location: row.location, pier: !!row.pier, sections: inland });
+            ? beachIsoPng({ bytes: row.sand, location: row.location, pier: !!row.pier }, left, right, CARD, 'ocean')
+            : beachPng(row.sand, { ...(kind === 'thumb' ? THUMB : CARD), location: row.location, pier: !!row.pier, sections: inland });
       remember(key, png);
       logEvent('shore_image', { kind, ms: Date.now() - t0, bytes: png.length });
     }
@@ -634,7 +580,7 @@ ${places ? `<section><div class="sec-head"><h2>By real beach</h2></div><div clas
     const code = normalizeCode(raw);
     // Direct jump when someone pastes a 6-character code (e.g. "k7f-2qx" or "K7F2QX").
     if (code.length === 6 && /^[A-Za-z0-9\s-]+$/.test(raw)) {
-      const exists = (await db.query('SELECT 1 FROM beach WHERE code = $1', [code])).length > 0;
+      const exists = await store.beaches.codeExists({ now: now() }, { code });
       if (exists) {
         c.header('Cache-Control', 'no-store');
         return c.redirect(href(`/${code}`), 302);
@@ -713,17 +659,15 @@ ${
   });
 
   app.get('/random', async (c) => {
-    const rows = await db.query<{ code: string }>(`SELECT b.code FROM beach b WHERE ${PUBLIC} ORDER BY random() LIMIT 1`);
+    const code = await store.readModels.randomPublicCode({ now: now() }, { pick: Math.random() });
     c.header('Cache-Control', 'no-store');
-    return c.redirect(rows[0] ? href(`/${rows[0].code}`) : href('/'), 302);
+    return c.redirect(code ? href(`/${code}`) : href('/'), 302);
   });
 
   app.get('/robots.txt', (c) => c.text(`User-agent: *\nAllow: /\nDisallow: ${base}/random\nSitemap: ${canonical(abs(c, '/sitemap.xml'))}\n`));
 
   app.get('/sitemap.xml', async (c) => {
-    const rows = await db.query<{ code: string; updated_at: string | null }>(
-      `SELECT b.code, b.updated_at FROM beach b WHERE ${PUBLIC} ORDER BY b.updated_at DESC NULLS LAST LIMIT 5000`,
-    );
+    const rows = await store.readModels.sitemapBeaches({ now: now() }, { limit: 5000 });
     const n = await counts();
     const entry = (path: string, updatedAt?: string | null) =>
       `<url><loc>${esc(canonical(abs(c, path)))}</loc>${updatedAt ? `<lastmod>${new Date(Number(updatedAt)).toISOString()}</lastmod>` : ''}</url>`;
@@ -731,7 +675,7 @@ ${
       ...['/', '/top', '/rising', '/new', '/items', '/submit', '/submit/spec'].map((path) => entry(path)),
       ...CATALOG_ITEMS.map((i) => entry(`/items/${i.id}`)),
       ...PLACES.filter((p) => n.places[p.id]).map((p) => entry(`/at/${p.id}`)),
-      ...rows.map((r) => entry(`/${r.code}`, r.updated_at)),
+      ...rows.map((r) => entry(`/${r.code}`, r.updatedAt === null ? null : String(r.updatedAt))),
     ];
     c.header('Content-Type', 'application/xml; charset=utf-8');
     c.header('Cache-Control', 'public, max-age=3600');
@@ -834,11 +778,11 @@ ${
   const commentLimiter = createRateLimiter(10);
   app.get('/submit/items', submissionSession, async (c) => {
     const user = c.get('submitter');
-    const [submissions, credit] = await Promise.all([
+    const [submissions, balance] = await Promise.all([
       store.catalog.creatorSubmissions({ now: now() }, { userId: user.id }),
-      db.query<{ credit_cents: number }>('SELECT credit_cents FROM users WHERE id = $1', [user.id]),
+      store.money.balance({ now: now() }, { userId: user.id }),
     ]);
-    return c.json({ user: { name: user.name }, submissions, creditCents: credit[0]?.credit_cents ?? 0 });
+    return c.json({ user: { name: user.name }, submissions, creditCents: balance.creditCents });
   });
   app.post('/submit/items', submissionSession, limitUpload, async (c) => {
     const user = c.get('submitter');
@@ -995,7 +939,7 @@ ${
       // the game, which shows it to signed-in people as visiting by code
       // always has. Only a code that names no beach at all is a 404.
       const code = normalizeCode(raw);
-      const exists = code.length === 6 && (await db.query('SELECT 1 FROM beach WHERE code = $1', [code])).length > 0;
+      const exists = code.length === 6 && (await store.beaches.codeExists({ now: now() }, { code }));
       if (exists) {
         c.header('Cache-Control', 'no-store');
         return c.redirect(visitUrl(code), 302);
@@ -1023,16 +967,9 @@ ${
     const n = now();
     // copying (docs/COPY_BEACH.md): how many people copied it, and the beach
     // it was copied from while that one is public
-    const [copyRow] = await db.query<{ copies: string; from_code: string | null; from_name: string | null }>(
-      `SELECT (SELECT COUNT(*) FROM beach_copies WHERE source_beach = b.id) AS copies,
-              f.code AS from_code, COALESCE(NULLIF(f.name, ''), fu.name) AS from_name
-         FROM beach b LEFT JOIN beach f ON f.id = b.copied_from AND f.on_shore AND f.sand IS NOT NULL
-         LEFT JOIN users fu ON fu.id = f.owner_id
-        WHERE b.id = $1`,
-      [node.id],
-    );
-    const copies = Number(copyRow?.copies ?? 0);
-    const copiedFrom = copyRow?.from_code ? `<p class="nb">Copied from <a href="${href(`/${copyRow.from_code}`)}">${esc(copyRow.from_name || copyRow.from_code)}</a></p>` : '';
+    const copyRow = await store.beaches.copyInfo({ now: now() }, { beachId: node.id });
+    const copies = copyRow.copies;
+    const copiedFrom = copyRow.fromCode ? `<p class="nb">Copied from <a href="${href(`/${copyRow.fromCode}`)}">${esc(copyRow.fromName || copyRow.fromCode)}</a></p>` : '';
     const step = (s: Step | undefined, dir: 'left' | 'right') =>
       s
         ? `<a class="walk ${dir}" href="${href(`/${s.code}`)}" rel="${dir === 'left' ? 'prev' : 'next'}" data-key="${dir === 'left' ? 'ArrowLeft' : 'ArrowRight'}" title="Walk ${dir} to ${esc(beachTitle(s))}" aria-label="Walk ${dir} to ${esc(beachTitle(s))}">${dir === 'left' ? '‹' : '›'}</a>`

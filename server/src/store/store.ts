@@ -58,6 +58,13 @@
 // return, treat consume/grant — pgPets.ts + firestorePets.ts) and
 // readModels.leaderboard on Postgres (its Firestore form waits on the
 // event-driven velocity writers + expiry job, stubs.ts). The rest throw
+// PG-served until cutover); wave 7 (push + live + shore) adds
+// subscribe/unsubscribe, notify prefs, and the claim/recheck/complete
+// claim-token steps + tick candidates on both backends (dispatch itself
+// stays in push.ts, outside any transaction); wave 7 (live + shore)
+// adds live-sim catch-up/here/viewed/status, shore lists/search/counts/
+// images/random/sitemap, copy provenance, share meta, and unique
+// finders on both backends. The rest throw
 // NotImplementedError and are tracked in NOT_IMPLEMENTED_COMMANDS
 // (stubs.ts), plus FIRESTORE_NOT_IMPLEMENTED_COMMANDS for commands whose
 // Postgres form landed before their Firestore shape exists. The raw-SQL
@@ -334,6 +341,71 @@ export interface Beaches {
   giveUpLease(ctx: CommandContext, a: { beachId: BeachId; holder: string }): Promise<void>;
   /** Current lease holder/expiry, for the save fast-refusal. 0 writes. */
   leaseState(ctx: CommandContext, a: { beachId: BeachId }): Promise<{ holder: string; expiresAt: number } | null>;
+  /** Live-sim catch-up input (docs/LIVE_SIM.md): the saved beach row
+      the sea catches up from, or null for no such beach / never
+      saved. 0 writes; sand bytes included. */
+  liveState(ctx: CommandContext, a: { beachId: BeachId }): Promise<{
+    ownerId: UserId; name: string; location: string | null; version: number;
+    updatedAt: number | null; simulatedUntil: number | null;
+    hereUntil: number | null; ownerSeenAt: number | null; sand: Uint8Array;
+  } | null>;
+  /** Stamp simulated_until under the version CAS (catch-up failed or
+      changed nothing: don't retry until the next gap). A lost race
+      writes nothing. Write-set bound: ≤1 beach row/doc. */
+  markSimulated(ctx: CommandContext, a: { beachId: BeachId; version: number; until: number }): Promise<void>;
+  /** Land a catch-up in one step under the version CAS: sand +
+      version/epoch bump + simulated_until, the "Before the tide"
+      checkpoint (kept only when `keepBefore`, and never overwriting
+      one kept after the owner was last seen), the beach event, and
+      the owner's day-folded tide inbox row with accumulated payload.
+      Null = raced (someone changed the beach meanwhile), nothing
+      written. Events older than `pruneEventsBefore` go after a
+      landed catch-up. Write-set bound: 1 beach + ≤1 sand subdoc +
+      ≤1 checkpoint (+slot sentinel) + 1 event + ≤1 inbox fold +
+      owner seq/unread counter + pruned events. */
+  applyCatchUp(ctx: CommandContext, a: {
+    beachId: BeachId; version: number;
+    sand: Uint8Array; nx: number; ny: number; items: Record<string, number>;
+    until: number;
+    checkpoint: {
+      id: string; ownerId: UserId; name: string; beachName: string;
+      location: string | null; nx: number; ny: number;
+      sand: Uint8Array; items: Record<string, number>; objects: number;
+    };
+    keepBefore: boolean;
+    ownerSeenAt: number;
+    event: { from: number; tides: number; sandMoved: number; lost: number; brought: number };
+    day: string;
+    pruneEventsBefore: number;
+  }): Promise<{ version: number } | null>;
+  /** The owner's app has the beach open: stamp here_until, answer the
+      epoch + whether anyone else is watching; with a holder, renew
+      the lease it holds or take it when free, and say whether this
+      holder holds it now. Null = no such beach. Write-set bound:
+      1 beach row/doc + ≤1 lease row/doc. */
+  here(ctx: CommandContext, a: { beachId: BeachId; holder?: string; hereMs: number; leaseTtlMs: number }): Promise<{ epoch: number; watched: boolean; leased?: boolean } | null>;
+  /** Someone other than the owner is looking: stamp viewed_until.
+      Write-set bound: ≤1 beach row/doc. */
+  viewed(ctx: CommandContext, a: { beachId: BeachId; viewMs: number }): Promise<void>;
+  /** A viewer's poll read: version/updatedAt/hereUntil of a saved
+      beach, or null. 0 writes. (Catch-up + viewed stamps are the
+      caller's, as before.) */
+  liveStatus(ctx: CommandContext, a: { beachId: BeachId }): Promise<{ version: number; updatedAt: number | null; hereUntil: number | null } | null>;
+  /** Whether any beach has this code (public or not — the shore site
+      redirects shared off-shore links to the game, 404s only codes
+      naming nothing). 0 writes. */
+  codeExists(ctx: CommandContext, a: { code: string }): Promise<boolean>;
+  /** Copy provenance for the shore page: how many copies, and the
+      public beach it was copied from (name falls back to its owner).
+      0 writes. */
+  copyInfo(ctx: CommandContext, a: { beachId: BeachId }): Promise<{ copies: number; fromCode: string | null; fromName: string | null }>;
+  /** Link-preview fields for a saved beach by code (shareMeta), or
+      null. Privacy note: name/location only, image gated by the
+      caller on onShore. 0 writes. */
+  shareMeta(ctx: CommandContext, a: { code: string }): Promise<{
+    name: string; beachName: string; location: string | null;
+    onShore: boolean; updatedAt: number | null; version: number; pier: boolean;
+  } | null>;
   /** Atomic mutual link step (the ask/accept/block checks stay in the
       handler, as today): both beaches locked in id order, paired check,
       both neighbor rows, obsolete requests deleted — one transaction.
@@ -936,6 +1008,56 @@ export type VisitBeachResult =
   | { status: 'gift-rate-limited' }
   | { status: 'gift-not-owned' };
 
+/** Notify preferences; an absent row/doc reads as all on. */
+export interface NotifyPrefs {
+  gifts: boolean;
+  neighbors: boolean;
+  invites: boolean;
+  beach: boolean;
+  news: boolean;
+}
+
+/** One subscribed device as dispatch sees it. `id` is the subscription
+    row id on Postgres, the endpoint-hash doc id on Firestore; with
+    `generation` + `endpoint` it names the exact subscription generation
+    a claim dispatched to, so a stale 410 can never delete a rebound
+    endpoint (migration 58). Endpoint/keys are secrets: never logged. */
+export interface PushTarget {
+  id: string;
+  platform: 'web' | 'ios' | 'android';
+  endpoint: string;
+  p256dh: string | null;
+  auth: string | null;
+  generation: number;
+}
+
+/** A committed push claim: due rows are marked done, `ids` are the
+    shown rows (inbox row ids on PG, per-recipient seqs on Firestore,
+    both as strings) the recheck re-reads before dispatch. */
+export interface PushClaim {
+  id: string;
+  at: number;
+  ids: string[];
+}
+
+export interface ClaimPushResult {
+  claim: PushClaim | null;
+  /** a stale prior claim recovered as lost in the same step (counted
+      in `lost` only when it actually transitioned) */
+  recoveredClaimId: string | null;
+  lost: number;
+}
+
+export type RecheckPushResult =
+  | {
+      status: 'dispatch';
+      targets: PushTarget[];
+      /** shown rows for the message body (kind + actor name; a system
+          row's text is not carried, as before extraction) */
+      rows: { kind: string; name: string | null }[];
+    }
+  | { status: 'abandoned'; transitioned: boolean };
+
 export interface Comms {
   /** Newest-first page, blocked actors filtered BEFORE the page limit
       (§2.7), plus the summary. Postgres also trims (read+180d / newest
@@ -1013,12 +1135,77 @@ export interface Comms {
   listBlocks(ctx: CommandContext, a: { userId: UserId }): Promise<{ name: string; code: string | null }[]>;
   /** Privacy-authoritative point check (§2.7). 0 writes. */
   isBlocked(ctx: CommandContext, a: { userId: UserId; actorId: UserId }): Promise<boolean>;
-  subscribePush(ctx: CommandContext, a: { userId: UserId; endpoint: string; keys: Dto }): Promise<void>;
+  /** Subscribe (or rebind) one device: one row/doc per endpoint, a
+      device signing in as someone else moves to them, every rebind
+      bumps `generation` so a stale claim's 410 cleanup can never
+      delete the rebound subscription (migration 58). Then the oldest
+      devices past `maxDevices` go. Caller validated platform,
+      endpoint, and keys. Write-set bound: 1 subscription + pruned
+      excess (bounded by the caller's device cap). */
+  subscribePush(ctx: CommandContext, a: {
+    userId: UserId; sessionHash: string; platform: string; endpoint: string;
+    p256dh: string | null; auth: string | null; tz: string; maxDevices: number;
+  }): Promise<void>;
+  /** This device stops. It no longer waits for a send in progress:
+      the pre-dispatch recheck observes the deletion and initiates no
+      dispatch to it; an in-flight dispatch may still complete (D1
+      residual). Only the owner's own subscription goes.
+      Write-set bound: ≤1 subscription delete. */
   unsubscribePush(ctx: CommandContext, a: { userId: UserId; endpoint: string }): Promise<void>;
-  notifyPrefs(ctx: CommandContext, a: { userId: UserId }): Promise<Dto>;
-  setNotifyPrefs(ctx: CommandContext, a: { userId: UserId; patch: Dto }): Promise<Dto>;
-  claimPush(ctx: CommandContext, a: { userId: UserId; claimId: string }): Promise<WithEffects<Dto | null>>;
-  completePush(ctx: CommandContext, a: { userId: UserId; claimId: string; goneEndpoints: string[] }): Promise<void>;
+  /** The player's notify prefs; absent reads as all on. 0 writes. */
+  notifyPrefs(ctx: CommandContext, a: { userId: UserId }): Promise<NotifyPrefs>;
+  /** Merge a prefs patch under the push lock, serializing against
+      claim/recheck: a mute observed at recheck initiates no dispatch
+      carrying the muted kind; one already in flight may complete
+      (D1). Returns the merged prefs. Write-set bound: 1 prefs
+      row/doc (+ pushState creation on PG, the lock row). */
+  setNotifyPrefs(ctx: CommandContext, a: { userId: UserId; patch: Partial<NotifyPrefs> }): Promise<NotifyPrefs>;
+  /** Claim-token step 1 (plan §5.3, migration 58): under the push
+      lock, recover a stale prior claim as lost (before every gate,
+      never resubmitted), then — hourly gate, live-session
+      subscription, newest device outside quiet hours — mark every
+      due inbox row done (shown or skipped; a later tick never
+      replays a claim) and, if anything is showable, commit the
+      caller-minted claim. `ctx.nowAfterLock` is the claim time, as
+      the clock was sampled inside the lock before extraction.
+      Write-set bound: due-row marks (inbox keep-500 bounds the set
+      once pruned) + ≤1 claim + pushState. Firestore marks in the
+      claim tx, so a backlog past ~498 due rows must first drain-mark
+      in batches (loss-policy leak, firestore.ts) — Postgres is
+      atomic at any size. */
+  claimPush(ctx: CommandContext, a: { userId: UserId; claimId: string }): Promise<ClaimPushResult>;
+  /** Claim-token step 2, immediately before dispatch: retake the push
+      lock, verify claim currency, re-read subscriptions/prefs/
+      blocks/rows; only if still eligible, mark the claim dispatching
+      with its target generations and commit — the point of no
+      return (a crash after it is unknown/lost, no resubmit). A
+      block/mute/unsubscribe observed here initiates no dispatch
+      (D1); the claim is abandoned and its pointer cleared so stale
+      recovery never counts it lost a second time. Provider calls
+      happen after this returns, outside any transaction.
+      Write-set bound: 1 claim + ≤1 pushState pointer clear. */
+  recheckPush(ctx: CommandContext, a: { userId: UserId; claimId: string; claimAt: number; ids: string[] }): Promise<RecheckPushResult>;
+  /** Claim-token step 4, after dispatch: record outcome counts
+      (submitted = provider accepted, not device delivery; unknown =
+      ambiguous, claim lost, never resubmitted), clear the claim
+      pointer only if it still names this claim, and delete gone
+      subscriptions only at the exact generation dispatched to.
+      Terminal claims clear their endpoint snapshots. A user deleted
+      mid-dispatch completes as a no-op for the pointer (gone cleanup
+      still runs, generation-bound). Write-set bound: 1 claim +
+      ≤1 pushState + gone deletes (≤ subscribed devices). */
+  completePush(ctx: CommandContext, a: {
+    userId: UserId; claimId: string;
+    counts: { submitted: number; gone: number; failed: number; unknown: number };
+    goneTargets: { id: string; generation: number; endpoint: string }[];
+  }): Promise<void>;
+  /** Tick candidates, stale-claim players first so the limit cannot
+      starve recovery, then players with a live-session subscription,
+      an unpushed row of a pushed kind, and no push inside the hour.
+      0 writes. Postgres drives from the subscription set with a
+      sessions PK probe per subscription (EXPLAIN-guarded); Firestore
+      is the collection-group inbox scan (plan §4.6) with the
+      session/hourly filters applied per candidate. */
   pushCandidates(ctx: CommandContext, a: { limit: number }): Promise<UserId[]>;
 }
 
@@ -1165,6 +1352,16 @@ export interface LeaderboardEntry {
   starred: boolean;
 }
 
+/** One public-shore list row: the node projection plus star score.
+    `stars` excludes the owner's own star; `recent`/`velocity` are the
+    rising window's count and decayed sum (event-driven, decay at
+    display time — plan §4.6), computed from star_first times. */
+export interface ShoreListRow extends NodeRow {
+  stars: number;
+  recent: number;
+  velocity: number;
+}
+
 export interface ReadModels {
   /** Most-starred public beaches: 'all' by standing stars, 'rising'
       by star velocity (plan §4.6: event-driven maintenance + decay at
@@ -1199,8 +1396,41 @@ export interface ReadModels {
       when its Firestore form lands — stubs.ts) + ratings/{raterId}
       point read. */
   beachRating(ctx: CommandContext, a: { beachId: BeachId; raterId?: UserId }): Promise<{ count: number; average: number | null; mine: number | null }>;
-  shoreList(ctx: CommandContext, a: { sort: 'top' | 'rising' | 'new'; page: Page }): Promise<PageResult<Dto>>;
-  searchBeaches(ctx: CommandContext, a: { query: string; page: Page }): Promise<PageResult<Dto>>;
+  /** Public shore list (on shore + saved — privacy-authoritative,
+      PG-served until cutover): top = stars, rising = decayed recent
+      velocity (recent > 0 only), new = recently updated; optional
+      place filter. Caller passes the rising window/half-life.
+      0 writes; Firestore scans publicEligible beaches + active
+      starFirst (bounded by the public set, plan §4.6). */
+  shoreList(ctx: CommandContext, a: {
+    sort: 'top' | 'rising' | 'new'; limit: number; offset: number;
+    place?: string; risingWindowMs: number; risingHalfLifeMs: number;
+  }): Promise<ShoreListRow[]>;
+  /** Public beaches whose beach or owner name contains the query
+      (case-insensitive substring), most-starred first. 0 writes;
+      Firestore scans the public set (search parity for substring
+      has no index form — bounded scan, plan §4.6). */
+  searchBeaches(ctx: CommandContext, a: {
+    query: string; limit: number; risingWindowMs: number; risingHalfLifeMs: number;
+  }): Promise<ShoreListRow[]>;
+  /** One public beach by code with its star score, or null. 0 writes. */
+  shoreBeach(ctx: CommandContext, a: { code: string; risingWindowMs: number; risingHalfLifeMs: number }): Promise<ShoreListRow | null>;
+  /** Public beach counts total + per place. 0 writes. */
+  shoreCounts(ctx: CommandContext): Promise<{ beaches: number; places: Record<string, number> }>;
+  /** A public beach's node + sand bytes by code (shore images), or
+      null when off-shore/unsaved/unknown. 0 writes. */
+  publicBeachSand(ctx: CommandContext, a: { code: string }): Promise<(NodeRow & { sand: Uint8Array }) | null>;
+  /** A random public beach's code, or null when the shore is empty.
+      `pick` is the caller's [0,1) draw (Firestore picks by it over
+      the code-ordered public set; PG ORDER BY random() verbatim).
+      0 writes. */
+  randomPublicCode(ctx: CommandContext, a: { pick: number }): Promise<string | null>;
+  /** Sitemap rows: public codes, recently updated first, capped.
+      0 writes. */
+  sitemapBeaches(ctx: CommandContext, a: { limit: number }): Promise<{ code: string; updatedAt: number | null }[]>;
+  /** Who first found each one-of-a-kind item that has an owner now
+      (guide catalog), itemId -> finder name. 0 writes. */
+  uniqueFinders(ctx: CommandContext): Promise<Record<string, string>>;
   /** Item vote totals for the catalog. 0 writes; PG aggregates item_votes,
       Firestore form is a maintained counter (not yet shaped, stubs.ts). */
   voteCounts(ctx: CommandContext): Promise<Record<string, number>>;

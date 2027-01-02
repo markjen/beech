@@ -18,6 +18,7 @@
 
 import { BEACH_CAP } from './app.js';
 import type { Db } from './db.js';
+import { createPgStore } from './store/pg.js';
 import { INSTAGRAM_PROFILE_URL, X_PROFILE_URL } from './community.js';
 import { PLACES } from './beachImage.js';
 import { CHECKPOINTS_PER_BEACH, FREE_ITEMS } from './checkpoints.js';
@@ -106,10 +107,8 @@ const byTierThenName = (a: string, b: string) => ORDER.indexOf(itemRarity(a)) - 
  * or freed when its owner left — isn't in the map, and the catalog says so.
  */
 export async function uniqueFinders(db: Db): Promise<Map<string, string>> {
-  const rows = await db.query<{ item_id: string; found_by: string }>(
-    'SELECT item_id, found_by FROM unique_items WHERE owner_id IS NOT NULL',
-  );
-  return new Map(rows.map((r) => [r.item_id, r.found_by]));
+  const finders = await createPgStore(db).readModels.uniqueFinders({ now: Date.now() });
+  return new Map(Object.entries(finders));
 }
 
 /** One catalog row: name, rarity, and a line on how it behaves — plus the shop price and the shop's own line where there is one. A one-of-a-kind item also names who found it first, or that nobody has yet. */

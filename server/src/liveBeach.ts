@@ -14,7 +14,6 @@
 import { catchUpSaved as catchUpRaw, CATCHUP_DEFAULTS } from './generated/catchup.js';
 import { BadBlob, inspectBlob } from './checkpoints.js';
 import type { Db } from './db.js';
-import { toBytes } from './db.js';
 import { utcDay } from './inbox.js';
 import { createPgStore } from './store/pg.js';
 
@@ -111,49 +110,33 @@ export async function giveUpLease(q: Db, beachId: string, holder: string): Promi
 const EVENTS_KEPT_MS = 30 * 86400000;
 export const TIDE_CHECKPOINT_NAME = 'Before the tide';
 
-interface BeachRow {
-  owner_id: string;
-  name: string;
-  location: string | null;
-  version: number;
-  updated_at: string | null;
-  simulated_until: string | null;
-  here_until: string | null;
-  owner_seen_at: string | null;
-  sand: unknown;
-}
-
 export type CatchUpOutcome = 'none' | 'here' | 'recent' | 'unchanged' | 'caught-up' | 'raced' | 'failed';
 
 export function createLiveBeaches(db: Db, now: () => number, cfg: LiveConfig = liveConfig(), log: (e: Record<string, unknown>) => void = () => {}) {
   /** one catch-up per beach at a time in this instance */
   const inflight = new Map<string, Promise<CatchUpOutcome>>();
 
+  const store = createPgStore(db);
   async function run(beachId: string): Promise<CatchUpOutcome> {
-    const row = (
-      await db.query<BeachRow>(
-        'SELECT owner_id, name, location, version, updated_at, simulated_until, here_until, owner_seen_at, sand FROM beach WHERE id = $1 AND sand IS NOT NULL',
-        [beachId],
-      )
-    )[0];
+    const row = await store.beaches.liveState({ now: now() }, { beachId });
     if (!row || !row.location) return 'none';
     const t = now();
-    if (row.here_until !== null && Number(row.here_until) > t) return 'here';
-    const since = Number(row.simulated_until ?? row.updated_at ?? t);
+    if (row.hereUntil !== null && row.hereUntil > t) return 'here';
+    const since = row.simulatedUntil ?? row.updatedAt ?? t;
     if (t - since < cfg.minGapMs) return 'recent';
-    const before = toBytes(row.sand);
+    const before = row.sand;
     let res: SavedCatchUp | null;
     try {
       res = await catchUpSaved(before, row.location, since, t, cfg.maxGapDays);
     } catch (e) {
       // an unreadable save: leave it as it is, and don't try again until the next gap
       log({ event: 'catchup_failed', beach: beachId, error: String(e) });
-      await db.query('UPDATE beach SET simulated_until = $2 WHERE id = $1 AND version = $3', [beachId, t, row.version]);
+      await store.beaches.markSimulated({ now: t }, { beachId, version: row.version, until: t });
       return 'failed';
     }
     if (!res || !res.changed) {
       // nothing the water reached: the beach is as the sea would leave it
-      await db.query('UPDATE beach SET simulated_until = $2 WHERE id = $1 AND version = $3', [beachId, t, row.version]);
+      await store.beaches.markSimulated({ now: t }, { beachId, version: row.version, until: t });
       return 'unchanged';
     }
     let items: Record<string, number>;
@@ -167,7 +150,7 @@ export function createLiveBeaches(db: Db, now: () => number, cfg: LiveConfig = l
       return 'failed';
     }
     const keepBefore = t - since > cfg.tideCheckpointGapMs;
-    const seenAt = Number(row.owner_seen_at ?? 0);
+    const seenAt = row.ownerSeenAt ?? 0;
     // one statement: the beach, its "Before the tide" checkpoint, the event
     // and the owner's inbox row all land together, and only if nobody
     // changed the beach meanwhile. The inbox row is one per beach per UTC
@@ -179,74 +162,37 @@ export function createLiveBeaches(db: Db, now: () => number, cfg: LiveConfig = l
     // Don't overwrite a "Before the tide" kept earlier during this same away
     // period (created after owner_seen_at), or repeated visitor reads would
     // replace the owner's original pre-away beach with an already-eroded one.
-    const rows = await db.query<{ version: number }>(
-      `WITH upd AS (
-         UPDATE beach SET sand = $3, nx = $4, ny = $5, items = $6, version = version + 1, epoch = epoch + 1, simulated_until = $7
-          WHERE id = $1 AND version = $2
-         RETURNING id, version
-       ),
-       snap AS (
-         INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, from_name, location, nx, ny, sand, bytes, items, objects, created_at, origin_beach_id)
-         SELECT $8, $9, $10, 'tide', 'beach', $1, $11, $12, $13, $14, $15, $16, $17, $18, $7, $1
-          WHERE $19::boolean AND EXISTS (SELECT 1 FROM upd)
-         ON CONFLICT (from_beach) WHERE kind = 'tide' DO UPDATE SET
-           name = EXCLUDED.name, from_name = EXCLUDED.from_name, location = EXCLUDED.location, nx = EXCLUDED.nx, ny = EXCLUDED.ny,
-           sand = EXCLUDED.sand, bytes = EXCLUDED.bytes, items = EXCLUDED.items, objects = EXCLUDED.objects, created_at = EXCLUDED.created_at,
-           origin_beach_id = EXCLUDED.origin_beach_id
-           WHERE checkpoints.created_at <= $25
-         RETURNING id
-       ),
-       ev AS (
-         INSERT INTO beach_events (beach_id, from_at, to_at, tides, sand_moved, lost, brought, checkpoint, created_at)
-         SELECT $1, $20, $7, $21, $22, $23, $24, (SELECT id FROM snap), $7
-          WHERE EXISTS (SELECT 1 FROM upd)
-         RETURNING id
-       ),
-       inb AS (
-         INSERT INTO inbox (user_id, kind, actor_id, beach_id, day, payload, created_at)
-         SELECT $9, 'tide', NULL, $1, $26, jsonb_build_object('tides', $21, 'lost', $23, 'brought', $24, 'checkpoint', (SELECT id FROM snap)), $7
-          WHERE EXISTS (SELECT 1 FROM upd)
-         ON CONFLICT (user_id, kind, beach_id, day) WHERE day IS NOT NULL
-         DO UPDATE SET id = EXCLUDED.id, count = inbox.count + 1, created_at = EXCLUDED.created_at, read_at = NULL,
-           payload = jsonb_build_object(
-             'tides', COALESCE((inbox.payload->>'tides')::int, 0) + COALESCE((EXCLUDED.payload->>'tides')::int, 0),
-             'lost', COALESCE((inbox.payload->>'lost')::int, 0) + COALESCE((EXCLUDED.payload->>'lost')::int, 0),
-             'brought', COALESCE((inbox.payload->>'brought')::int, 0) + COALESCE((EXCLUDED.payload->>'brought')::int, 0),
-             'checkpoint', COALESCE(EXCLUDED.payload->>'checkpoint', inbox.payload->>'checkpoint'))
-         RETURNING id
-       )
-       SELECT version, (SELECT COUNT(*) FROM ev) AS ev FROM upd`,
-      [
-        beachId,
-        row.version,
-        res.bytes,
-        res.nx,
-        res.ny,
-        JSON.stringify(items),
-        t,
-        crypto.randomUUID(),
-        row.owner_id,
-        TIDE_CHECKPOINT_NAME,
-        row.name,
-        row.location,
+    const applied = await store.beaches.applyCatchUp({ now: t }, {
+      beachId,
+      version: row.version,
+      sand: res.bytes,
+      nx: res.nx,
+      ny: res.ny,
+      items,
+      until: t,
+      checkpoint: {
+        id: crypto.randomUUID(),
+        ownerId: row.ownerId,
+        name: TIDE_CHECKPOINT_NAME,
+        beachName: row.name,
+        location: row.location,
         // the checkpoint holds the beach as it was
-        ...gridOf(before),
-        before,
-        before.byteLength,
-        JSON.stringify(beforeInfo.items),
-        beforeInfo.objects,
-        keepBefore,
-        res.from,
-        res.highTides,
-        res.sandMoved,
-        res.lost.length,
-        res.broughtIn,
-        seenAt,
-        utcDay(t),
-      ],
-    );
-    if (!rows[0]) return 'raced';
-    await db.query('DELETE FROM beach_events WHERE beach_id = $1 AND created_at < $2', [beachId, t - EVENTS_KEPT_MS]);
+        nx: gridOf(before)[0],
+        ny: gridOf(before)[1],
+        sand: before,
+        items: beforeInfo.items,
+        objects: beforeInfo.objects,
+      },
+      keepBefore,
+      ownerSeenAt: seenAt,
+      event: {
+        from: res.from, tides: res.highTides, sandMoved: res.sandMoved,
+        lost: res.lost.length, brought: res.broughtIn,
+      },
+      day: utcDay(t),
+      pruneEventsBefore: t - EVENTS_KEPT_MS,
+    });
+    if (!applied) return 'raced';
     log({ event: 'catchup', beach: beachId, hours: Math.round((t - res.from) / 360000) / 10, tides: res.highTides, lost: res.lost.length, kept: keepBefore });
     return 'caught-up';
   }
@@ -270,29 +216,14 @@ export function createLiveBeaches(db: Db, now: () => number, cfg: LiveConfig = l
      * so a device that lost the lease learns it here, not on its next save.
      */
     async here(beachId: string, holder?: string): Promise<{ epoch: number; watched: boolean; leased?: boolean } | null> {
-      const t = now();
-      const rows = await db.query<{ epoch: number; viewed_until: string | null }>(
-        'UPDATE beach SET here_until = $2 WHERE id = $1 RETURNING epoch, viewed_until',
-        [beachId, t + HERE_MS],
+      return store.beaches.here(
+        { now: now() },
+        { beachId, holder, hereMs: HERE_MS, leaseTtlMs: LEASE_TTL_MS },
       );
-      if (!rows[0]) return null;
-      let leased: boolean | undefined;
-      if (holder) {
-        const renewed = await db.query(
-          'UPDATE sim_lease SET expires_at = $3 WHERE beach_id = $1 AND holder = $2 AND expires_at > $4 RETURNING expires_at',
-          [beachId, holder, t + LEASE_TTL_MS, t],
-        );
-        leased = renewed.length > 0 || (await takeLease(db, beachId, holder, false, t)).ok;
-      }
-      return {
-        epoch: Number(rows[0].epoch),
-        watched: rows[0].viewed_until !== null && Number(rows[0].viewed_until) > t,
-        ...(leased === undefined ? {} : { leased }),
-      };
     },
     /** Someone other than the owner is looking at this beach. */
     async viewed(beachId: string): Promise<void> {
-      await db.query('UPDATE beach SET viewed_until = $2 WHERE id = $1', [beachId, now() + VIEW_MS]);
+      await store.beaches.viewed({ now: now() }, { beachId, viewMs: VIEW_MS });
     },
     /**
      * A viewer's poll: the beach's version (fetch the sand again when it
@@ -303,13 +234,9 @@ export function createLiveBeaches(db: Db, now: () => number, cfg: LiveConfig = l
       await this.ensure(beachId);
       await this.viewed(beachId);
       const t = now();
-      const rows = await db.query<{ version: number; updated_at: string | null; here_until: string | null }>(
-        'SELECT version, updated_at, here_until FROM beach WHERE id = $1 AND sand IS NOT NULL',
-        [beachId],
-      );
-      const r = rows[0];
+      const r = await store.beaches.liveStatus({ now: t }, { beachId });
       if (!r) return null;
-      return { version: Number(r.version), updatedAt: r.updated_at === null ? null : Number(r.updated_at), live: r.here_until !== null && Number(r.here_until) > t };
+      return { version: r.version, updatedAt: r.updatedAt, live: r.hereUntil !== null && r.hereUntil > t };
     },
   };
 }

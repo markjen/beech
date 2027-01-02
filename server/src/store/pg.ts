@@ -24,12 +24,18 @@
 // audit, note suspension — pgAdmin.ts), and wave 6 gameplay (pets
 // aggregate — pgPets.ts; readModels.leaderboard — pgBeaches.ts),
 // whose call sites are migrated.
+// audit, note suspension — pgAdmin.ts) and wave 7 push + live +
+// shore (subscribe/unsubscribe, notify prefs, claim/recheck/complete,
+// tick candidates — pgPush.ts; live-sim catch-up/here/viewed/status,
+// shore lists/search/counts/images/random/sitemap, copy provenance,
+// share meta, unique finders — pgShore.ts), whose call sites are
+// migrated.
 // Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS
 // is the tracked list later waves shrink.
 
 import type { Db } from '../db.js';
 import { INBOX_KEEP, INBOX_READ_TTL_MS } from '../inbox.js';
-import { lockPush } from '../push.js';
+import { lockPush, pgPush } from './pgPush.js';
 import { BEACH, NODE, normalizeCode, type NodeRow } from '../shore.js';
 import { stubArea } from './stubs.js';
 import {
@@ -57,6 +63,7 @@ import {
 } from './pgSave.js';
 import { pgMerch } from './pgMerch.js';
 import { pgPets } from './pgPets.js';
+import { pgLiveShore, pgShoreReads } from './pgShore.js';
 import { pgAdmin } from './pgAdmin.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
@@ -125,6 +132,7 @@ export function createPgStore(db: Db): BeechStore {
     } as BeechStore['accounts'],
     beaches: {
       ...stubArea('beaches'),
+      ...pgLiveShore(db),
       // Verbatim from shoreGraph().nodeByCode (shore.ts), incl. code
       // normalization and the 6-char guard.
       byCode: async (_ctx, { code: raw }) => {
@@ -279,6 +287,7 @@ export function createPgStore(db: Db): BeechStore {
     pets: pgPets(db),
     comms: {
       ...stubArea('comms'),
+      ...pgPush(db),
       // Verbatim from GET /inbox (app.ts): trim, then newest-first page
       // with blocked actors filtered before LIMIT, then the summary.
       // Entry mapping verbatim; rating enrichment stays in the handler.
@@ -420,6 +429,7 @@ export function createPgStore(db: Db): BeechStore {
     catalog: pgCatalog(db),
     readModels: {
       ...stubArea('readModels'),
+      ...pgShoreReads(db),
       // Verbatim from itemCatalog.voteCounts.
       voteCounts: async () => {
         const rows = await db.query<{ item_id: string; n: string }>(
