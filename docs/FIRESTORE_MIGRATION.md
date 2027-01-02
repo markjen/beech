@@ -920,9 +920,11 @@ rehearsability and reconciliation, not CDC machinery.
   snapshot; a saved primary-key cursor cannot restore it. Resume only from
   the pinned immutable image, or **restart the whole copy into a clean
   target**. Finished run re-run is a no-op verify
-  (`MigrationIdempotency.tla` contract). Flags: `--dry-run` (counts+hash
-  only), `--tables=a,b`, `--target-db=`, `--wipe-first` (staging only,
-  project allowlist guard).
+  (`MigrationIdempotency.tla` contract). Flags (implemented):
+  `--dry-run` (counts+hash only), `--write` / `--verify` with explicit
+  `--project=beech-staging --database=<named-db>`, `--tables=a,b`,
+  `--wipe-first` / `--force-restart` (staging only, project allowlist
+  guard; `beech-prod` and `(default)` refused structurally).
 - **Run fencing**: each run holds a lease/fencing token; a stale worker or
   partial table run must never sweep another run's documents. Deletes:
   fresh named DB per rehearsal makes deletes moot; re-run into same DB

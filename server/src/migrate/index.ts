@@ -1,6 +1,7 @@
-// Firestore migrator skeleton (plan §8, #330): catalog checklist, mapper
-// registry, dry-run manifest, independent verifier. No write path yet —
-// see README.md in this directory for resume/fencing semantics.
+// Firestore migrator (plan §8, #330): catalog checklist, mapper registry,
+// dry-run manifest, streaming write path with run fencing, independent
+// verifier. Offline tooling only — no runtime file imports this (guarded
+// by test/migrate.test.ts). See README.md in this directory.
 export {
   EXPECTED_CATALOG,
   FLAGGED_TABLES,
@@ -13,6 +14,7 @@ export {
   parseMigrateCliArgs,
   MIGRATE_CLI_USAGE,
   type MigrateCliArgs,
+  type MigrateMode,
 } from './cliArgs.js';
 export {
   MAPPERS,
@@ -34,6 +36,23 @@ export {
   type TablePlan,
 } from './manifest.js';
 export {
+  FirestoreMigrationTarget,
+  MemoryMigrationTarget,
+  STAGING_PROJECT_ALLOWLIST,
+  assertStagingTarget,
+  type DocData,
+  type MigrationTarget,
+  type PlannedDoc,
+} from './target.js';
+export { rowToDocs } from './transform.js';
+export {
+  migrateCopy,
+  type MigrateCopyOptions,
+  type MigrateCopyResult,
+} from './write.js';
+export {
+  redactedReport,
+  verifyMigration,
   verifyMoneyAndSentinels,
   type Mismatch,
   type TargetDocs,

@@ -140,6 +140,21 @@ The single list of what's left to do, for the owner and for agents.
   staging database `fs-stage1-20270101` — report in
   [FIRESTORE_STAGE1.md](FIRESTORE_STAGE1.md); same-region latency/
   contention and sleepy staging-Postgres pricing still open.
+- [ ] **Migrator write path + complete verifier** (plan §8): streaming
+  keyset copy from a REPEATABLE READ snapshot to a target interface
+  (in-memory fake in CI, BulkWriter for real Firestore), run fencing via
+  `_migration/meta` token hash, clean-target restart (`--wipe-first` /
+  `--force-restart`), derived counter/denorm pass, and the complete
+  §8.3 independent verifier (money component-wise, promo lifetime vs
+  surviving uses, all 15 sentinel collections by owner, collection
+  counts, counters, orphan scan, blob count/bytes/sha256) with a
+  redacted report artifact. CLI modes are explicit
+  (`--dry-run` / `--write` / `--verify`); write/verify targets are
+  allowlisted to `beech-staging` named databases — `beech-prod` and
+  `(default)` refused structurally. Still open: GCS upload of non-sand
+  BYTEA (docs carry content-addressed blob references), index/TTL
+  application, staging rehearsal loop against Cloud Run, shadow, and
+  cutover (D15).
 - [ ] **Terraform import: staging Firestore Stage 1 database + indexes**
   (2027-01-02): database `fs-stage1-20270101` and composite indexes
   `tradeIns` CICAgOjXh4EK / `creatorRoyalties` CICAgJiUpoMK were created

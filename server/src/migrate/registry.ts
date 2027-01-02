@@ -491,9 +491,20 @@ export const MAPPERS: TableMapper[] = [
   }),
   M({
     table: 'inbox',
-    target: 'users/{id}/inbox/{ts_id} + per-recipient sequence',
-    docPath: (r) => `users/${str(r, 'user_id')}/inbox/${logId(r)}`,
-    notes: 'fold identity + numeric-compat sequence assigned at copy time (plan §3.3); legacy id kept as field; pushedAt explicit null when unpushed or push due/candidate queries miss the entry (wave 7)',
+    target: 'users/{id}/inbox/{fold_kind_beach_day | seq_padded}',
+    // Runtime identity (wave 3 comms): fold rows (day set) are addressed by
+    // fold identity, everything else by its per-recipient sequence. The PG
+    // bigserial id IS the sequence (fold bumps the row id in PG, plan §3.3),
+    // so seq = legacy id and an old client's markRead(upToSeq) ack keeps
+    // its exact meaning across the copy.
+    docPath: (r) => {
+      const day = opt(r, 'day');
+      const beach = opt(r, 'beach_id');
+      return day && beach
+        ? `users/${str(r, 'user_id')}/inbox/fold_${str(r, 'kind')}_${beach}_${day}`
+        : `users/${str(r, 'user_id')}/inbox/seq_${String(Number(r.id)).padStart(12, '0')}`;
+    },
+    notes: 'seq = legacy PG id; users/{id}.inboxSeq seeded to max(id), unreadInboxCount excludes blocked actors; pushedAt explicit null when unpushed or push due/candidate queries miss the entry (wave 7)',
   }),
   M({
     table: 'push_subscriptions',

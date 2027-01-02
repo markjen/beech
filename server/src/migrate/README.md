@@ -1,62 +1,97 @@
-# Firestore migrator (skeleton)
+# Firestore migrator
 
 Plan: `docs/FIRESTORE_MIGRATION.md` §8, Appendix A/B. Issue #330.
 
-This skeleton implements the read-only half of the repeatable migrator:
+The repeatable migrator: catalog checklist, mapper registry, dry-run
+manifest, streaming write path, and the independent verifier.
 
 - `catalog.ts` — migration checklist generated from `pg_catalog` /
-  `information_schema`, verified against the plan §1.1 counts (59 live
-  tables excluding flagged `schema_migrations`/`beaches_v1`, 89 FKs,
-  65 CHECKs, 18 unique constraints + 6 unique indexes). Drift fails loudly
-  before any copy: update the registry/Appendix A first.
+  `information_schema`, verified against the plan §1.1 counts (63 live
+  tables excluding flagged `schema_migrations`/`beaches_v1`, 91 FKs,
+  70 CHECKs, 18 unique constraints + 7 unique indexes). Drift fails
+  loudly before any copy: update the registry/Appendix A first.
 - `registry.ts` — one mapper per live table: deterministic doc path from
   PK/natural key (same row → same path → re-runs overwrite in place),
-  Appendix B sentinels, secret columns hashed, BYTEA content-addressed.
+  Appendix B sentinels, secret columns, BYTEA columns.
+- `transform.ts` — row → document data in the runtime shapes the
+  Firestore BeechStore reads (camelCase, money as creditCents/debtCents,
+  inbox fold/seq identity with seq = legacy PG id, sand split to its
+  subdoc, other BYTEA as content-addressed blob references). Secrets are
+  written raw into their docs (live credentials) and redacted from every
+  manifest/report/log.
 - `manifest.ts` — dry-run: plans every doc, writes nothing, emits a
-  redacted manifest (counts + hash rollups only). Re-running over the same
-  source yields the identical `manifestHash`.
-- `verify.ts` — independent verifier. Imports nothing from the registry,
-  so a mapper bug cannot certify its own output. Money is compared
-  per-account/component (credit, debt, individual ledger entries,
-  references) — never ledger-sum, which is false after merge/debt. Promo
-  lifetime counter and surviving use rows are separate facts. Sentinels
-  are compared by actual owner, not count. **Coverage is partial, not
-  complete §8.3**: only 5 of the 15 Appendix B sentinel collections are
-  checked (`neighborCodes`, `beachCodes`, `giftCardHashes`,
-  `promoUseClaims`, `royaltyStorePurchases`); the other 10, per-collection
-  counts/hash rollups vs the target, FK orphan scans, blob
-  count/bytes/sha256 + generations, and the report artifact are not
-  implemented yet. A green verifier report is not a §8.3 pass.
+  redacted manifest (counts + hash rollups only). Re-running over the
+  same source yields the identical `manifestHash`.
+- `write.ts` — streaming copy: keyset pagination by primary key inside
+  one REPEATABLE READ READ ONLY snapshot, bounded batches to the target,
+  collision detection, a derived counter/denorm pass (beachCount,
+  inboxSeq/unreadInboxCount, bagTotals, petBagNextId, beach stars /
+  eligibility / rating denorms, starFirst.active, neighbor-request owner
+  denorms, trade-in purchaseId), then a fencing-checked sweep on full
+  runs. Returns the redacted manifest plus written/deleted/blob counts.
+- `target.ts` — the target interface, the in-memory fake used by CI
+  rehearsals, and the real Firestore target (BulkWriter). Construction
+  is the prod guard: only allowlisted staging projects (`beech-staging`)
+  with an explicitly named database; `beech-prod` and `(default)` are
+  refused before any client exists. Removing that guard is the Stage 5 /
+  D15 cutover decision.
+- `verify.ts` — independent verifier. Imports nothing from the
+  registry/transform/write path, so a mapper bug cannot certify its own
+  output. Complete §8.3 coverage for the copy: per-account/component
+  money (credit, debt, individual ledger entries, references — never
+  ledger-sum), promo lifetime counter vs surviving uses by identity, all
+  15 Appendix B sentinel collections by actual owner, per-collection doc
+  counts, derived counters, FK-reference orphan scan, and blob
+  count/bytes/sha256 vs source BYTEA. `redactedReport` is the shareable
+  artifact (counts by kind + hashed sample subjects, no values).
 
-CLI: `scripts/migrate-to-firestore.mjs --dry-run` (the only mode; the
-write path does not exist yet and the CLI refuses anything else).
+CLI (`scripts/migrate-to-firestore.mjs`, exactly one explicit mode):
+
+```
+--dry-run [--tables=a,b]
+--write  --project=beech-staging --database=<named-db>
+         [--tables=a,b] [--wipe-first | --force-restart] [--page-size=N]
+--verify --project=beech-staging --database=<named-db>
+```
+
+`--write` copies, then (full runs) verifies and prints the redacted
+manifest + report; exit 3 on verification mismatch. Source is
+`DATABASE_URL` (prefer a pinned image named by `SOURCE_SNAPSHOT`) or an
+empty synthetic PGlite source.
 
 ## Resume semantics
 
 A lost `REPEATABLE READ` connection loses its snapshot, and a saved
 primary-key cursor cannot restore it. A copy therefore resumes only from
 a **pinned immutable source image** (restored backup/clone), or restarts
-the whole copy into a clean target. There is no mid-table resume. A
-finished run re-run is a no-op verify.
+the whole copy into a clean target (`--wipe-first`, or `--force-restart`
+to take over a crashed run's target). There is no mid-table resume. A
+finished run re-run overwrites in place and sweeps only docs absent from
+its own manifest.
 
 ## Run fencing
 
-Every run carries a `runId` + fencing token issued by the lease holder.
-Sweeps (deleting target docs absent from the source) may delete only doc
-IDs owned by that run's manifest, only on a full run, and only while the
-presented token matches the run that owns the target — a stale worker or
-partial `--tables` run must never sweep another run's documents
-(`assertSweepAllowed`). Orphan sweeps must also respect backups and
-immutable blob versions (plan §9). The manifest carries only
-`fencingTokenHash` (sha256 of the token), never the raw token, so the
-printed manifest JSON is safe to share as the §8.3 report artifact.
+Every run carries a `runId` + fencing token. The target's
+`_migration/meta` doc names the owning run by token **hash** (the raw
+token is never stored or printed). A second run with a different token
+while one is running is refused; a stale worker is refused before its
+next batch write once it no longer owns the target. Sweeps delete only
+doc IDs absent from the sweeping run's manifest, only on a full run, and
+only while the presented token matches the run that owns the target
+(`assertSweepAllowed`) — a stale worker or partial `--tables` run must
+never sweep another run's documents. Orphan sweeps must also respect
+backups and immutable blob versions (plan §9). Each finished run leaves
+a redacted `_migration_runs/{runId}` record.
 Nullable path columns (`reports.reporter_id`, `pet_feed_log.feeder_id`,
 both `ON DELETE SET NULL`) get deterministic unique fallback IDs
-carrying the legacy row id, so preserved rows never crash the dry-run.
+carrying the legacy row id, so preserved rows never crash the copy.
 
-## Not in this skeleton
+## Not yet
 
-Firestore writes (BulkWriter), GCS blob upload, index/TTL application,
-streaming reads, the rehearsal loop, cutover, and the remaining §8.3
-verifier coverage listed above. Those land only after the Stage 1/2
-evidence gates (plan §12).
+GCS upload of non-sand BYTEA (submission assets, merch design — docs
+carry content-addressed blob references and the verifier checks
+count/bytes/sha256, but the objects themselves are not uploaded),
+index/TTL application (Terraform), the staging rehearsal loop against
+Cloud Run, shadow/cutover, and any production target. Those land only
+after the Stage 1/2 evidence gates (plan §12); production cutover is
+its own decision (D15).
