@@ -130,6 +130,14 @@ The single list of what's left to do, for the owner and for agents.
 
 - [ ] **Meta VR version of Beech (WebXR)**: plan in [VR_PLAN.md](VR_PLAN.md), tracking issue #263, work issues #264–#273 (VR-1…VR-10). Babylon.js WebXR in the Quest Browser first, then the Horizon Store as an immersive WebXR PWA — one TypeScript codebase shared with web/iOS/Android (same sim worker, same API client, same BCH1/BCH2 bytes). Two modes switchable: chair 1:1 on the beach + tabletop miniature ~1 m at ~1:32; free-fly 6DoF bridges them; hand tracking primary, controllers fallback. Target 72 Hz sustained, 90 Hz stretch, gated by the Phase 0 viewer spike (VR-1, 3–5 days, spec in [VR_PHASE0_SPIKE.md](VR_PHASE0_SPIKE.md) — in progress Nov 30, 2026, Mark's go-ahead 17:38 PT; on-device numbers still unmeasured). Unity rebuild is the future version, parked in [NATIVE_VR_PLAN_FUTURE.md](NATIVE_VR_PLAN_FUTURE.md) (issues #275–#284 closed as not planned).
 
+### Firestore migration
+
+- [ ] **Cloud SQL Postgres → Firestore migration**: plan of record in
+  [FIRESTORE_MIGRATION.md](FIRESTORE_MIGRATION.md), tracking issue #330,
+  execution approved by Mark 2027-01-01. Evidence gates (§12 of the plan)
+  apply stage by stage; Stage 5 / D15 production cutover is its own
+  decision.
+
 ## Up next (engineering)
 
 - [x] **A dropped idle Postgres connection crashes the prod container** (2026-12-09, found by the repo-work GCP check): at 12:16:16 PST an idle pooled client lost its Cloud SQL connection ("Connection terminated unexpectedly", revision beech-00308-s9r), pg emitted 'error' on the pool, and with no listener Node exited the process (`Container called exit(1)` 12:16:18). Cloud Run restarted it within seconds — health 200 by 12:16:23, no 5xx recorded — but a busier moment would have dropped live requests. `createPgDb` (server/src/db.ts) never attached a `pool.on('error')` handler. **Resolved 2026-12-09 (PR #321): the pool absorbs idle-client errors, logs `db_pool_idle_error` at WARNING with only the pg error code/severity and pool counts, and pg-pool evicts the dead client so the next query reconnects; checked-out clients (withTransaction/withLock, whose idle listener pg-pool removes) get the same guard for the checkout and are released with the error so the dead client is destroyed. Regression tests in server/test/dbPoolError.test.ts drive the exported handlers with fake emitters (a mocked pg module does not survive the server suite's isolate:false). No TLA+ model change: no shared state or state machine is involved, only connection-pool error handling.**
