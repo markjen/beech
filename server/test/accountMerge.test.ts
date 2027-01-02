@@ -531,6 +531,62 @@ describe('merging two non-empty accounts', () => {
     expect(await db.query("SELECT 1 FROM pet_bag WHERE user_id = $1 AND species = 'turtle'", [survivor2.user.id])).toHaveLength(1);
   });
 
+  it('inventory fold repoints trade_ins and beach_snacks to the survivor row', async () => {
+    const survivor = await signIn('merge-repoint-survivor');
+    const absorbed = await signIn('merge-repoint-absorbed');
+    // identical provenance on both accounts, so the absorbed row folds into
+    // the survivor's and is deleted
+    await grant(survivor.user.id, 'parasol', 2);
+    await grant(absorbed.user.id, 'parasol', 3);
+    const [survivorRow] = await db.query<{ id: string }>(
+      "SELECT id FROM inventory WHERE user_id = $1 AND item_id = 'parasol'",
+      [survivor.user.id],
+    );
+    const [absorbedRow] = await db.query<{ id: string }>(
+      "SELECT id FROM inventory WHERE user_id = $1 AND item_id = 'parasol'",
+      [absorbed.user.id],
+    );
+    // references to the absorbed row: a trade-in (refund-clawback join) and
+    // the snack out on the absorbed home beach
+    await db.query(
+      `INSERT INTO trade_ins (user_id, inventory_id, item_id, quantity, value_cents, created_at)
+       VALUES ($1, $2, 'parasol', 1, 50, 1)`,
+      [absorbed.user.id, absorbedRow.id],
+    );
+    const absorbedHome = await homeBeach(absorbed.user.id);
+    await db.query('INSERT INTO beach_snacks (beach_id, user_id, inventory_id, tossed_at) VALUES ($1, $2, $3, 1)', [
+      absorbedHome,
+      absorbed.user.id,
+      absorbedRow.id,
+    ]);
+
+    const code = await linkCode(survivor.token);
+    expect((await post('/account/link', { code, confirmed: true }, absorbed.token)).status).toBe(200);
+
+    // one folded row, quantity summed
+    const rows = await db.query<{ id: string; quantity: number }>(
+      "SELECT id, quantity FROM inventory WHERE user_id = $1 AND item_id = 'parasol'",
+      [survivor.user.id],
+    );
+    expect(rows).toHaveLength(1);
+    expect(String(rows[0].id)).toBe(String(survivorRow.id));
+    expect(Number(rows[0].quantity)).toBe(5);
+    // both references survive the fold, repointed at the survivor row
+    // (deleting the absorbed row would null trade_ins.inventory_id)
+    const [trade] = await db.query<{ user_id: string; inventory_id: string | null }>(
+      'SELECT user_id, inventory_id FROM trade_ins WHERE user_id = $1',
+      [survivor.user.id],
+    );
+    expect(trade).toBeDefined();
+    expect(String(trade.inventory_id)).toBe(String(survivorRow.id));
+    const snacks = await db.query<{ user_id: string; inventory_id: string | null }>(
+      'SELECT user_id, inventory_id FROM beach_snacks WHERE user_id = $1',
+      [survivor.user.id],
+    );
+    expect(snacks).toHaveLength(1);
+    expect(String(snacks[0].inventory_id)).toBe(String(survivorRow.id));
+  });
+
   it('a merge that fails halfway leaves both accounts untouched', async () => {
     const survivor = await signIn('merge-rollback-survivor');
     const absorbed = await signIn('merge-rollback-absorbed');
