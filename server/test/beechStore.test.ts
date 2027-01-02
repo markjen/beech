@@ -1154,6 +1154,9 @@ describe('BeechStore wave 5 payments/webhooks (Postgres)', () => {
     });
     await store.money.cancelSteamOrder(ctx, { orderId: order2, userId: buyer });
     expect((await store.money.steamOrder(ctx, { orderId: order2, userId: buyer }))?.status).toBe('canceled');
+  });
+});
+
 describe('BeechStore wave 5 save/editor + inventory reads (Postgres)', () => {
   const SECTION_IDS = ['section-sand', 'section-boardwalk'];
   async function seedBeach(owner: string, code: string, items: Record<string, number> = {}): Promise<string> {
