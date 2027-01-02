@@ -694,6 +694,8 @@ describe('merge saga hardening (§5.1, migration 61)', () => {
     await store.accounts.issueLinkCode({ now }, { userId: giver.user.id, codeHash: 'saga-code-3', ttlMs: 600000 });
     const out = await store.accounts.executeMerge({ now }, { survivorId: giver.user.id, absorbedId: frozen.user.id, beachCap: 8, linkCodeHash: 'saga-code-3', confirmed: true });
     expect(out.status).toBe('in-progress');
+    // the code is unspent: still lookup-able, and merges on retry below
+    expect((await store.accounts.lookupLinkCode({ now }, { codeHash: 'saga-code-3' }))?.userId).toBe(giver.user.id);
     await db.query('UPDATE users SET merge_state = NULL WHERE id = $1', [frozen.user.id]);
     // session generation bump invalidates the existing session
     const { createHash } = await import('node:crypto');
@@ -701,6 +703,8 @@ describe('merge saga hardening (§5.1, migration 61)', () => {
     expect(await store.accounts.sessionUser({ now }, { tokenHash })).not.toBeNull();
     await db.query('UPDATE users SET session_generation = session_generation + 1 WHERE id = $1', [frozen.user.id]);
     expect(await store.accounts.sessionUser({ now }, { tokenHash })).toBeNull();
+    const retry = await store.accounts.executeMerge({ now }, { survivorId: giver.user.id, absorbedId: frozen.user.id, beachCap: 8, linkCodeHash: 'saga-code-3', confirmed: true });
+    expect(retry.status).toBe('merged');
   });
 
   it('merged beaches may exceed allowance and creation stays blocked over it', async () => {
@@ -790,4 +794,122 @@ describe('merge saga hardening (§5.1, migration 61)', () => {
     const rows = await db.query<{ user_id: string }>("SELECT user_id FROM purchases WHERE transaction_id = 'SAGA-LATE-TX'");
     expect(rows).toEqual([{ user_id: survivor.user.id }]);
   });
+
+  it('a code owned by someone else reads code-gone and is not spent', async () => {
+    const { createPgStore } = await import('../src/store/pg.js');
+    const store = createPgStore(db);
+    const survivor = await signIn('saga-mismatch-survivor');
+    const absorbed = await signIn('saga-mismatch-absorbed');
+    const other = await signIn('saga-mismatch-other');
+    await saveBeach(absorbed.user.id);
+    const now = Date.now();
+    await store.accounts.issueLinkCode({ now }, { userId: other.user.id, codeHash: 'saga-code-5', ttlMs: 600000 });
+    const out = await store.accounts.executeMerge({ now }, { survivorId: survivor.user.id, absorbedId: absorbed.user.id, beachCap: 8, linkCodeHash: 'saga-code-5', confirmed: true });
+    expect(out.status).toBe('code-gone');
+    expect((await store.accounts.lookupLinkCode({ now }, { codeHash: 'saga-code-5' }))?.userId).toBe(other.user.id);
+    expect(await userExists(absorbed.user.id)).toBe(true);
+    expect(await db.query("SELECT 1 FROM account_merges WHERE id = 'saga-code-5'")).toHaveLength(0);
+  });
+
+  it('visit to a missing owner masks as gift-not-owned', async () => {
+    const { createPgStore } = await import('../src/store/pg.js');
+    const store = createPgStore(db);
+    const visitor = await signIn('saga-visit-visitor');
+    const now = Date.now();
+    const visit = await store.comms.visitBeach(
+      { now },
+      { userId: visitor.user.id, ownerId: crypto.randomUUID(), beachId: crypto.randomUUID(), shells: 5, note: 'hi', quick: false, item: null, day: '2027-01-02', notesPerHour: 20, notesPerBeachDay: 5, ratingEveryMs: 86400000, giftPerHourLimit: 20 },
+    );
+    expect(visit.status).toBe('gift-not-owned');
+  });
+
+  it('frozen buyer fences Steam settle retryably, granting nothing', async () => {
+    const { createPgStore } = await import('../src/store/pg.js');
+    const store = createPgStore(db);
+    const buyer = await signIn('saga-steam-buyer');
+    const now = Date.now();
+    const { orderId } = await store.money.createSteamOrder({ now }, {
+      userId: buyer.user.id, steamId: '76561198000000001', productId: 'bucks_10',
+      amountCents: 99, sandbox: false, creatorSubmissionId: null,
+    });
+    await db.query("UPDATE users SET merge_state = 'frozen' WHERE id = $1", [buyer.user.id]);
+    await expect(store.money.settleSteamOrder({ now }, { orderId, userId: buyer.user.id, transId: 'steam-saga-fence' }))
+      .rejects.toThrow('account merge in progress');
+    expect((await store.money.steamOrder({ now }, { orderId, userId: buyer.user.id }))?.status).toBe('created');
+    expect((await store.money.balance({ now }, { userId: buyer.user.id })).creditCents).toBe(0);
+    await db.query('UPDATE users SET merge_state = NULL WHERE id = $1', [buyer.user.id]);
+    expect((await store.money.settleSteamOrder({ now }, { orderId, userId: buyer.user.id, transId: 'steam-saga-fence' })).status).toBe('granted');
+  });
+
+  // Lock-order + concurrent-duplicate races need two connections:
+  // PGlite is single-connection, so this runs only against real
+  // Postgres (TEST_DATABASE_URL, as in CI).
+  it.skipIf(!process.env.TEST_DATABASE_URL)(
+    'concurrent visit-with-gift vs reverse gift does not deadlock; concurrent duplicate merge both answer merged',
+    async () => {
+      const { createPgDb } = await import('../src/db.js');
+      const { migrate } = await import('../src/migrations.js');
+      const { createPgStore } = await import('../src/store/pg.js');
+      const url = process.env.TEST_DATABASE_URL!;
+      const worker = (process.env.VITEST_POOL_ID ?? process.env.VITEST_WORKER_ID ?? '1').replace(/[^a-z0-9_]/gi, '_');
+      const schema = `test_merge_conc_${worker}`;
+      const dbA = createPgDb({ url, schema, synchronousCommitOff: true, allowExitOnIdle: true });
+      const dbB = createPgDb({ url, schema, synchronousCommitOff: true, allowExitOnIdle: true });
+      try {
+        await dbA.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE; CREATE SCHEMA "${schema}";`);
+        await migrate(dbA);
+        // owner id < sender id: the old visit (sender lock, then gift's
+        // sorted locks) deadlocked against the reverse gift here.
+        const owner = '00000000-0000-4000-8000-0000000000a1';
+        const sender = '00000000-0000-4000-8000-0000000000a2';
+        const survivor = '00000000-0000-4000-8000-0000000000a3';
+        const absorbed = '00000000-0000-4000-8000-0000000000a4';
+        for (const [id, code] of [[owner, 'CONOWN'], [sender, 'CONSND'], [survivor, 'CONSVR'], [absorbed, 'CONABS']] as const) {
+          await dbA.query(
+            'INSERT INTO users (id, provider, provider_sub, name, neighbor_code, created_at) VALUES ($1, $2, $3, $3, $4, 1)',
+            [id, 'dev', code, code],
+          );
+          await dbA.query(
+            'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $1, $2, $3, true, 1)',
+            [id, code, code],
+          );
+        }
+        for (const id of [owner, sender]) {
+          await dbA.query(
+            "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'parasol', 1, 'shop', 1)",
+            [id],
+          );
+        }
+        const now = Date.now();
+        const [visit, gift] = await Promise.all([
+          createPgStore(dbA).comms.visitBeach(
+            { now },
+            { userId: sender, ownerId: owner, beachId: owner, shells: 5, note: null, quick: false, item: 'parasol', day: '2027-01-02', notesPerHour: 20, notesPerBeachDay: 5, ratingEveryMs: 86400000, giftPerHourLimit: 20 },
+          ),
+          createPgStore(dbB).economy.giftItem(
+            { now, actorId: owner },
+            { from: owner, to: sender, toBeach: sender, item: 'parasol', perHourLimit: 20 },
+          ),
+        ]);
+        expect(visit.status).toBe('visited');
+        expect(gift.status).toBe('sent');
+
+        await dbA.query(
+          'INSERT INTO account_link_codes (code_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)',
+          ['conc-code', survivor, now, now + 600000],
+        );
+        const args = { survivorId: survivor, absorbedId: absorbed, beachCap: 8, linkCodeHash: 'conc-code', confirmed: true };
+        const [m1, m2] = await Promise.all([
+          createPgStore(dbA).accounts.executeMerge({ now }, args),
+          createPgStore(dbB).accounts.executeMerge({ now }, args),
+        ]);
+        expect([m1.status, m2.status]).toEqual(['merged', 'merged']);
+        expect(await dbA.query('SELECT 1 FROM users WHERE id = $1', [absorbed])).toHaveLength(0);
+        expect(await dbA.query("SELECT 1 FROM account_merges WHERE id = 'conc-code' AND state = 'done'")).toHaveLength(1);
+      } finally {
+        await dbA.close();
+        await dbB.close();
+      }
+    },
+  );
 });

@@ -860,14 +860,20 @@ export async function pgExecuteMerge(
   // Code-gone spends nothing, like the other refusals below.
   if (a.survivorId === a.absorbedId) return { status: 'code-gone' } as const;
   return db.withTransaction(async (tx) => {
-    const prior = await tx.query<{ state: string; survivor_id: string; absorbed_id: string }>(
-      'SELECT state, survivor_id, absorbed_id FROM account_merges WHERE id = $1',
-      [a.linkCodeHash],
-      'accounts.executeMerge',
-    );
-    if (prior[0]?.state === 'done' && prior[0].survivor_id === a.survivorId && prior[0].absorbed_id === a.absorbedId) {
-      return { status: 'merged' } as const;
-    }
+    // A done job for this code + parties answers 'merged' without
+    // re-running steps. Checked before the locks (sequential duplicate)
+    // and again when a party row is missing after the lock wait
+    // (concurrent duplicate: the winner held both locks until commit,
+    // so the loser wakes to the absorbed row gone and the job done).
+    const priorDone = async (): Promise<boolean> => {
+      const prior = await tx.query<{ state: string; survivor_id: string; absorbed_id: string }>(
+        'SELECT state, survivor_id, absorbed_id FROM account_merges WHERE id = $1',
+        [a.linkCodeHash],
+        'accounts.executeMerge',
+      );
+      return prior[0]?.state === 'done' && prior[0].survivor_id === a.survivorId && prior[0].absorbed_id === a.absorbedId;
+    };
+    if (await priorDone()) return { status: 'merged' } as const;
     const locked = new Map<string, string | null>();
     for (const id of [a.survivorId, a.absorbedId].sort()) {
       const rows = await tx.query<{ merge_state: string | null }>(
@@ -875,21 +881,21 @@ export async function pgExecuteMerge(
         [id],
         'accounts.executeMerge',
       );
-      if (!rows[0]) return { status: 'code-gone' } as const;
+      if (!rows[0]) return (await priorDone()) ? ({ status: 'merged' } as const) : ({ status: 'code-gone' } as const);
       locked.set(id, rows[0].merge_state);
     }
     if ([...locked.values()].some((v) => v !== null)) return { status: 'in-progress' } as const;
     const plan = await planAccountMerge(tx, a.survivorId, a.absorbedId, ctx.now, a.beachCap);
     if (plan.preview.blocks.length) return { status: 'blocked', preview: plan.preview } as const;
     if (!plan.preview.empty && !a.confirmed) return { status: 'needs-confirm', preview: plan.preview } as const;
-    const claimed = await pgConsumeLinkCode(tx, ctx, { codeHash: a.linkCodeHash });
+    const claimed = await pgConsumeLinkCode(tx, ctx, { codeHash: a.linkCodeHash, expectedUserId: a.survivorId });
     if (claimed !== a.survivorId) return { status: 'code-gone' } as const;
     // Freeze: job record + fence + absorbed session generation bump.
     await tx.query(
       `INSERT INTO account_merges (id, survivor_id, absorbed_id, state, step, created_at, updated_at)
        VALUES ($1, $2, $3, 'frozen', 'freeze', $4, $4)
        ON CONFLICT (id) DO UPDATE SET survivor_id = EXCLUDED.survivor_id, absorbed_id = EXCLUDED.absorbed_id,
-         state = 'frozen', step = 'freeze', updated_at = $4, completed_at = NULL`,
+         state = 'frozen', step = 'freeze', created_at = EXCLUDED.created_at, updated_at = $4, completed_at = NULL`,
       [a.linkCodeHash, a.survivorId, a.absorbedId, ctx.now],
       'accounts.executeMerge',
     );

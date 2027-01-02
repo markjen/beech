@@ -257,13 +257,26 @@ export async function pgLookupLinkCode(
 }
 
 // Verbatim from POST /account/link, inside the merge transaction: the
-// code is consumed exactly once, only while unexpired.
-export async function pgConsumeLinkCode(db: Db, ctx: CommandContext, a: { codeHash: string }): Promise<string | null> {
-  const rows = await db.query<{ user_id: string }>(
-    'DELETE FROM account_link_codes WHERE code_hash = $1 AND expires_at > $2 RETURNING user_id',
-    [a.codeHash, ctx.now],
-    'accounts.consumeLinkCode',
-  );
+// code is consumed exactly once, only while unexpired. The merge passes
+// expectedUserId (the survivor): the delete then only fires for that
+// owner's code, so a hash reissued to someone else between lookup and
+// consume reads as code-gone without spending their code.
+export async function pgConsumeLinkCode(
+  db: Db,
+  ctx: CommandContext,
+  a: { codeHash: string; expectedUserId?: string },
+): Promise<string | null> {
+  const rows = a.expectedUserId
+    ? await db.query<{ user_id: string }>(
+        'DELETE FROM account_link_codes WHERE code_hash = $1 AND expires_at > $2 AND user_id = $3 RETURNING user_id',
+        [a.codeHash, ctx.now, a.expectedUserId],
+        'accounts.consumeLinkCode',
+      )
+    : await db.query<{ user_id: string }>(
+        'DELETE FROM account_link_codes WHERE code_hash = $1 AND expires_at > $2 RETURNING user_id',
+        [a.codeHash, ctx.now],
+        'accounts.consumeLinkCode',
+      );
   return rows[0]?.user_id ?? null;
 }
 

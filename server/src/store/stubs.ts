@@ -21,7 +21,8 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // code at freeze, idempotent cursor steps, identity alias, money
   // move atomic); Postgres form landed atomic in pgMerge.ts with the
   // freeze/job/session-generation hardening. Firestore steps land
-  // with the saga mechanism, returning 'in-progress' PG never returns.
+  // with the saga mechanism ('in-progress' while steps drain; PG
+  // returns it only for an already-frozen account).
   'accounts.planMerge',
   'accounts.executeMerge',
   // Needs the maintained per-item counter shape (§4.6), not a scan of

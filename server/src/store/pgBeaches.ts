@@ -275,7 +275,9 @@ export async function pgVisitBeach(
       // Merge fence (§5.1): no note/rating/gift lands on (or from) an
       // account frozen for merge; masked as gift-not-owned like blocked.
       const owner = parties.find((r) => r.id === a.ownerId);
-      if (sender?.merge_state != null || owner?.merge_state != null) throw outcome({ status: 'gift-not-owned' });
+      // A missing row (owner absorbed/deleted under us) masks the same
+      // way instead of FK-aborting the note/inbox insert below.
+      if (!sender || !owner || sender.merge_state != null || owner.merge_state != null) throw outcome({ status: 'gift-not-owned' });
       if (a.note !== null && sender?.until !== null && sender?.until !== undefined && Number(sender.until) > now) {
         throw outcome({ status: 'notes-suspended', until: Number(sender.until) });
       }

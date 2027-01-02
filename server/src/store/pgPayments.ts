@@ -464,12 +464,29 @@ export function pgPayments(db: Db, storeFactory: StoreFactory): Partial<BeechSto
     settleSteamOrder: async (ctx, a) => {
       const now = ctx.now;
       return db.withTransaction(async (tx) => {
+        // Merge fence (§5.1), as settleWebOrder: peek unlocked, lock
+        // the buyer before the order (the merge locks users, then
+        // updates steam_orders), recheck under both locks. A frozen or
+        // just-absorbed buyer throws retryably; the client finalizes
+        // again as the survivor, whose order this now is.
+        const [peek] = await tx.query<{ status: string }>(
+          'SELECT status FROM steam_orders WHERE order_id = $1 AND user_id = $2',
+          [a.orderId, a.userId],
+          'money.settleSteamOrder',
+        );
+        if (!peek) return { status: 'closed' as const };
+        if (peek.status === 'paid') return { status: 'already' as const };
+        if (peek.status !== 'created' && peek.status !== 'canceled') return { status: 'closed' as const };
+        const buyer = await tx.query<{ merge_state: string | null }>(
+          'SELECT merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE', [a.userId], 'money.settleSteamOrder',
+        );
+        if (!buyer[0] || buyer[0].merge_state != null) throw new Error('account merge in progress');
         const [order] = await tx.query<{ status: string; product_id: string; amount_cents: number; creator_submission_id: string | null; sandbox: boolean }>(
           'SELECT status, product_id, amount_cents, creator_submission_id, sandbox FROM steam_orders WHERE order_id = $1 AND user_id = $2 FOR NO KEY UPDATE',
           [a.orderId, a.userId],
           'money.settleSteamOrder',
         );
-        if (!order) return { status: 'closed' as const };
+        if (!order) throw new Error('account merge in progress');
         if (order.status === 'paid') return { status: 'already' as const };
         if (order.status !== 'created' && order.status !== 'canceled') return { status: 'closed' as const };
         const product = storeProductById(order.product_id)!;
