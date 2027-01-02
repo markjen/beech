@@ -223,10 +223,13 @@ describe('migration 51: one live row per unique item', () => {
           [b],
         ),
       ).rejects.toThrow(/duplicate key value violates unique constraint/);
-      // ... but a non-unique item still stacks, and spending the live row
-      // (a gift leaves the giver at 0) frees the item for a new live row
-      await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'conch', 1, 'pull', 30)", [b]);
-      await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'conch', 1, 'pull', 31)", [b]);
+      // ... but a non-unique item still stacks (as one lot row since
+      // migration 56: a second identical row is refused), and spending the
+      // live row (a gift leaves the giver at 0) frees the item for a new row
+      await db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'conch', 2, 'pull', 30)", [b]);
+      await expect(
+        db.query("INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'conch', 1, 'pull', 31)", [b]),
+      ).rejects.toThrow(/duplicate key value violates unique constraint/);
       await db.query("UPDATE inventory SET quantity = 0 WHERE user_id = $1 AND item_id = 'nautilus'", [a]);
       await db.query(
         "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at) VALUES ($1, 'nautilus', 1, 'gift', 40)",

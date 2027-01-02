@@ -645,7 +645,14 @@ export async function executeAccountMerge(tx: Db, plan: MergePlan, now: number):
   // --- inventory: fold identical rows, move the rest -----------------------
   for (const m of plan.internal.inventoryMerges) {
     await tx.query('UPDATE inventory SET quantity = quantity + $1 WHERE id = $2', [m.addQuantity, m.survivorRowId]);
-    await tx.query('DELETE FROM inventory WHERE id = ANY($1::bigint[])', [m.absorbedRowIds]);
+    // repoint references first: trade_ins.inventory_id is the refund-clawback
+    // join to purchase_id, and deleting the folded rows would null it
+    await tx.query(
+      `WITH t AS (UPDATE trade_ins SET inventory_id = $2 WHERE inventory_id = ANY($1::bigint[]) RETURNING id),
+            b AS (UPDATE beach_snacks SET inventory_id = $2 WHERE inventory_id = ANY($1::bigint[]) RETURNING beach_id)
+       DELETE FROM inventory WHERE id = ANY($1::bigint[])`,
+      [m.absorbedRowIds, m.survivorRowId],
+    );
   }
   await tx.query('UPDATE inventory SET user_id = $1 WHERE user_id = $2', [s, a]);
 

@@ -21,8 +21,9 @@ export const EXPECTED_CATALOG = {
   foreignKeys: 89,
   checkConstraints: 65,
   uniqueConstraints: 18,
-  /** unique indexes not backing a constraint (incl. partial unique indexes) */
-  uniqueIndexes: 6,
+  /** unique indexes not backing a constraint (incl. partial unique indexes;
+   *  the 7th is inventory_lot, migration 56 — lot uniqueness, §3.4) */
+  uniqueIndexes: 7,
 } as const;
 
 /** Tables that exist in the catalog but are not migrated as collections. */

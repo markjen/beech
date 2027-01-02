@@ -17,6 +17,7 @@
 // random items — see the note in server/src/pulls.ts).
 
 import type { Db } from './db.js';
+import { LOT_UPSERT } from './inventoryLots.js';
 import { RARITY_BUCKS, centsToBucks } from './bucks.js';
 import { GRAB_CHANCE, POOLS, pullDay, type Rarity } from './pulls.js';
 import { VENDING_ODDS } from './vending.js';
@@ -104,6 +105,7 @@ export async function claimPaidPull(
          ), granted AS (
            INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
            SELECT $1, $7, 1, 'pull', $5, NULL FROM paid
+           ${LOT_UPSERT}
            RETURNING 1
          )
          SELECT credit_cents FROM paid`,

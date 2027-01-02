@@ -80,7 +80,8 @@ anyone moves hundreds of queries.
   `account_promo_codes` was dropped in migration 43; do not migrate it.
   54 append-only migrations, `server/src/migrations.ts` (1,260 lines).
   Migrated-catalog counts (excluding `schema_migrations`/`beaches_v1`):
-  89 FKs, 65 CHECKs, **18 unique constraints + 6 unique indexes**,
+  89 FKs, 65 CHECKs, **18 unique constraints + 7 unique indexes** (6 at
+  research time; `inventory_lot` added by migration 56, §3.4),
   ~55 secondary indexes
   (~14 partial), 10 JSONB columns (always whole-read/write, never queried
   inside), 6 live BYTEA columns. No triggers/functions/extensions/arrays/
@@ -385,7 +386,14 @@ small:
    by (item, unit price, royalty ref, purchase, expiry, source) on
    grant/merge/trade so write count scales with lots, not units. Internal
    change; provenance preserved. Benefits Postgres equally (fewer row
-   locks/WAL).
+   locks/WAL). **Done on Postgres** (migration 56 + `inventoryLots.ts`):
+   pull/reward/event and non-creator credit-shop grants upsert into one
+   lot row per provenance tuple (partial unique index `inventory_lot`),
+   existing duplicates backfilled with trade-in references repointed.
+   Creator credit rows stay per-unit (royalty ref stamped explicitly),
+   gift and store-purchase rows never fold, unique items untouched.
+   Measured worst-case trade-in (20 lines × 50): 2,000 row writes
+   unconsolidated → 40 as lots (`server/test/inventoryLots.test.ts`).
 2. **Royalty aggregation**: one royalty record per
    (creator, submission, purchase) with unit count, not per unit; reversal
    keyed by component (§5.2). History granularity changes — admin display
@@ -447,7 +455,7 @@ Appendix A below is the compact version. Conventions:
 ### 4.2 Uniqueness: sentinel docs & deterministic IDs
 
 Firestore's only uniqueness is doc ID. Every one of the 18 unique
-constraints + 6 unique indexes maps to a deterministic ID or a sentinel doc
+constraints + 7 unique indexes maps to a deterministic ID or a sentinel doc
 created in the same tx as the entity (read sentinel first, so absence is in
 the read set and a concurrent creator aborts/retries one side). Catalog
 (Appendix B): purchases `{store}_{hash(txn)}` *is* the replay guard;

@@ -37,7 +37,7 @@ async function codeOf(token: string): Promise<string> {
 async function seed(userId: string, item: string, n: number, expiresAt: number | null = null) {
   await db.query(
     `INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at)
-     SELECT $1, $2, 1, 'pull', $3, $4 FROM generate_series(1, $5)`,
+     VALUES ($1, $2, $5, 'pull', $3, $4)`,
     [userId, item, Date.now(), expiresAt, n],
   );
 }
