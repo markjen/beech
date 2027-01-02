@@ -1,5 +1,16 @@
 name: Release Steam
 
+# Builds Windows x64, Linux x64 (Steam Deck) and macOS universal depots as
+# artifacts. The SteamPipe upload job is gated on vars.STEAM_PIPE_ENABLED=1 —
+# deliberately NOT vars.STEAM_ENABLED, which gates the server's Steam IAP
+# config in deploy-gcp.yml and is already set. Only set STEAM_PIPE_ENABLED=1
+# once all of these exist, or the upload job will fail:
+#   secrets STEAM_BUILD_USERNAME / STEAM_BUILD_PASSWORD / STEAM_CONFIG_VDF
+#     (restricted Steam build account)
+#   a macOS depot created in Steamworks and added to the packages, with
+#     depot IDs in order win/linux/mac matching depot1/2/3Path below
+# Until then, upload depot zips manually via Steamworks Web Uploads.
+
 on:
   workflow_dispatch:
     inputs:
@@ -30,6 +41,10 @@ jobs:
             os: ubuntu-latest
             pack_cmd: npm run pack:linux
             out_dir: desktop/release/linux-unpacked
+          - platform: mac
+            os: macos-latest
+            pack_cmd: npm run pack:mac
+            out_dir: desktop/release/mac-universal
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +69,10 @@ jobs:
           # which writes steam_appid.txt next to the packaged executable so
           # Steamworks can init when the game is launched outside Steam.
           STEAM_APP_ID: ${{ vars.STEAM_APP_ID }}
+          # macOS: no Developer ID signing (identity: null in
+          # electron-builder.yml); don't let electron-builder hunt for a
+          # signing identity on the runner. Harmless on win/linux.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           npm ci
           ${{ matrix.pack_cmd }}
@@ -68,7 +87,7 @@ jobs:
   upload:
     name: Upload to SteamPipe
     needs: build
-    if: ${{ vars.STEAM_ENABLED == '1' }}
+    if: ${{ vars.STEAM_PIPE_ENABLED == '1' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +102,11 @@ jobs:
           name: steam-depot-linux
           path: steam-content/linux
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: steam-depot-mac
+          path: steam-content/mac
+
       - name: Deploy depots via SteamPipe
         uses: game-ci/steam-deploy@v3
         with:
@@ -95,3 +119,4 @@ jobs:
           rootPath: steam-content
           depot1Path: win
           depot2Path: linux
+          depot3Path: mac

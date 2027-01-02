@@ -2,6 +2,9 @@ appId: app.beech.beach
 productName: beech
 copyright: Copyright © Jenerator Labs
 asar: true
+# Whole steamworks.js package unpacked: its per-arch .node prebuilds have
+# distinct filenames (darwin-x64 / darwin-arm64 / win32-x64 / linux-x64), so
+# the mac universal merge keeps both darwin binaries side by side.
 asarUnpack:
   - "**/node_modules/steamworks.js/**"
 
@@ -32,3 +35,21 @@ linux:
         - x64
   category: Game
   icon: ../public/icons/icon-512.png
+
+mac:
+  target:
+    - target: dir
+      arch:
+        - universal
+  category: public.app-category.games
+  icon: ../public/icons/icon-512.png
+  # Steam-distributed, not Mac App Store / direct download: no Developer ID
+  # signing or notarization. identity: null skips code signing (the workflow
+  # also sets CSC_IDENTITY_AUTO_DISCOVERY=false); electron-builder still
+  # ad-hoc signs the merged universal app, which arm64 requires to launch.
+  # Steam downloads carry no quarantine attribute, so Gatekeeper does not
+  # block an ad-hoc-signed app delivered through Steam. Revisit if beech is
+  # ever distributed outside Steam on macOS (docs/STEAM.md).
+  identity: null
+  hardenedRuntime: false
+  gatekeeperAssess: false

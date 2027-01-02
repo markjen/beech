@@ -9,7 +9,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "npm run build && electron .",
     "pack:win": "npm run build && electron-builder --win --x64 --dir",
-    "pack:linux": "npm run build && electron-builder --linux --x64 --dir"
+    "pack:linux": "npm run build && electron-builder --linux --x64 --dir",
+    "pack:mac": "npm run build && electron-builder --mac --universal --dir"
   },
   "dependencies": {
     "steamworks.js": "^0.4.0"
