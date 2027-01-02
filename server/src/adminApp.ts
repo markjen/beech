@@ -944,7 +944,6 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
     });
   });
 
-
   // Make a correction to a user's ledger (+bb adds credit paying off debt
   // first; -bb debits balance with any remainder becoming debt) or issue a
   // bb refund.

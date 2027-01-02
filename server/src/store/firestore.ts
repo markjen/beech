@@ -1646,12 +1646,14 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       },
       markRefunded: async (ctx: CommandContext, { orderId }: Parameters<BeechStore['merch']['markRefunded']>[1]) => {
         let next: MerchStatus | null = null;
-        await merchTransition('merch.markRefunded', orderId, (d) => {
+        const ok = await merchTransition('merch.markRefunded', orderId, (d) => {
           if (d.status === 'canceled' || d.status === 'refunded') return null;
           next = d.status === 'sent' || d.status === 'shipped' ? 'refunded' : 'canceled';
           return { patch: { status: next, refundedAt: ctx.now } };
         });
-        return next;
+        // Gate on the transition: a contention re-run may no-op (or
+        // find the doc gone) after an earlier attempt set `next`.
+        return ok ? next : null;
       },
       orderIdForPaymentIntent: async (_ctx: CommandContext, { paymentIntent }: Parameters<BeechStore['merch']['orderIdForPaymentIntent']>[1]) => {
         const doc = await get(db.collection('merchPaymentIntents').doc(sha256(paymentIntent)));
@@ -1667,12 +1669,15 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       // tx that read paid; a second claim re-reads sending and no-ops.
       claimForSend: async (ctx: CommandContext, { orderId, claimToken }: Parameters<BeechStore['merch']['claimForSend']>[1]) => {
         let claimed: MerchOrderRow | null = null;
-        await merchTransition('merch.claimForSend', orderId, (d) => {
+        const ok = await merchTransition('merch.claimForSend', orderId, (d) => {
           if (d.status !== 'paid') return null;
           claimed = merchOrderRow(orderId, { ...d, status: 'sending', claim: claimToken });
           return { patch: { status: 'sending', claim: claimToken, claimedAt: ctx.now } };
         });
-        return claimed;
+        // Gate on the transition: a contention re-run may no-op (or
+        // find the doc gone) after an earlier attempt set `claimed` —
+        // returning it would hand out a claim this caller doesn't hold.
+        return ok ? claimed : null;
       },
       orderLines: async (_ctx: CommandContext, { orderId }: Parameters<BeechStore['merch']['orderLines']>[1]) => (validId(orderId) ? merchLinesOf(orderId) : []),
       markSent: async (ctx: CommandContext, { orderId, claimToken, printfulId }: Parameters<BeechStore['merch']['markSent']>[1]) =>
@@ -2241,8 +2246,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } as unknown as BeechStore['readModels'],
     admin: {
       ...stubArea('admin', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
-      // Append log; id minted before the tx so a callback re-run
-      // rewrites the same doc instead of duplicating the line.
+      // Append log. Non-ambient there is no tx (a plain set); ambient
+      // callback re-runs are safe because uncommitted writes are
+      // discarded, so only the final attempt's line lands.
       audit: async (ctx: CommandContext, { actor, action, targetType, targetId, detail }: { actor: string; action: string; targetType: string; targetId: string; detail: Record<string, unknown> }) => {
         const ref = db.collection('adminAudit').doc(logId(ctx.now, randomUUID()));
         const line = { actor, action, targetType, targetId, detail: stripUndefined(detail), createdAt: ctx.now };

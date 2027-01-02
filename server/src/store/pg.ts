@@ -22,9 +22,8 @@
 // history — pgCatalog.ts), and wave 5 merch + admin (order queue
 // claim/complete/fail + tick sweep — pgMerch.ts; user search/detail,
 // audit, note suspension — pgAdmin.ts), whose call sites are migrated.
-// Everything else
-// throws NotImplementedError;
-// NOT_IMPLEMENTED_COMMANDS is the tracked list later waves shrink.
+// Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS
+// is the tracked list later waves shrink.
 
 import type { Db } from '../db.js';
 import { INBOX_KEEP, INBOX_READ_TTL_MS } from '../inbox.js';

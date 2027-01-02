@@ -155,6 +155,9 @@ class FakeFirestore {
   /** When true, runTransaction runs the callback twice, discarding the
       first attempt's writes — Firestore contention retry simulation. */
   rerunOnce = false;
+  /** Runs between the discarded rerunOnce attempt and the real one —
+      simulate a racing writer flipping state under contention. */
+  onRerun: (() => void) | null = null;
   /** When true, the next runTransaction throws Firestore ABORTED (code 10). */
   abortNext = false;
   txCount = 0;
@@ -182,6 +185,8 @@ class FakeFirestore {
     if (this.rerunOnce) {
       this.rerunOnce = false;
       await fn(new FakeTx(this)); // discarded attempt
+      this.onRerun?.();
+      this.onRerun = null;
     }
     const tx = new FakeTx(this);
     const result = await fn(tx);
@@ -1251,6 +1256,33 @@ describe('Firestore wave 5 merch queue + admin (fake)', () => {
     fake.docs.set('itemSubmissionSessions/shore1', { sessionHash: 'sess1', expiresAt: ctx.now + 10_000 });
     expect(await store.merch.shoreUser(ctx, { tokenHash: 'shore1' })).toEqual({ id: 'u1', name: 'Tester' });
     expect(await store.merch.shoreUser({ now: ctx.now + 20_000 }, { tokenHash: 'shore1' })).toBeNull();
+  });
+
+  it('merch claim/refund return null when a tx re-run no-ops (stale outer-let)', async () => {
+    const { fake, store } = merchSeeded();
+    const flip = (status: string | null) => () => {
+      if (status === null) fake.docs.delete('merchOrders/o1');
+      else fake.docs.set('merchOrders/o1', { ...fake.docs.get('merchOrders/o1'), status });
+    };
+    // Attempt 1 reads paid and claims; the race winner cancels before
+    // attempt 2, which no-ops — the stale claim must not be returned.
+    fake.docs.set('merchOrders/o1', { ...fake.docs.get('merchOrders/o1'), status: 'paid' });
+    fake.rerunOnce = true;
+    fake.onRerun = flip('canceled');
+    expect(await store.merch.claimForSend(ctx, { orderId: 'o1', claimToken: 'claim-a' })).toBeNull();
+    expect(fake.docs.get('merchOrders/o1')).toMatchObject({ status: 'canceled', claim: null });
+
+    // Same shape for markRefunded, including the doc-deleted path
+    // (decide never runs on attempt 2).
+    fake.docs.set('merchOrders/o1', { ...fake.docs.get('merchOrders/o1'), status: 'paid' });
+    fake.rerunOnce = true;
+    fake.onRerun = flip('refunded');
+    expect(await store.merch.markRefunded(ctx, { orderId: 'o1' })).toBeNull();
+    fake.docs.set('merchOrders/o1', { ...fake.docs.get('merchOrders/o1'), status: 'paid' });
+    fake.rerunOnce = true;
+    fake.onRerun = flip(null);
+    expect(await store.merch.markRefunded(ctx, { orderId: 'o1' })).toBeNull();
+    expect(fake.docs.has('merchOrders/o1')).toBe(false);
   });
 
   it('admin audit append and note suspension toggle with hide + audit', async () => {
