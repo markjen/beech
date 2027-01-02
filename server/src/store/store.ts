@@ -1,0 +1,192 @@
+// BeechStore: the flow-level data-layer boundary for the Firestore migration
+// (plan §3, tracking issue #330).
+//
+// Why commands, not repositories/CRUD: the load-bearing flows are
+// single-statement atomic idioms (conditional UPDATE ... RETURNING,
+// ON CONFLICT fold, CTE balance+ledger). A generic get/put/query layer would
+// re-expose check-then-act races Postgres makes impossible. Each method here
+// is one atomic unit with a domain name and a result type encoding its
+// outcomes. Read models are separate because their Firestore forms are
+// maintained counters/denormalization, not the same query.
+//
+// Unit-of-work contract (binding on every implementation and caller):
+// - `transact(fn)` composes commands atomically. On Postgres it is one
+//   transaction (nested calls join it); on Firestore it is one
+//   runTransaction whose callback MAY RE-RUN. Therefore `fn` and every
+//   command body must be pure and re-runnable: no I/O, no external calls,
+//   no Date.now()/random — decisions arrive as arguments (CommandContext),
+//   side effects leave as returned Effect[] (types.ts).
+// - Inside a command: read-all -> decide -> write-all (Firestore requires
+//   reads before writes). "Write then read back" becomes "compute, return".
+// - Read order follows today's lock order (plan §3.1): promo before player,
+//   both users/beaches sorted by id, order before purchase/promo/player,
+//   submission before creator, push state before subs before inbox.
+//   Read-set coverage is the reviewed artifact, replacing lock-set review.
+// - Each command declares its write-set bound when implemented; flows that
+//   can exceed it route to their saga path (plan §3.4, §5), never fail at
+//   commit. Merge/delete/system fan-out are sagas with 'in-progress'
+//   outcomes Postgres never returns — a named leak, not a hidden one.
+//
+// Status: skeleton. Only the exemplar commands in pg.ts are implemented;
+// the rest throw NotImplementedError and are tracked in
+// NOT_IMPLEMENTED_COMMANDS (pg.ts). Call sites migrate aggregate by
+// aggregate in later PRs; the raw-SQL ratchet (scripts/rawSqlRatchet.mjs)
+// keeps the un-migrated count from growing.
+
+import type { BeachId, CommandContext, Page, PageResult, UserId, WithEffects } from './types.js';
+import type { DbStatsSnapshot } from '../observability.js';
+import type { NodeRow, Side } from '../shore.js';
+
+export type { BeachId, CommandContext, Effect, Page, PageResult, UserId, WithEffects } from './types.js';
+export { NotImplementedError, StoreError, type StoreErrorKind } from './types.js';
+
+/** DTOs tighten as each aggregate is extracted; until then they are opaque
+    records so the taxonomy compiles without inventing shapes. */
+export type Dto = Record<string, unknown>;
+
+export interface Accounts {
+  findByIdentity(ctx: CommandContext, a: { provider: string; sub: string }): Promise<Dto | null>;
+  createWithHomeBeach(ctx: CommandContext, a: { id: UserId; provider: string; sub: string; name: string; neighborCode: string; email: string | null }): Promise<'created' | 'identity-taken'>;
+  sessionUser(ctx: CommandContext, a: { tokenHash: string }): Promise<Dto | null>;
+  startSession(ctx: CommandContext, a: { userId: UserId; tokenHash: string; ttlMs: number }): Promise<void>;
+  endSession(ctx: CommandContext, a: { tokenHash: string }): Promise<void>;
+  attachIdentity(ctx: CommandContext, a: { userId: UserId; provider: string; sub: string }): Promise<'attached' | 'already-mine' | 'owned-by-other'>;
+  claimEditSession(ctx: CommandContext, a: { userId: UserId; token: string }): Promise<{ wasEditing: boolean }>;
+  planMerge(ctx: CommandContext, a: { survivorId: UserId; absorbedId: UserId; beachCap: number }): Promise<Dto>;
+  executeMerge(ctx: CommandContext, a: { plan: Dto; linkCodeHash: string }): Promise<'merged' | 'in-progress' | 'code-gone' | 'blocked'>;
+  /** Saga on Firestore (unbounded cascade, plan §5): may return
+      'in-progress' while deletion steps drain; Postgres never does. */
+  deleteAccount(ctx: CommandContext, a: { userId: UserId }): Promise<WithEffects<{ deleted: boolean }> | 'in-progress'>;
+}
+
+export interface Beaches {
+  /** Shore read exemplar (pg.ts): beach node by its 6-char shore code.
+      Write-set bound: 0 writes; reads ≤1 beach. */
+  byCode(ctx: CommandContext, a: { code: string }): Promise<NodeRow | null>;
+  byId(ctx: CommandContext, a: { beachId: BeachId }): Promise<NodeRow | null>;
+  loadSand(ctx: CommandContext, a: { beachId: BeachId }): Promise<Dto | null>;
+  saveSand(ctx: CommandContext, a: { beachId: BeachId; userId: UserId; editToken: string; sand: Uint8Array; items: Record<string, number>; objects: number }): Promise<'saved' | 'fenced' | 'over-bag' | 'not-found'>;
+  takeLease(ctx: CommandContext, a: { beachId: BeachId; holder: string; force: boolean }): Promise<{ ok: true; expiresAt: number } | { ok: false }>;
+  linkNeighbors(ctx: CommandContext, a: { fromBeach: BeachId; side: Side; toCode: string }): Promise<'linked' | 'asked' | 'blocked' | 'taken'>;
+  star(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; ownerId: UserId; day: string }): Promise<void>;
+  unstar(ctx: CommandContext, a: { userId: UserId; beachId: BeachId }): Promise<void>;
+  listMine(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
+  checkpoints(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
+  putCheckpoint(ctx: CommandContext, a: { userId: UserId; slot: 'auto' | 'tide' | 'named'; checkpoint: Dto }): Promise<'stored' | 'full' | 'name-taken'>;
+  castleDesigns(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
+  putCastleDesign(ctx: CommandContext, a: { id: string; userId: UserId; name: string; design: unknown }): Promise<'stored' | 'name-taken' | 'limit'>;
+}
+
+export interface Economy {
+  inventory(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
+  claimPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<'granted' | 'cooling-down'>;
+  claimPaidPull(ctx: CommandContext, a: { userId: UserId; pool: string; prize: Dto }): Promise<Dto>;
+  recordDigFind(ctx: CommandContext, a: { userId: UserId; beachId?: BeachId; found: string | null; meterM: number }): Promise<Dto>;
+  /** Extraction must make ctx.requestId mandatory here, bound to actor +
+      operation + payload digest (plan §3.1); optional in the skeleton only
+      because no call site is migrated yet. */
+  giftItem(ctx: CommandContext, a: { from: UserId; toCode: string; item: string }): Promise<'sent' | 'not-owned' | 'blocked' | 'no-such-code'>;
+  /** Extraction must make ctx.requestId mandatory here, bound to actor +
+      operation + payload digest (plan §3.1); see giftItem. */
+  tradeIn(ctx: CommandContext, a: { userId: UserId; lines: { item: string; quantity: number }[] }): Promise<{ creditedCents: number } | 'short-line'>;
+  guideStep(ctx: CommandContext, a: { userId: UserId; step: string }): Promise<{ isNew: boolean; gift: string | null }>;
+  claimReferral(ctx: CommandContext, a: { userId: UserId; code: string }): Promise<'claimed' | 'already' | 'cap' | 'own-code' | 'no-such-code'>;
+}
+
+export interface Money {
+  /** Balance read exemplar (pg.ts): credit + creator-credit debt, in cents.
+      Write-set bound: 0 writes; reads ≤1 user. Missing user reads as
+      {0, 0} — deliberate contract (absent/deleted account has no balance),
+      matching today's callers; not an error. */
+  balance(ctx: CommandContext, a: { userId: UserId }): Promise<{ creditCents: number; debtCents: number }>;
+  ledger(ctx: CommandContext, a: { userId: UserId; page: Page }): Promise<PageResult<Dto>>;
+  /** Credit exemplar (pg.ts): debt-first credit + ledger, one statement.
+      Returns cents actually credited (the rest recovered debt).
+      Write-set bound: ≤2 writes (user row + ≤1 ledger entry); reads 1 user
+      (locked). Missing user credits 0 and writes nothing — deliberate
+      contract, same as bucksDb.creditBalance today. */
+  credit(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<number>;
+  clawBack(ctx: CommandContext, a: { userId: UserId; cents: number; kind: string; ref: string }): Promise<void>;
+  settleStorePurchase(ctx: CommandContext, a: { userId: UserId; store: string; transactionId: string; productId: string; promoCode?: string }): Promise<'granted' | 'already' | 'refunded'>;
+  settleWebOrder(ctx: CommandContext, a: { orderId: string; provider: 'xsolla' | 'stripe' }): Promise<'granted' | 'already' | 'refunded'>;
+  revokePurchase(ctx: CommandContext, a: { store: string; transactionId: string }): Promise<'revoked' | 'in-progress' | 'unknown'>;
+  redeemGiftCard(ctx: CommandContext, a: { userId: UserId; codeHash: string }): Promise<{ creditedCents: number } | 'invalid' | 'spent' | 'expired'>;
+  /** Extraction must make ctx.requestId mandatory here, bound to actor +
+      operation + payload digest (plan §3.1); see economy.giftItem. */
+  claimCreditPurchase(ctx: CommandContext, a: { userId: UserId; lines: { item: string; quantity: number }[] }): Promise<'granted' | 'already' | 'insufficient'>;
+  issueGiftCard(ctx: CommandContext, a: { id: string; codeHash: string; amountCents: number; expiresAt: number | null; note: string }): Promise<'issued' | 'hash-collision'>;
+}
+
+export interface MerchStore {
+  createOrder(ctx: CommandContext, a: { id: string; userId: UserId | null; stripeSession: string; lines: Dto[]; subtotalCents: number; shippingCents: number; email: string | null }): Promise<'created' | 'beach-not-yours'>;
+  markPaid(ctx: CommandContext, a: { orderId: string; stripeSession: string; paymentIntent: string | null; totalCents: number | null; taxCents: number | null; recipient: Dto | null }): Promise<WithEffects<boolean>>;
+  claimForSend(ctx: CommandContext, a: { orderId: string; claimToken: string }): Promise<Dto | null>;
+  markSent(ctx: CommandContext, a: { orderId: string; claimToken: string; printfulId: string }): Promise<boolean>;
+  sweepCandidates(ctx: CommandContext, a: { staleMs: number }): Promise<{ staleClaims: string[]; unconfirmed: string[]; paid: string[] }>;
+  order(ctx: CommandContext, a: { orderId: string }): Promise<Dto | null>;
+  printDesign(ctx: CommandContext, a: { printKey: string }): Promise<Dto | null>;
+}
+
+export interface Pets {
+  beachPet(ctx: CommandContext, a: { beachId: BeachId }): Promise<Dto | null>;
+  feed(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
+  adopt(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
+  stow(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
+  place(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
+  bag(ctx: CommandContext, a: { userId: UserId }): Promise<Dto[]>;
+  visitorFeed(ctx: CommandContext, a: { beachId: BeachId; userId: UserId }): Promise<Dto>;
+}
+
+export interface Comms {
+  inbox(ctx: CommandContext, a: { userId: UserId; page: Page }): Promise<PageResult<Dto>>;
+  markRead(ctx: CommandContext, a: { userId: UserId; upToSeq: number }): Promise<{ unread: number }>;
+  visitBeach(ctx: CommandContext, a: { userId: UserId; beachId: BeachId; note?: string; rating?: number }): Promise<Dto>;
+  reportNote(ctx: CommandContext, a: { userId: UserId; noteId: string }): Promise<void>;
+  block(ctx: CommandContext, a: { userId: UserId; blockedId: UserId }): Promise<void>;
+  unblock(ctx: CommandContext, a: { userId: UserId; blockedId: UserId }): Promise<void>;
+  subscribePush(ctx: CommandContext, a: { userId: UserId; endpoint: string; keys: Dto }): Promise<void>;
+  unsubscribePush(ctx: CommandContext, a: { userId: UserId; endpoint: string }): Promise<void>;
+  notifyPrefs(ctx: CommandContext, a: { userId: UserId }): Promise<Dto>;
+  setNotifyPrefs(ctx: CommandContext, a: { userId: UserId; patch: Dto }): Promise<Dto>;
+  claimPush(ctx: CommandContext, a: { userId: UserId; claimId: string }): Promise<WithEffects<Dto | null>>;
+  completePush(ctx: CommandContext, a: { userId: UserId; claimId: string; goneEndpoints: string[] }): Promise<void>;
+  pushCandidates(ctx: CommandContext, a: { limit: number }): Promise<UserId[]>;
+}
+
+export interface ReadModels {
+  leaderboard(ctx: CommandContext, a: { board: 'all' | 'rising'; limit: number; viewerId: UserId }): Promise<PageResult<Dto>>;
+  shoreWalk(ctx: CommandContext, a: { fromCode?: string; dir: Side; count: number; publicOnly: boolean }): Promise<Dto[]>;
+  shoreList(ctx: CommandContext, a: { sort: 'top' | 'rising' | 'new'; page: Page }): Promise<PageResult<Dto>>;
+  searchBeaches(ctx: CommandContext, a: { query: string; page: Page }): Promise<PageResult<Dto>>;
+  voteCounts(ctx: CommandContext): Promise<Record<string, number>>;
+}
+
+export interface AdminQueries {
+  stats(ctx: CommandContext): Promise<Dto>;
+  searchUsers(ctx: CommandContext, a: { query: string; page: Page }): Promise<PageResult<Dto>>;
+  userLedger(ctx: CommandContext, a: { userId: UserId; page: Page }): Promise<PageResult<Dto>>;
+  audit(ctx: CommandContext, a: { actor: string; action: string; targetType: string; targetId: string; detail: unknown }): Promise<void>;
+}
+
+/** The tx-bound view handed to `transact` callbacks: same command areas,
+    minus read models/admin (never composed into a write transaction). */
+export interface UnitOfWork {
+  accounts: Accounts;
+  beaches: Beaches;
+  economy: Economy;
+  money: Money;
+  merch: MerchStore;
+  pets: Pets;
+  comms: Comms;
+}
+
+export interface BeechStore extends UnitOfWork {
+  readModels: ReadModels;
+  admin: AdminQueries;
+  /** Compose commands atomically. `fn` must obey the purity contract above:
+      it may run more than once (Firestore retry) and must return effects
+      rather than performing them. */
+  transact<T>(fn: (uow: UnitOfWork) => Promise<T>): Promise<T>;
+  close(): Promise<void>;
+  stats?(): DbStatsSnapshot;
+}
