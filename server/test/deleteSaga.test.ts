@@ -70,7 +70,7 @@ describe('deletion sagas (Postgres)', () => {
   it('a tombstoned account fails closed and a retry resumes the drain', async () => {
     const store = createPgStore(db);
     const user = await seedUser();
-    await seedBeach(user, true);
+    const beach = await seedBeach(user, true);
     await db.query(
       'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)',
       [`hash-${user}`, user, ctx.now, ctx.now + 100000],
@@ -78,8 +78,8 @@ describe('deletion sagas (Postgres)', () => {
     // Simulate a crash after the tombstone transaction committed.
     await db.query(
       `INSERT INTO deletion_jobs (id, kind, target_id, state, step, detail, created_at, updated_at)
-       VALUES ($1, 'user', $2, 'tombstoned', 'tombstoned', '{}', $3, $3)`,
-      [`user:${user}`, user, ctx.now],
+       VALUES ($1, 'user', $2, 'tombstoned', 'tombstoned', $4, $3, $3)`,
+      [`user:${user}`, user, ctx.now, JSON.stringify({ shoreBeachIds: [beach] })],
     );
     await db.query(
       `UPDATE users SET deletion_state = 'tombstoned', session_generation = session_generation + 1 WHERE id = $1`,
@@ -122,6 +122,170 @@ describe('deletion sagas (Postgres)', () => {
     );
     expect(job).toEqual([{ state: 'done' }]);
   });
+  it('crash-resume then a failing drain restores the pre-tombstone visibility', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const beach = await seedBeach(user, true);
+    // Crash after tombstone: fence set, beach hidden, detail recorded.
+    await db.query(
+      `INSERT INTO deletion_jobs (id, kind, target_id, state, step, detail, created_at, updated_at)
+       VALUES ($1, 'user', $2, 'tombstoned', 'tombstoned', $4, $3, $3)`,
+      [`user:${user}`, user, ctx.now, JSON.stringify({ shoreBeachIds: [beach] })],
+    );
+    await db.query(`UPDATE users SET deletion_state = 'tombstoned' WHERE id = $1`, [user]);
+    await db.query('UPDATE beach SET on_shore = false WHERE id = $1', [beach]);
+    // Force the resumed drain to throw live (not a crash).
+    await db.exec(`
+      CREATE OR REPLACE FUNCTION fail_delete_user() RETURNS trigger AS $$
+      BEGIN RAISE EXCEPTION 'forced drain failure'; END $$ LANGUAGE plpgsql;
+      CREATE TRIGGER fail_delete_user_trg BEFORE DELETE ON users
+        FOR EACH ROW WHEN (OLD.id = '${user}'::uuid) EXECUTE FUNCTION fail_delete_user();
+    `);
+    try {
+      await expect(store.accounts.deleteAccount(ctx, { userId: user }))
+        .rejects.toThrow('forced drain failure');
+    } finally {
+      await db.exec('DROP TRIGGER IF EXISTS fail_delete_user_trg ON users; DROP FUNCTION IF EXISTS fail_delete_user();');
+    }
+    // Restore used the preserved detail, not the already-hidden state
+    // the resume recomputed: fence cleared, beach back on shore.
+    expect(await db.query('SELECT deletion_state FROM users WHERE id = $1', [user]))
+      .toEqual([{ deletion_state: null }]);
+    expect(await db.query('SELECT on_shore FROM beach WHERE id = $1', [beach]))
+      .toEqual([{ on_shore: true }]);
+    const job = await db.query<{ state: string; detail: { shoreBeachIds?: string[] } }>(
+      'SELECT state, detail FROM deletion_jobs WHERE id = $1', [`user:${user}`],
+    );
+    expect(job[0].state).toBe('failed-retryable');
+    const detail = typeof job[0].detail === 'string' ? JSON.parse(job[0].detail) : job[0].detail;
+    expect(detail.shoreBeachIds).toEqual([beach]);
+    // And the retry now finishes the deletion.
+    expect(await store.accounts.deleteAccount(ctx, { userId: user }))
+      .toEqual({ result: { deleted: true }, effects: [] });
+    expect(await db.query('SELECT id FROM users WHERE id = $1', [user])).toEqual([]);
+  });
+
+  it('merge freeze refuses a deletion-tombstoned party and does not spend the code', async () => {
+    const store = createPgStore(db);
+    const survivor = await seedUser();
+    const absorbed = await seedUser();
+    await db.query(
+      'INSERT INTO account_link_codes (code_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)',
+      ['delete-fence-code', survivor, ctx.now, ctx.now + 600000],
+    );
+    const args = {
+      survivorId: survivor, absorbedId: absorbed, beachCap: 8,
+      linkCodeHash: 'delete-fence-code', confirmed: true,
+    };
+    for (const tombstoned of [absorbed, survivor]) {
+      await db.query(`UPDATE users SET deletion_state = 'tombstoned' WHERE id = $1`, [tombstoned]);
+      expect(await store.accounts.executeMerge(ctx, args)).toEqual({ status: 'in-progress' });
+      // Nothing written: code unspent, no merge job, no freeze, both
+      // accounts still present.
+      expect(await db.query('SELECT user_id FROM account_link_codes WHERE code_hash = $1', ['delete-fence-code']))
+        .toEqual([{ user_id: survivor }]);
+      expect(await db.query('SELECT id FROM account_merges WHERE id = $1', ['delete-fence-code'])).toEqual([]);
+      expect(await db.query(
+        'SELECT merge_state FROM users WHERE id IN ($1, $2) ORDER BY id', [survivor, absorbed],
+      )).toEqual([{ merge_state: null }, { merge_state: null }]);
+      await db.query('UPDATE users SET deletion_state = NULL WHERE id = $1', [tombstoned]);
+    }
+    // The same code still merges once neither party is tombstoned.
+    const merged = await store.accounts.executeMerge(ctx, args);
+    expect(merged.status).toBe('merged');
+    expect(await db.query('SELECT id FROM users WHERE id = $1', [absorbed])).toEqual([]);
+  });
+
+  it('deleteBeach home flip between phases restores and answers home, never deleted', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const extra = await seedBeach(owner, false);
+    // Flip home=true as the tombstone job lands, i.e. after the
+    // tombstone phase's home check, before the drain.
+    await db.exec(`
+      CREATE OR REPLACE FUNCTION flip_home() RETURNS trigger AS $$
+      BEGIN
+        UPDATE beach SET home = true WHERE id = '${extra}'::uuid;
+        RETURN NEW;
+      END $$ LANGUAGE plpgsql;
+      CREATE TRIGGER flip_home_trg AFTER INSERT OR UPDATE ON deletion_jobs
+        FOR EACH ROW WHEN (NEW.id = 'beach:${extra}') EXECUTE FUNCTION flip_home();
+    `);
+    try {
+      expect(await store.admin.deleteBeach(ctx, { beachId: extra })).toBe('home');
+    } finally {
+      await db.exec('DROP TRIGGER IF EXISTS flip_home_trg ON deletion_jobs; DROP FUNCTION IF EXISTS flip_home();');
+    }
+    // Beach survives, un-hidden and unfenced; job failed-retryable.
+    expect(await db.query(
+      'SELECT home, on_shore, deletion_state FROM beach WHERE id = $1', [extra],
+    )).toEqual([{ home: true, on_shore: true, deletion_state: null }]);
+    expect(await db.query('SELECT state FROM deletion_jobs WHERE id = $1', [`beach:${extra}`]))
+      .toEqual([{ state: 'failed-retryable' }]);
+    // Once it is no longer home, the retry deletes it.
+    await db.query('UPDATE beach SET home = false WHERE id = $1', [extra]);
+    expect(await store.admin.deleteBeach(ctx, { beachId: extra })).toBe('deleted');
+    expect(await db.query('SELECT id FROM beach WHERE id = $1', [extra])).toEqual([]);
+  });
+
+  // Concurrent duplicates need two connections: PGlite is
+  // single-connection, so this runs only against real Postgres
+  // (TEST_DATABASE_URL, as in CI).
+  it.skipIf(!process.env.TEST_DATABASE_URL)(
+    'concurrent duplicate deleteAccount/deleteBeach both answer deleted, job done once',
+    async () => {
+      const { createPgDb } = await import('../src/db.js');
+      const { migrate } = await import('../src/migrations.js');
+      const url = process.env.TEST_DATABASE_URL!;
+      const worker = (process.env.VITEST_POOL_ID ?? process.env.VITEST_WORKER_ID ?? '1').replace(/[^a-z0-9_]/gi, '_');
+      const schema = `test_delete_conc_${worker}`;
+      const dbA = createPgDb({ url, schema, synchronousCommitOff: true, allowExitOnIdle: true });
+      const dbB = createPgDb({ url, schema, synchronousCommitOff: true, allowExitOnIdle: true });
+      try {
+        await dbA.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE; CREATE SCHEMA "${schema}";`);
+        await migrate(dbA);
+        const user = '00000000-0000-4000-8000-0000000000d1';
+        const owner = '00000000-0000-4000-8000-0000000000d2';
+        const extra = '00000000-0000-4000-8000-0000000000d3';
+        for (const [id, code] of [[user, 'DELUSR'], [owner, 'DELOWN']] as const) {
+          await dbA.query(
+            'INSERT INTO users (id, provider, provider_sub, name, neighbor_code, created_at) VALUES ($1, $2, $3, $3, $4, 1)',
+            [id, 'dev', code, code],
+          );
+          await dbA.query(
+            'INSERT INTO beach (id, owner_id, code, name, home, on_shore, created_at) VALUES ($1, $1, $2, $3, true, true, 1)',
+            [id, code, code],
+          );
+        }
+        await dbA.query(
+          'INSERT INTO beach (id, owner_id, code, name, home, on_shore, created_at) VALUES ($1, $2, $3, $3, false, true, 1)',
+          [extra, owner, 'DELEXT'],
+        );
+        const [a1, a2] = await Promise.all([
+          createPgStore(dbA).accounts.deleteAccount(ctx, { userId: user }),
+          createPgStore(dbB).accounts.deleteAccount(ctx, { userId: user }),
+        ]);
+        expect([a1, a2]).toEqual([
+          { result: { deleted: true }, effects: [] },
+          { result: { deleted: true }, effects: [] },
+        ]);
+        expect(await dbA.query('SELECT id FROM users WHERE id = $1', [user])).toEqual([]);
+        expect(await dbA.query('SELECT state FROM deletion_jobs WHERE id = $1', [`user:${user}`]))
+          .toEqual([{ state: 'done' }]);
+        const [b1, b2] = await Promise.all([
+          createPgStore(dbA).admin.deleteBeach(ctx, { beachId: extra }),
+          createPgStore(dbB).admin.deleteBeach(ctx, { beachId: extra }),
+        ]);
+        expect([b1, b2]).toEqual(['deleted', 'deleted']);
+        expect(await dbA.query('SELECT id FROM beach WHERE id = $1', [extra])).toEqual([]);
+        expect(await dbA.query('SELECT state FROM deletion_jobs WHERE id = $1', [`beach:${extra}`]))
+          .toEqual([{ state: 'done' }]);
+      } finally {
+        await dbA.close();
+        await dbB.close();
+      }
+    },
+  );
 });
 
 describe('system-message fan-out saga (Postgres)', () => {
@@ -198,9 +362,12 @@ describe('system-message fan-out saga (Postgres)', () => {
       [sorted[0], ins[0].id, ctx.now],
     );
     const resumed = await store.admin.sendSystemMessage(ctx, {
-      day: '2027-01-05', requestId: resumeRequest, text: 'resumed', actor: 'admin',
+      day: '2027-01-05', requestId: resumeRequest, text: 'retry text differs', actor: 'admin',
     });
     if (typeof resumed === 'string') throw new Error('unreachable');
+    // The stored text is fanned out and returned for the audit line,
+    // not the retry request's text.
+    expect(resumed.text).toBe('resumed');
     const after = await db.query<{ n: string; distinct_users: string }>(
       `SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) AS distinct_users FROM inbox
         WHERE kind = 'system' AND payload->>'message' = $1`,

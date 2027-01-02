@@ -288,7 +288,9 @@ export interface Accounts {
       account_merges job, bump absorbed session generation, run every
       step in the same transaction (crash = rollback, retry with the
       same code; duplicate after success = 'merged'). Blocked /
-      needs-confirm / code-gone write nothing and don't spend the code.
+      needs-confirm / code-gone write nothing and don't spend the code;
+      a party already merge-frozen or deletion-tombstoned (§5.4)
+      answers 'in-progress', also writing nothing.
       Firestore: the §5.1 saga (tracked gap) may return 'in-progress'
       while steps drain. Write-set bound: unbounded (whole-account
       fold) on PG's one tx; saga steps bounded per step on Firestore. */
@@ -2123,8 +2125,11 @@ export interface AdminQueries {
   /** Admin-remove a non-home beach (plan §5.4 saga, same shape as
       accounts.deleteAccount): tombstone + hide off-shore + job
       record, then cascade drain; resumable/idempotent via the done
-      job. 'home' writes nothing (a home beach goes only with its
-      account); 'not-found' = no such beach and no done job.
+      job. 'home' writes nothing for a never-tombstoned beach (a home
+      beach goes only with its account); a home flip between the
+      tombstone and drain phases restores visibility, marks the job
+      failed-retryable and answers 'home', never 'deleted'.
+      'not-found' = no such beach and no done job.
       Firestore form waits with deleteAccount (stubs.ts).
       Write-set bound: tombstone 1 job + 1 beach; drain cascade. */
   deleteBeach(ctx: CommandContext, a: { beachId: BeachId }): Promise<'deleted' | 'home' | 'not-found'>;
@@ -2169,11 +2174,14 @@ export interface AdminQueries {
       with a committed cursor; a same-requestId retry resumes a
       draining fan-out, answers 'already' once done, and another
       request on a taken day answers 'day-taken' — both write
-      nothing. Firestore: day doc + request sentinel + deterministic
+      nothing. The sent result carries the stored text actually
+      fanned out (a resume may carry different retry text), so the
+      caller's audit line records what recipients received.
+      Firestore: day doc + request sentinel + deterministic
       system_{day} inbox ids (tracked gap, stubs.ts).
       Write-set bound: acceptance 1 message; <=499 inbox + 1 cursor
       update per batch. */
-  sendSystemMessage(ctx: CommandContext, a: { day: string; requestId: string; text: string; actor: string }): Promise<{ status: 'sent'; id: number; day: string; recipients: number } | 'already' | 'day-taken'>;
+  sendSystemMessage(ctx: CommandContext, a: { day: string; requestId: string; text: string; actor: string }): Promise<{ status: 'sent'; id: number; day: string; recipients: number; text: string } | 'already' | 'day-taken'>;
   /** Latest 100 admin audit lines. 0 writes; Firestore adminAudit
       orderBy(createdAt desc, __name__ desc) so the limit cut
       breaks ties as PG id desc does; every audit writer/migrator

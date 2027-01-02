@@ -15,6 +15,12 @@
 // job detail and marks the job failed-retryable before rethrowing,
 // so a live request never strands a half-hidden account. Duplicate
 // calls after success answer from the done job and delete nothing.
+// Each attempt stamps a token into the job detail at tombstone;
+// a resume preserves the pre-tombstone restore detail (the target
+// is already hidden, so recomputing it would erase it), and only
+// the attempt that still owns the job may restore on failure — a
+// concurrent duplicate that re-tombstoned owns the outcome instead.
+// Lock order everywhere is target row first, then the job row.
 //
 // System messages: acceptance exactly-once on (day, request_id) as
 // before, then delivery drains in <=499-recipient batches, each its
@@ -29,6 +35,7 @@
 // one transaction (tombstone + drain atomic, fan-out batches still
 // <=499 rows per statement) — the saga bounds hold either way.
 
+import { randomUUID } from 'node:crypto';
 import type { Db } from '../db.js';
 import type { AdminQueries, BeechStore } from './store.js';
 
@@ -64,9 +71,34 @@ async function jobDone(db: Db, id: string, op: string): Promise<boolean> {
   return rows[0]?.state === 'done';
 }
 
+interface JobDetail {
+  attempt?: string;
+  shoreBeachIds?: string[];
+  wasOnShore?: boolean;
+}
+
+function parseDetail(detail: unknown): JobDetail {
+  if (typeof detail === 'string') {
+    try { return JSON.parse(detail) as JobDetail; } catch { return {}; }
+  }
+  return (detail ?? {}) as JobDetail;
+}
+
+/** Read the job row; callers hold the target row lock first (the
+    lock order tombstone, drain and restore all share). */
+async function readJob(
+  tx: Db, id: string, op: string, lock = false,
+): Promise<{ state: string; detail: JobDetail } | null> {
+  const rows = await tx.query<{ state: string; detail: unknown }>(
+    `SELECT state, detail FROM deletion_jobs WHERE id = $1${lock ? ' FOR UPDATE' : ''}`, [id], op,
+  );
+  return rows.length ? { state: rows[0].state, detail: parseDetail(rows[0].detail) } : null;
+}
+
 export const pgDeleteAccount: (db: Db) => DeleteAccount = (db) => async (ctx, { userId }) => {
   const op = 'accounts.deleteAccount';
   const jobId = `user:${userId}`;
+  const attempt = randomUUID();
   // Phase 1 (tombstone): lock the user row (serializes against merge
   // freeze and gift/visit party locks), fence + hide, record the job.
   const tomb = await db.withTransaction(async (tx) => {
@@ -78,7 +110,16 @@ export const pgDeleteAccount: (db: Db) => DeleteAccount = (db) => async (ctx, { 
     const shore = await tx.query<{ id: string }>(
       'SELECT id FROM beach WHERE owner_id = $1 AND on_shore', [userId], op,
     );
-    await upsertJob(tx, jobId, 'user', userId, { shoreBeachIds: shore.map((r) => r.id) }, ctx.now, op);
+    // Resume after a crash: the beaches are already hidden, so the
+    // current on-shore set no longer describes pre-tombstone
+    // visibility. Preserve the recorded detail (union, in case a
+    // beach came back on shore) instead of overwriting it.
+    let shoreBeachIds = shore.map((r) => r.id);
+    if (rows[0].deletion_state !== null) {
+      const prior = await readJob(tx, jobId, op);
+      shoreBeachIds = [...new Set([...(prior?.detail.shoreBeachIds ?? []), ...shoreBeachIds])];
+    }
+    await upsertJob(tx, jobId, 'user', userId, { shoreBeachIds, attempt }, ctx.now, op);
     await tx.query(
       `UPDATE users SET deletion_state = 'tombstoned', session_generation = session_generation + 1 WHERE id = $1`,
       [userId], op,
@@ -91,23 +132,39 @@ export const pgDeleteAccount: (db: Db) => DeleteAccount = (db) => async (ctx, { 
   if (tomb === 'missing') return { result: { deleted: false }, effects: [] };
   // Phase 2 (drain): FK cascades remove sessions, beaches, links and
   // every owned row; the job record (no FK) survives as 'done'.
+  // Target-then-job lock order, as in tombstone and restore.
   try {
     await db.withTransaction(async (tx) => {
-      await tx.query('DELETE FROM users WHERE id = $1', [userId], op);
+      const rows = await tx.query<{ id: string }>(
+        'SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId], op,
+      );
+      const job = await readJob(tx, jobId, op, true);
+      if (job?.state === 'done') return;
+      if (rows.length) {
+        const deleted = await tx.query<{ id: string }>(
+          'DELETE FROM users WHERE id = $1 RETURNING id', [userId], op,
+        );
+        if (!deleted.length) throw new Error('accounts.deleteAccount drain deleted no user row');
+      }
       await finishJob(tx, jobId, ctx.now, op);
     }, op);
   } catch (e) {
     // Live failure, not a crash: restore visibility so the account is
     // not stranded half-hidden; the job stays resumable by retry.
     // (Sessions stay invalidated by the generation bump — re-login.)
+    // Only the attempt that still owns the job restores: a concurrent
+    // duplicate that re-tombstoned (new attempt token) owns the
+    // outcome, and restoring under it would unfence its drain.
     await db.withTransaction(async (tx) => {
-      const job = await tx.query<{ detail: { shoreBeachIds?: string[] } }>(
-        'SELECT detail FROM deletion_jobs WHERE id = $1 FOR UPDATE', [jobId], op,
+      const rows = await tx.query<{ deletion_state: string | null }>(
+        'SELECT deletion_state FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId], op,
       );
-      const detail = typeof job[0]?.detail === 'string' ? JSON.parse(job[0].detail) : job[0]?.detail;
+      if (!rows.length || rows[0].deletion_state === null) return; // deleted, or already restored
+      const job = await readJob(tx, jobId, op, true);
+      if (!job || job.state === 'done' || job.detail.attempt !== attempt) return;
       await tx.query('UPDATE users SET deletion_state = NULL WHERE id = $1', [userId], op);
-      if (detail?.shoreBeachIds?.length) {
-        await tx.query('UPDATE beach SET on_shore = true WHERE id = ANY($1::uuid[])', [detail.shoreBeachIds], op);
+      if (job.detail.shoreBeachIds?.length) {
+        await tx.query('UPDATE beach SET on_shore = true WHERE id = ANY($1::uuid[])', [job.detail.shoreBeachIds], op);
       }
       await tx.query(
         `UPDATE deletion_jobs SET state = 'failed-retryable', step = 'drain', updated_at = $2 WHERE id = $1`,
@@ -122,13 +179,40 @@ export const pgDeleteAccount: (db: Db) => DeleteAccount = (db) => async (ctx, { 
 export const pgDeleteBeach: (db: Db) => DeleteBeach = (db) => async (ctx, { beachId }) => {
   const op = 'admin.deleteBeach';
   const jobId = `beach:${beachId}`;
+  const attempt = randomUUID();
   const tomb = await db.withTransaction(async (tx) => {
-    const rows = await tx.query<{ home: boolean; on_shore: boolean }>(
-      'SELECT home, on_shore FROM beach WHERE id = $1 FOR NO KEY UPDATE', [beachId], op,
+    const rows = await tx.query<{ home: boolean; on_shore: boolean; deletion_state: string | null }>(
+      'SELECT home, on_shore, deletion_state FROM beach WHERE id = $1 FOR NO KEY UPDATE', [beachId], op,
     );
     if (!rows.length) return (await jobDone(tx, jobId, op)) ? 'deleted' as const : 'not-found' as const;
-    if (rows[0].home) return 'home' as const; // writes nothing, as before
-    await upsertJob(tx, jobId, 'beach', beachId, { wasOnShore: rows[0].on_shore }, ctx.now, op);
+    if (rows[0].home) {
+      // A home beach is never deleted. If an earlier attempt had
+      // already tombstoned it before the home flip (crash between
+      // phases), un-hide it rather than stranding the tombstone;
+      // a never-tombstoned home beach writes nothing, as before.
+      if (rows[0].deletion_state !== null) {
+        const job = await readJob(tx, jobId, op, true);
+        await tx.query(
+          'UPDATE beach SET deletion_state = NULL, on_shore = $2 WHERE id = $1',
+          [beachId, job?.detail.wasOnShore ?? false], op,
+        );
+        if (job && job.state !== 'done') {
+          await tx.query(
+            `UPDATE deletion_jobs SET state = 'failed-retryable', step = 'drain', updated_at = $2 WHERE id = $1`,
+            [jobId, ctx.now], op,
+          );
+        }
+      }
+      return 'home' as const;
+    }
+    // Resume preserves the pre-tombstone visibility detail, as in
+    // deleteAccount: on_shore is already false on a crashed attempt.
+    let wasOnShore = rows[0].on_shore;
+    if (rows[0].deletion_state !== null) {
+      const prior = await readJob(tx, jobId, op);
+      wasOnShore = prior?.detail.wasOnShore ?? wasOnShore;
+    }
+    await upsertJob(tx, jobId, 'beach', beachId, { wasOnShore, attempt }, ctx.now, op);
     await tx.query(
       `UPDATE beach SET deletion_state = 'tombstoned', on_shore = false WHERE id = $1`, [beachId], op,
     );
@@ -136,21 +220,59 @@ export const pgDeleteBeach: (db: Db) => DeleteBeach = (db) => async (ctx, { beac
   }, op);
   if (tomb !== 'tombstoned') return tomb;
   try {
-    await db.withTransaction(async (tx) => {
+    const outcome = await db.withTransaction(async (tx) => {
+      // Lock the beach first (tombstone/restore order), then the job,
+      // and re-check home under the lock: a home flip between the
+      // tombstone and drain phases must not report 'deleted' for a
+      // beach that still exists.
+      const rows = await tx.query<{ home: boolean; deletion_state: string | null }>(
+        'SELECT home, deletion_state FROM beach WHERE id = $1 FOR NO KEY UPDATE', [beachId], op,
+      );
+      const job = await readJob(tx, jobId, op, true);
+      if (job?.state === 'done') return 'deleted' as const;
+      if (!rows.length) {
+        await finishJob(tx, jobId, ctx.now, op);
+        return 'deleted' as const;
+      }
+      if (rows[0].home) {
+        // Restore in this transaction, but only if this attempt
+        // still owns the job; a concurrent duplicate that
+        // re-tombstoned will reach the same home check itself.
+        if (job && job.detail.attempt === attempt && rows[0].deletion_state !== null) {
+          await tx.query(
+            'UPDATE beach SET deletion_state = NULL, on_shore = $2 WHERE id = $1',
+            [beachId, job.detail.wasOnShore ?? false], op,
+          );
+          await tx.query(
+            `UPDATE deletion_jobs SET state = 'failed-retryable', step = 'drain', updated_at = $2 WHERE id = $1`,
+            [jobId, ctx.now], op,
+          );
+        }
+        return 'home' as const;
+      }
       // Verbatim cascade delete from adminApp.ts; links, requests and
       // favorites go with it (ON DELETE CASCADE).
-      await tx.query('DELETE FROM beach WHERE id = $1 AND NOT home RETURNING id', [beachId], op);
-      await finishJob(tx, jobId, ctx.now, op);
-    }, op);
-  } catch (e) {
-    await db.withTransaction(async (tx) => {
-      const job = await tx.query<{ detail: { wasOnShore?: boolean } }>(
-        'SELECT detail FROM deletion_jobs WHERE id = $1 FOR UPDATE', [jobId], op,
+      const deleted = await tx.query<{ id: string }>(
+        'DELETE FROM beach WHERE id = $1 AND NOT home RETURNING id', [beachId], op,
       );
-      const detail = typeof job[0]?.detail === 'string' ? JSON.parse(job[0].detail) : job[0]?.detail;
+      if (!deleted.length) throw new Error('admin.deleteBeach drain deleted no beach row');
+      await finishJob(tx, jobId, ctx.now, op);
+      return 'deleted' as const;
+    }, op);
+    return outcome;
+  } catch (e) {
+    // Live failure: restore visibility, attempt-guarded and in
+    // target-then-job lock order, as in deleteAccount.
+    await db.withTransaction(async (tx) => {
+      const rows = await tx.query<{ deletion_state: string | null }>(
+        'SELECT deletion_state FROM beach WHERE id = $1 FOR NO KEY UPDATE', [beachId], op,
+      );
+      if (!rows.length || rows[0].deletion_state === null) return;
+      const job = await readJob(tx, jobId, op, true);
+      if (!job || job.state === 'done' || job.detail.attempt !== attempt) return;
       await tx.query(
         'UPDATE beach SET deletion_state = NULL, on_shore = $2 WHERE id = $1',
-        [beachId, detail?.wasOnShore ?? false], op,
+        [beachId, job.detail.wasOnShore ?? false], op,
       );
       await tx.query(
         `UPDATE deletion_jobs SET state = 'failed-retryable', step = 'drain', updated_at = $2 WHERE id = $1`,
@@ -159,7 +281,6 @@ export const pgDeleteBeach: (db: Db) => DeleteBeach = (db) => async (ctx, { beac
     }, op).catch(() => { /* tombstone + job remain resumable */ });
     throw e;
   }
-  return 'deleted';
 };
 
 export const pgSendSystemMessage: (db: Db) => SendSystemMessage = (db) => async (ctx, { day, requestId, text, actor }) => {
@@ -216,6 +337,6 @@ export const pgSendSystemMessage: (db: Db) => SendSystemMessage = (db) => async 
       );
       return { done, recipients };
     }, op);
-    if (batch.done) return { status: 'sent', id: Number(accepted.id), day: accepted.day, recipients: batch.recipients };
+    if (batch.done) return { status: 'sent', id: Number(accepted.id), day: accepted.day, recipients: batch.recipients, text: accepted.text };
   }
 };

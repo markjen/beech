@@ -846,9 +846,12 @@ export async function pgPlanMerge(
  * together — retry with the same code is the resume path on PG.
  * A duplicate execute after commit finds the done job and answers
  * 'merged' (idempotent), never re-running steps. If either account
- * is already frozen by another merge, 'in-progress' and nothing is
- * written. Merged beach count may exceed the allowance; no step
- * assumes the cap.
+ * is already frozen by another merge or deletion-tombstoned by a
+ * §5.4 delete in flight, 'in-progress' and nothing is written (the
+ * code stays unspent) — the reciprocal of deleteAccount refusing a
+ * merge-frozen account, so a tombstoned account's assets can never
+ * survive inside a survivor. Merged beach count may exceed the
+ * allowance; no step assumes the cap.
  */
 export async function pgExecuteMerge(
   db: Db,
@@ -874,17 +877,19 @@ export async function pgExecuteMerge(
       return prior[0]?.state === 'done' && prior[0].survivor_id === a.survivorId && prior[0].absorbed_id === a.absorbedId;
     };
     if (await priorDone()) return { status: 'merged' } as const;
-    const locked = new Map<string, string | null>();
+    const locked = new Map<string, { merge: string | null; deletion: string | null }>();
     for (const id of [a.survivorId, a.absorbedId].sort()) {
-      const rows = await tx.query<{ merge_state: string | null }>(
-        'SELECT merge_state FROM users WHERE id = $1 FOR NO KEY UPDATE',
+      const rows = await tx.query<{ merge_state: string | null; deletion_state: string | null }>(
+        'SELECT merge_state, deletion_state FROM users WHERE id = $1 FOR NO KEY UPDATE',
         [id],
         'accounts.executeMerge',
       );
       if (!rows[0]) return (await priorDone()) ? ({ status: 'merged' } as const) : ({ status: 'code-gone' } as const);
-      locked.set(id, rows[0].merge_state);
+      locked.set(id, { merge: rows[0].merge_state, deletion: rows[0].deletion_state });
     }
-    if ([...locked.values()].some((v) => v !== null)) return { status: 'in-progress' } as const;
+    if ([...locked.values()].some((v) => v.merge !== null || v.deletion !== null)) {
+      return { status: 'in-progress' } as const;
+    }
     const plan = await planAccountMerge(tx, a.survivorId, a.absorbedId, ctx.now, a.beachCap);
     if (plan.preview.blocks.length) return { status: 'blocked', preview: plan.preview } as const;
     if (!plan.preview.empty && !a.confirmed) return { status: 'needs-confirm', preview: plan.preview } as const;

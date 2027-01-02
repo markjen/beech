@@ -866,8 +866,8 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
     if (outcome === 'already' || outcome === 'day-taken') {
       fail(409, outcome === 'already' ? 'that message was already sent' : 'one message a day: today’s has been sent');
     }
-    const sent = outcome as { status: 'sent'; id: number; day: string; recipients: number };
-    await audit(actor, 'system.send', 'system_message', String(sent.id), { day: sent.day, recipients: sent.recipients, text: words });
+    const sent = outcome as { status: 'sent'; id: number; day: string; recipients: number; text: string };
+    await audit(actor, 'system.send', 'system_message', String(sent.id), { day: sent.day, recipients: sent.recipients, text: sent.text });
     return c.json({ id: sent.id, day: sent.day, recipients: sent.recipients });
   });
 
