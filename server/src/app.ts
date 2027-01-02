@@ -5137,7 +5137,7 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
       logEvent('push_tick_error', { message: (e as Error).message }, 'WARNING');
       throw e;
     }
-    if (r.pushes) logEvent('push_tick', { ...r });
+    if (r.pushes || r.lost) logEvent('push_tick', { ...r }); // lost-only ticks log too
     return c.json(r);
   });
 

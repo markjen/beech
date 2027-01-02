@@ -389,9 +389,10 @@ export const MAPPERS: TableMapper[] = [
     table: 'push_claims',
     target: 'users/{id}/pushClaims/{claimId}',
     docPath: (r) => `users/${str(r, 'user_id')}/pushClaims/${str(r, 'id')}`,
-    // targets carry endpoint snapshots (device tokens / push URLs)
+    // targets carry endpoint snapshots (device tokens / push URLs) only
+    // while dispatching; cleared on every terminal transition
     secretColumns: ['targets'],
-    notes: 'claim-token dispatch record (migration 58); terminal claims are history, in-flight claims must not be promoted as dispatchable',
+    notes: 'claim-token dispatch record (migration 58); terminal claims are history with targets cleared, in-flight claims must not be promoted as dispatchable',
   }),
   M({
     table: 'notify_prefs',

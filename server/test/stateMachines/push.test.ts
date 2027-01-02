@@ -425,6 +425,87 @@ describe('Push: claim tokens', () => {
     expect(claims).toHaveLength(1);
   });
 
+  it('abandoned claim clears the pointer: not counted stale-lost again next tick', async () => {
+    const { w, r } = await betweenClaimAndRecheck((w) => w.api.block('ben', true));
+    expect(r.lost).toBe(1);
+    const state = await w.s.db.query<{ claim_id: string | null }>('SELECT claim_id FROM push_state WHERE user_id = $1', [w.ana.id]);
+    expect(state[0].claim_id).toBeNull();
+    w.s.clock.now += PUSH_EVERY_MS;
+    await w.api.arrive('cat', 'gift');
+    const next = await w.api.tick();
+    expect(next.lost).toBe(0);
+    expect(w.svc.delivered).toEqual([`d1: ${w.names.cat} gave you a gift`]);
+    const claims = await w.s.db.query<{ state: string; targets: unknown[] }>(
+      'SELECT state, targets FROM push_claims ORDER BY claimed_at',
+    );
+    expect(claims.map((c) => c.state)).toEqual(['abandoned', 'done']);
+    expect(claims.map((c) => c.targets)).toEqual([[], []]);
+  });
+
+  it('terminal claims keep no endpoint snapshots: done and stale-lost clear targets', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    // die in the complete transaction: claim stays dispatching, with targets
+    let transactions = 0;
+    const db = {
+      ...w.s.db,
+      withTransaction: async <T>(fn: (tx: Db) => Promise<T>) => {
+        if (++transactions === 3) throw new Error('worker died after dispatch');
+        return w.s.db.withTransaction(fn);
+      },
+    };
+    await expect(pushTick(db, w.svc.send, () => w.s.clock.now)).rejects.toThrow('worker died after dispatch');
+    const mid = await w.s.db.query<{ state: string; targets: unknown[] }>('SELECT state, targets FROM push_claims');
+    expect(mid[0].state).toBe('dispatching');
+    expect(mid[0].targets).toHaveLength(1);
+    w.s.clock.now += PUSH_EVERY_MS;
+    await w.api.arrive('cat', 'gift');
+    const r = await w.api.tick();
+    expect(r.lost).toBe(1);
+    const claims = await w.s.db.query<{ state: string; targets: unknown[] }>(
+      'SELECT state, targets FROM push_claims ORDER BY claimed_at',
+    );
+    expect(claims.map((c) => c.state)).toEqual(['lost', 'done']);
+    expect(claims.map((c) => c.targets)).toEqual([[], []]);
+  });
+
+  it('user deleted mid-dispatch does not abort the tick for remaining players', async () => {
+    const w = await world();
+    s = w.s;
+    await w.api.signIn('d1');
+    await w.api.subscribe('d1');
+    await w.api.arrive('ben', 'gift');
+    // a second player with a subscription and something due
+    const ben = await w.s.signIn('ben');
+    const sub = await w.s.req(
+      '/push/subscribe',
+      {
+        method: 'POST',
+        body: JSON.stringify({ platform: 'web', endpoint: endpoint('d2'), keys: { p256dh: P256DH, auth: AUTH }, tz: 'UTC' }),
+        headers: { 'Content-Type': 'application/json' },
+      },
+      ben.token,
+    );
+    expect(sub.status).toBe(204);
+    await w.s.db.query('INSERT INTO inbox (user_id, kind, actor_id, created_at) VALUES ($1, $2, $3, $4)', [
+      ben.id,
+      'gift',
+      w.ana.id,
+      w.s.clock.now,
+    ]);
+    // ana's account is deleted while her dispatch is in flight
+    const send = async (t: PushTarget, msg: { body: string }): Promise<SendResult> => {
+      if (deviceOf(t) === 'd1') await w.s.db.query('DELETE FROM users WHERE id = $1', [w.ana.id]);
+      return w.svc.send(t, msg);
+    };
+    const r = await pushTick(w.s.db, send, () => w.s.clock.now);
+    expect(r.players).toBe(2);
+    expect(w.svc.delivered.some((d) => d.startsWith('d2: '))).toBe(true);
+  });
+
   it('PUSH_CLAIM_TOKENS=0 is an emergency stop: no claim, rows stay due', async () => {
     const w = await world();
     s = w.s;

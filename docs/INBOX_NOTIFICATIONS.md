@@ -27,8 +27,16 @@ rebound endpoint survives a stale claim. Ambiguous provider outcomes are
 unknown/lost and never resubmitted (loss policy); `submitted` in logs
 means provider-accepted, not device-delivered. A crash after the claim
 can drop the notification; the claim is recovered as lost, the inbox
-entry stays available, and no tick resubmits it. `PUSH_CLAIM_TOKENS=0`
-is the emergency stop (no claims or dispatch; due rows wait).
+entry stays available, and no tick resubmits it. Recovery is lazy: a
+stale claim (>10 min) is marked lost only when a later due claim runs for
+that player, so the effective bound is the next eligible tick (hourly
+gate + tick candidates), and indefinitely later if no push becomes due;
+each recovery logs `push_claim_lost`, and lost-only ticks log `push_tick`.
+Terminal claims keep no endpoint snapshots (`targets` is cleared on
+done/lost/abandoned). `PUSH_CLAIM_TOKENS=0` is the emergency stop (no
+claims or dispatch; due rows wait) — on re-enable they go out only inside
+the 24 h freshness window (`PUSH_FRESH_MS`); older rows are marked done
+without a push.
 Tests: `server/test/stateMachines/push.test.ts`.
 
 ### Push: as built (2026-11-26)
