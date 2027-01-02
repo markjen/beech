@@ -6,46 +6,21 @@
 import type { Db } from './db.js';
 import { bucksIn, type Product } from './products.js';
 import { BUCK } from './bucks.js';
+import { pgClawBack, pgCredit } from './store/pgEconomy.js';
 
 /**
  * Bucks in (CreditIn): pay off debt first, credit the rest, log it. The
  * player's row is locked for the statement. Returns the cents credited.
+ * SQL lives in store/pgEconomy.ts (money.credit, #330 wave 3); this
+ * delegate keeps existing callers on the one copy.
  */
 export async function creditBalance(db: Db, user: string, cents: number, kind: string, ref: string, now: number): Promise<number> {
-  if (cents <= 0) return 0;
-  const rows = await db.query<{ delta: number }>(
-    `WITH balance AS (
-       SELECT id, LEAST(creator_credit_debt_cents, $2) AS recovered FROM users WHERE id = $1 FOR NO KEY UPDATE
-     ), credited AS (
-       UPDATE users u SET credit_cents = credit_cents + $2 - balance.recovered,
-                          creator_credit_debt_cents = creator_credit_debt_cents - balance.recovered
-        FROM balance WHERE u.id = balance.id RETURNING u.id, $2 - balance.recovered AS delta
-     ), logged AS (
-       INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at)
-       SELECT id, $3, delta, $4, $5 FROM credited WHERE delta > 0
-       RETURNING 1
-     )
-     SELECT delta FROM credited`,
-    [user, cents, kind, ref, now],
-  );
-  return Number(rows[0]?.delta ?? 0);
+  return pgCredit(db, user, cents, kind, ref, now);
 }
 
 /** Bucks back out (ClawBack): take what's there, the rest becomes debt. */
 export async function clawBack(db: Db, user: string, cents: number, kind: string, ref: string, now: number): Promise<void> {
-  if (cents <= 0) return;
-  await db.query(
-    `WITH balance AS (
-       SELECT id, LEAST(credit_cents, $2) AS taken FROM users WHERE id = $1 FOR NO KEY UPDATE
-     ), debited AS (
-       UPDATE users u SET credit_cents = credit_cents - balance.taken,
-                          creator_credit_debt_cents = creator_credit_debt_cents + $2 - balance.taken
-        FROM balance WHERE u.id = balance.id RETURNING u.id, balance.taken
-     )
-     INSERT INTO credit_ledger (user_id, kind, amount_cents, ref, created_at)
-     SELECT id, $3, -taken, $4, $5 FROM debited WHERE taken > 0`,
-    [user, cents, kind, ref, now],
-  );
+  return pgClawBack(db, user, cents, kind, ref, now);
 }
 
 /**

@@ -62,7 +62,7 @@ describe('catalog checklist (plan §1.1, §8.1)', () => {
     const catalog = await readCatalog(db);
     const live = catalog.tables.filter((t) => !t.flagged).map((t) => t.name).sort();
     expect(MAPPERS.map((m) => m.table).sort()).toEqual(live);
-    expect(MAPPERS).toHaveLength(60);
+    expect(MAPPERS).toHaveLength(61);
     expect(SENTINEL_COLLECTIONS).toContain('royaltyStorePurchases');
     expect(SENTINEL_COLLECTIONS).toHaveLength(15);
   });
@@ -86,7 +86,7 @@ describe('dry-run manifest', () => {
     const a = await dryRun(db, { runId: 'run-a', fencingToken: 'tok-a' });
     const b = await dryRun(db, { runId: 'run-b', fencingToken: 'tok-b' });
     expect(b.manifestHash).toBe(a.manifestHash);
-    expect(a.tables).toHaveLength(60);
+    expect(a.tables).toHaveLength(61);
     expect(a.totals.rows).toBeGreaterThanOrEqual(2);
     expect(a.collections.users).toBeGreaterThanOrEqual(1);
     expect(a.collections.neighborCodes).toBe(a.tables.find((t) => t.table === 'users')!.rows);
@@ -112,10 +112,10 @@ describe('dry-run manifest', () => {
   it('run fencing: stale token and partial runs may never sweep', async () => {
     const full = await dryRun(db, { runId: 'run-full', fencingToken: 'tok-full' });
     expect(() =>
-      assertSweepAllowed({ manifest: full, presentedToken: 'tok-full', liveTableCount: 60 }),
+      assertSweepAllowed({ manifest: full, presentedToken: 'tok-full', liveTableCount: 61 }),
     ).not.toThrow();
     expect(() =>
-      assertSweepAllowed({ manifest: full, presentedToken: 'tok-stale', liveTableCount: 60 }),
+      assertSweepAllowed({ manifest: full, presentedToken: 'tok-stale', liveTableCount: 61 }),
     ).toThrow(/fencing token/);
     const partial = await dryRun(db, {
       runId: 'run-partial',
@@ -124,7 +124,7 @@ describe('dry-run manifest', () => {
     });
     expect(partial.tables).toHaveLength(1);
     expect(() =>
-      assertSweepAllowed({ manifest: partial, presentedToken: 'tok-partial', liveTableCount: 60 }),
+      assertSweepAllowed({ manifest: partial, presentedToken: 'tok-partial', liveTableCount: 61 }),
     ).toThrow(/partial/);
   });
 

@@ -65,7 +65,19 @@ Existing balances round up to the next whole buck in the migration.
   any that were traded in.
 - **Spending** (`POST /api/store/buy { offer | basket, requestId }`).
   The app keeps a basket's request ID until a receipt or a definite no, so a
-  retry after a lost answer gets the first receipt, not a second charge:
+  retry after a lost answer gets the first receipt, not a second charge.
+  `requestId` is mandatory and bound to the full basket payload
+  (`command_receipts`, migration 59): the same ID with a different basket
+  is a 409, never a second charge. Compat window: a stale cached client
+  that sends no `requestId` gets a 400 (`a request ID is needed`) and
+  cannot buy until it refreshes — the current bundle always sends one,
+  so deploy the client before/with the server change, never the server
+  alone ahead of a client that lacks it. Trade-ins and gifts accept an
+  optional `requestId` with the same binding; their clients don't send
+  one yet. Receipts are retained indefinitely, like `credit_shop_orders`
+  (one small row per gift/trade/buy, result JSON included): pruning
+  would reopen the replay window, so any future prune needs a stated
+  horizon past every client's retry lifetime, not a size-based sweep:
   one statement debits the bucks and grants the things, each unit with its
   trade-in value (`inventory.unit_cents`), the price shared out by list
   value (largest remainder, so it adds up exactly). Promo codes never

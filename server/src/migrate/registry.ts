@@ -291,6 +291,12 @@ export const MAPPERS: TableMapper[] = [
     docPath: (r) => `users/${str(r, 'user_id')}/creditShopOrders/${str(r, 'request_id')}`,
   }),
   M({
+    table: 'command_receipts',
+    target: 'users/{id}/receipts/{sha256(requestId)}',
+    docPath: (r) => `users/${str(r, 'user_id')}/receipts/${sha256(str(r, 'request_id'))}`,
+    notes: 'idempotency receipt bound to actor+op+payload digest (migration 59)',
+  }),
+  M({
     table: 'creator_royalties',
     target: 'creatorRoyalties/{hash(purchaseRef)} + royaltyStorePurchases sentinel',
     docPath: (r) => `creatorRoyalties/${sha256(str(r, 'purchase_ref'))}`,

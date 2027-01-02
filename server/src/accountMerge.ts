@@ -242,10 +242,14 @@ export async function planAccountMerge(
     [absorbedId, survivorId],
   );
   const purchases = await count(q, 'SELECT COUNT(*)::text AS n FROM purchases WHERE user_id = $1', [absorbedId]);
+  // credit-shop orders and command receipts (migration 59) share the
+  // (user, request_id) key shape: a shared id cannot move to one account.
   const shopOrderCollisions = await count(
     q,
-    `SELECT COUNT(*)::text AS n FROM credit_shop_orders l
-      WHERE l.user_id = $1 AND EXISTS (SELECT 1 FROM credit_shop_orders s WHERE s.user_id = $2 AND s.request_id = l.request_id)`,
+    `SELECT (SELECT COUNT(*) FROM credit_shop_orders l
+      WHERE l.user_id = $1 AND EXISTS (SELECT 1 FROM credit_shop_orders s WHERE s.user_id = $2 AND s.request_id = l.request_id))
+     + (SELECT COUNT(*) FROM command_receipts l
+      WHERE l.user_id = $1 AND EXISTS (SELECT 1 FROM command_receipts s WHERE s.user_id = $2 AND s.request_id = l.request_id)) AS n`,
     [absorbedId, survivorId],
   );
   const blocks: string[] = [];
@@ -681,6 +685,7 @@ export async function executeAccountMerge(tx: Db, plan: MergePlan, now: number):
     ['steam_orders', 'user_id'],
     ['trade_ins', 'user_id'],
     ['credit_shop_orders', 'user_id'],
+    ['command_receipts', 'user_id'],
     ['item_comments', 'user_id'],
     ['item_submissions', 'submitter_user_id'],
     ['beach_snacks', 'user_id'],

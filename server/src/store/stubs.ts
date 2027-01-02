@@ -19,11 +19,11 @@ export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'beaches.checkpoints', 'beaches.putCheckpoint', 'beaches.castleDesigns',
   'beaches.putCastleDesign',
   'economy.inventory', 'economy.claimPull', 'economy.claimPaidPull',
-  'economy.recordDigFind', 'economy.giftItem', 'economy.tradeIn',
+  'economy.recordDigFind',
   'economy.guideStep', 'economy.claimReferral',
-  'money.ledger', 'money.clawBack', 'money.settleStorePurchase',
+  'money.ledger', 'money.settleStorePurchase',
   'money.settleWebOrder', 'money.revokePurchase', 'money.redeemGiftCard',
-  'money.claimCreditPurchase', 'money.issueGiftCard',
+  'money.issueGiftCard',
   'merch.createOrder', 'merch.markPaid', 'merch.claimForSend', 'merch.markSent',
   'merch.sweepCandidates', 'merch.order', 'merch.printDesign',
   'pets.beachPet', 'pets.feed', 'pets.adopt', 'pets.stow', 'pets.place',
@@ -57,6 +57,16 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // Firestore transactions serialize concurrent toggles where Postgres
   // collapses them today; that is decision D12, not yet taken.
   'readModels.toggleVote',
+  // Wave 3 economy/money: PG forms landed, Firestore shapes wait on the
+  // inventory-lot document shape (users/{id}/inventory lots with royalty
+  // provenance); gift also writes the recipient inbox entry, whose
+  // sequence shape landed with wave 3 comms.
+  'economy.giftItem',
+  'economy.tradeIn',
+  // Needs inventory lots + creatorRoyalties/royaltyStorePurchases
+  // sentinel shapes committed together (plan §4.2, Appendix B).
+  'money.claimCreditPurchase',
+  'money.creditPurchaseReceipt',
 ];
 
 export type AnyFn = (...args: never[]) => Promise<never>;
