@@ -154,6 +154,16 @@ describe('shadow journal (Postgres)', () => {
     expect(next.seq).toBe(before + 1); // no gap for the applier to stall on
   });
 
+  it('counter self-heal seeds last_seq from the journal, not 0', async () => {
+    const before = (await shadowStreamState(db)).lastSeq;
+    expect(before).toBeGreaterThan(0); // journal rows exist to seed from
+    await db.query('DELETE FROM shadow_stream WHERE id = 1', []);
+    const next = await withShadowCommand(db, true,
+      { command: 'money.credit', ctx, args: {} }, async () => 'ok');
+    // Reusing seq 1 would wedge on the journal PK; heal continues at max+1.
+    expect(next.seq).toBe(before + 1);
+  });
+
   it('snapshot boundary pauses writers; resume reopens past the boundary', async () => {
     const boundary = await establishSnapshotBoundary(db);
     expect((await shadowStreamState(db)).paused).toBe(true);
@@ -275,6 +285,26 @@ describe('shadow applier (target)', () => {
     expect(again[0].status).toBe('already-applied');
     expect(effects).toBe(1);
     expect(target.docs.get('counter')).toEqual({ n: 1 });
+  });
+
+  it('receipt ahead of progress: no re-dispatch, progress advances past it', async () => {
+    let effects = 0;
+    const target = new FakeTarget(async (docs, r) => {
+      effects++;
+      docs.set(`applied/${r.seq}`, { yes: true });
+      return { result: r.seq };
+    });
+    // Receipt for seq 1 exists but progress is still 0 (manual edit /
+    // seed regression): the mutation already landed once.
+    target.receipts.add(1);
+    const counters = newShadowCounters();
+    const out = await applyShadowCommands(
+      target, [row(1, 'test.a', {}, 1), row(2, 'test.b', {}, 2)], counters);
+    expect(out.map((o) => o.status)).toEqual(['already-applied', 'applied']);
+    expect(effects).toBe(1); // only seq 2 dispatched; seq 1 not double-applied
+    expect(target.docs.has('applied/1')).toBe(false);
+    expect(await target.progress()).toBe(2);
+    expect(counters).toMatchObject({ applied: 1, alreadyApplied: 1, divergences: 0 });
   });
 
   it('source deletion during restart: deleted entity is not resurrected', async () => {

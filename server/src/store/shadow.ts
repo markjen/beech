@@ -175,9 +175,14 @@ interface CounterRow {
 
 async function lockCounter(tx: Db): Promise<CounterRow> {
   // Self-heal the singleton (migration 62 seeds it; test truncation and
-  // a restored-without-seed database must not wedge the stream).
+  // a restored-without-seed database must not wedge the stream). Seed
+  // last_seq from the journal, not 0: if journal rows survive the
+  // counter, restarting at 0 would reuse seq 1 and wedge every command
+  // on the journal primary key.
   await tx.query(
-    'INSERT INTO shadow_stream (id) VALUES (1) ON CONFLICT DO NOTHING',
+    `INSERT INTO shadow_stream (id, last_seq)
+     SELECT 1, COALESCE(MAX(seq), 0) FROM shadow_commands
+     ON CONFLICT DO NOTHING`,
     [],
     'shadow.ensureCounter',
   );
@@ -271,8 +276,11 @@ export async function withShadowCommand<T>(
 /**
  * Snapshot boundary (plan §7.1): acquiring the counter lock drains all
  * in-flight participating commands; then pause writers and record the
- * boundary. Backfill from a snapshot taken at/after this point, seed
- * the target progress at boundarySeq, resume, replay seq > boundary.
+ * boundary. Take the backfill snapshot while writers are paused,
+ * before resume — a snapshot taken after resume can already contain
+ * seq > boundary effects, and replaying them would double-apply.
+ * Seed the target progress at boundarySeq, resume, replay
+ * seq > boundary.
  */
 export async function establishSnapshotBoundary(db: Db): Promise<number> {
   return db.withTransaction(async (tx) => {
@@ -409,6 +417,19 @@ export async function applyShadowCommands(
         }
         if (row.seq !== progress + 1) {
           return { status: 'missing-predecessor', seq: row.seq, expected: progress + 1 } as const;
+        }
+        if (await tx.hasReceipt(row.seq)) {
+          // Receipt present but progress behind (manual edit, seed
+          // regression): the mutation already landed, so dispatching
+          // again would double-apply. Advance progress past it.
+          await tx.commitReceipt(row.seq, {
+            command: row.command,
+            version: row.version,
+            resultDigest: row.resultDigest,
+            appliedAt: row.ctx.now,
+            recovered: true,
+          });
+          return { status: 'already-applied', seq: row.seq } as const;
         }
         const { result, effects, postState } = await tx.dispatch(row);
         const fields: string[] = [];
