@@ -9,9 +9,7 @@ export const AREAS = ['accounts', 'beaches', 'economy', 'money', 'merch', 'pets'
 export type Area = (typeof AREAS)[number];
 
 /** Commands declared in store.ts but not yet implemented on any backend. */
-export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
-  'accounts.deleteAccount',
-];
+export const NOT_IMPLEMENTED_COMMANDS: readonly string[] = [];
 
 /** Implemented on Postgres (call sites migrated) but not yet on Firestore,
     with the reason each waits. Firestore stubs throw for these too; the
@@ -25,6 +23,17 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   // returns it only for an already-frozen account).
   'accounts.planMerge',
   'accounts.executeMerge',
+  // Deletion/system-message sagas (§5.4): Postgres forms landed in
+  // pgDelete.ts (tombstone + deletion_jobs progress + cascade drain;
+  // fan-out acceptance + <=499 batches with cursor). Firestore forms
+  // need the batched subcollection/sentinel sweep (neighbor denorms
+  // on other beaches, starFirst/vote counters, GCS objects,
+  // unique_items owner=null, user doc last, orphan sweep) and the
+  // deterministic system_{day} inbox fan-out; they land with the
+  // saga mechanism, returning 'in-progress' while steps drain.
+  'accounts.deleteAccount',
+  'admin.deleteBeach',
+  'admin.sendSystemMessage',
   // Needs the maintained per-item counter shape (§4.6), not a scan of
   // vote docs; lands with the read-model counters.
   'readModels.voteCounts',

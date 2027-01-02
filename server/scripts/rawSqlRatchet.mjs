@@ -68,14 +68,19 @@
 // beach delete 1, delete account 1) + the migrations runner 1 —
 // zero extractable sites remain; ratchet zero needs the remaining
 // sagas plus the explicit migrations exclusion, not another
-// extraction wave.
+// extraction wave. §5.4 deletion/system-message sagas extracted
+// those 4 (accounts.deleteAccount, admin.deleteBeach,
+// admin.sendSystemMessage in store/pgDelete.ts): 1, and that last
+// site is the migrations runner itself — schema tooling that runs
+// before any store exists, never extracted behind BeechStore — now
+// excluded explicitly below, like db.ts/store//migrate/: 0.
 // When extraction PRs lower the count, lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 5; // wave 9b + merge extraction (§5.1) combined; see history above
+export const BASELINE = 0; // §5.4 sagas landed; migrations runner excluded, see history above
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
@@ -92,7 +97,10 @@ export function countRawSqlSites() {
   const perFile = new Map();
   for (const file of tsFiles(srcDir)) {
     const rel = relative(srcDir, file);
-    if (rel === 'db.ts' || rel.startsWith(`store/`) || rel.startsWith(`migrate/`)) continue;
+    // migrations.ts is excluded: it is the schema runner (its one
+    // .query reads schema_migrations before any store can exist),
+    // offline tooling like migrate/, never app code awaiting extraction.
+    if (rel === 'db.ts' || rel === 'migrations.ts' || rel.startsWith(`store/`) || rel.startsWith(`migrate/`)) continue;
     const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
     let n = 0;
     const visit = (node) => {
@@ -116,7 +124,7 @@ export function countRawSqlSites() {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { total, perFile } = countRawSqlSites();
-  console.log(`raw SQL query sites outside db.ts + store/ + migrate/: ${total} (baseline ${BASELINE})`);
+  console.log(`raw SQL query sites outside db.ts + migrations.ts + store/ + migrate/: ${total} (baseline ${BASELINE})`);
   if (total > BASELINE) {
     console.error('Ratchet failed: new raw SQL outside the store boundary. Add a BeechStore command instead (plan §3).');
     for (const [file, n] of [...perFile].sort((a, b) => b[1] - a[1]).slice(0, 10)) console.error(`  ${file}: ${n}`);

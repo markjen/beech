@@ -17,18 +17,22 @@ import type { Db } from '../db.js';
 
 export const EXPECTED_CATALOG = {
   /** live application tables: all public tables except the two flagged below */
-  liveTables: 65, // + push_claims (58), + command_receipts (59, §3.1), + refund_obligations (60, §5.2), + account_merges (61, §5.1), + shadow_stream/shadow_commands (62, §7.1)
+  liveTables: 66, // + push_claims (58), + command_receipts (59, §3.1), + refund_obligations (60, §5.2), + account_merges (61, §5.1), + shadow_stream/shadow_commands (62, §7.1), + deletion_jobs (63, §5.4)
   foreignKeys: 91, // + push_claims.user_id, + command_receipts.user_id
   /** 66th is creator_royalties_units_check (migration 57, royalty
    *  aggregation §3.4); 67th is push_claims.state (migration 58);
    *  68th is refund_obligations.component (migration 60, §5.2);
    *  69th/70th are account_merges.state + users.merge_state (61, §5.1);
-   *  71st/72nd are shadow_stream.id + shadow_commands.version (62, §7.1) */
-  checkConstraints: 72,
+   *  71st/72nd are shadow_stream.id + shadow_commands.version (62, §7.1);
+   *  73rd-77th are deletion_jobs.kind/state + users/beach.deletion_state
+   *  + system_messages.state (63, §5.4) */
+  checkConstraints: 77,
   uniqueConstraints: 18,
   /** unique indexes not backing a constraint (incl. partial unique indexes;
-   *  the 7th is inventory_lot, migration 56 — lot uniqueness, §3.4) */
-  uniqueIndexes: 7,
+   *  the 7th is inventory_lot, migration 56 — lot uniqueness, §3.4;
+   *  the 8th is inbox_system_once, migration 63 — system fan-out
+   *  idempotency, §5.4) */
+  uniqueIndexes: 8,
 } as const;
 
 /** Tables that exist in the catalog but are not migrated as collections. */

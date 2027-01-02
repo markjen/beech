@@ -645,14 +645,15 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
     return c.json({ beach: beachJson(await beachById(b.id)), checkpoint: undo });
   });
 
-  // Remove a beach that isn't someone's home (a home beach goes only with its account).
-  // Saga-blocked (plan §5.4 cascade): stays raw SQL until the delete saga.
+  // Remove a beach that isn't someone's home (a home beach goes only
+  // with its account). §5.4 saga: tombstone + hide, then cascade
+  // drain (links, requests and favorites go with it, ON DELETE
+  // CASCADE); resumable/idempotent via the deletion job.
   api.delete('/beaches/:id', async (c) => {
     const b = await beachById(c.req.param('id'));
     if (b.home) fail(409, "a home beach can't be removed");
-    // links, requests and favorites go with it (ON DELETE CASCADE)
-    const rows = await db.query('DELETE FROM beach WHERE id = $1 AND NOT home RETURNING id', [b.id]);
-    if (!rows.length) fail(409, "a home beach can't be removed");
+    const outcome = await store.admin.deleteBeach({ now: clock() }, { beachId: b.id });
+    if (outcome !== 'deleted') fail(409, "a home beach can't be removed");
     await audit(c.get('actor'), 'beach.delete', 'beach', b.id, { code: b.code, name: b.name, owner: b.owner_id });
     return c.body(null, 204);
   });
@@ -849,10 +850,10 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
   // ---------------------------------------------------------------- system messages
   // One message to every player's inbox, pushed to those with "news" on
   // (specs/tla/SystemMessages.tla). At most one a UTC day, and a retried
-  // request never sends twice: one statement, whose INSERT ... ON CONFLICT
-  // (Saga-blocked fan-out, plan §5.4: stays raw SQL until the saga.)
-  // on the unique day and request id decides, and writes the inbox rows
-  // only from what it inserted.
+  // request never sends twice: acceptance exactly-once on the unique
+  // day and request id, delivery drains in <=499-recipient batches
+  // (plan §5.4 saga, store/pgDelete.ts); a same-request retry resumes
+  // a draining fan-out instead of sending again.
   api.post('/system-messages', async (c) => {
     const { text, requestId } = await body<{ text?: string; requestId?: string }>(c);
     const words = typeof text === 'string' ? text.trim().replace(/\s+/g, ' ') : '';
@@ -861,27 +862,13 @@ export function createAdminApp(db: Db, cfg: AdminConfig): Hono<Env> {
     const now = clock();
     const day = new Date(now).toISOString().slice(0, 10);
     const actor = c.get('actor');
-    const rows = await db.query<{ id: string | null; n: string }>(
-      `WITH m AS (
-         INSERT INTO system_messages (day, request_id, text, created_by, created_at) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT DO NOTHING
-         RETURNING id
-       ), r AS (
-         INSERT INTO inbox (user_id, kind, payload, created_at)
-         SELECT u.id, 'system', jsonb_build_object('text', $3::text, 'message', (SELECT id FROM m)), $5 FROM users u
-          WHERE EXISTS (SELECT 1 FROM m)
-         RETURNING 1
-       )
-       SELECT (SELECT id FROM m) AS id, (SELECT COUNT(*) FROM r) AS n`,
-      [day, requestId, words, actor, now],
-    );
-    const id = rows[0]?.id;
-    if (!id) {
-      const same = (await db.query('SELECT 1 FROM system_messages WHERE request_id = $1', [requestId])).length > 0;
-      fail(409, same ? 'that message was already sent' : 'one message a day: today’s has been sent');
+    const outcome = await store.admin.sendSystemMessage({ now }, { day, requestId: requestId!, text: words, actor });
+    if (outcome === 'already' || outcome === 'day-taken') {
+      fail(409, outcome === 'already' ? 'that message was already sent' : 'one message a day: today’s has been sent');
     }
-    await audit(actor, 'system.send', 'system_message', String(id), { day, recipients: Number(rows[0].n), text: words });
-    return c.json({ id: Number(id), day, recipients: Number(rows[0].n) });
+    const sent = outcome as { status: 'sent'; id: number; day: string; recipients: number; text: string };
+    await audit(actor, 'system.send', 'system_message', String(sent.id), { day: sent.day, recipients: sent.recipients, text: sent.text });
+    return c.json({ id: sent.id, day: sent.day, recipients: sent.recipients });
   });
 
   api.get('/system-messages', async (c) => {

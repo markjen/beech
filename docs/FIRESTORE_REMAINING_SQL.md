@@ -1,4 +1,4 @@
-# Remaining raw SQL — audit at ratchet 313, remaining 5 after wave 9b + merge extraction
+# Remaining raw SQL — audit at ratchet 313, ratchet 0 after §5.4 sagas
 
 Firestore migration plan §3, tracking issue #330. Audited 2027-01-01 at
 `0c42ac3` (wave 5 merch/admin, PR #363), when
@@ -24,10 +24,13 @@ generation hardening, migration 61; its app lock-loop site overlaps
 wave 9b's player-lock count by 1) brings it to **5 with zero
 extractable sites remaining**: 4 saga-blocked (admin system-message
 fan-out 2, admin beach cascade delete 1, `DELETE /account` 1) + 1
-offline (`migrations.ts` runner). The Firestore merge saga steps
-remain a tracked gap in `stubs.ts`. Ratchet zero now needs the
-remaining plan §5 sagas plus the explicit migrations-runner
-exclusion, not another extraction wave.
+offline (`migrations.ts` runner). The §5.4 deletion/system-message
+sagas then extracted those 4 (migration 63, `store/pgDelete.ts`:
+tombstone + deletion_jobs progress + cascade drain, fan-out
+acceptance + ≤499-recipient batches with cursor resume) and the
+migrations runner is explicitly ratchet-excluded as offline schema
+tooling: **ratchet 0**. The Firestore merge/delete/fan-out saga
+steps remain tracked gaps in `stubs.ts`.
 
 ## Classification
 

@@ -789,8 +789,12 @@ export function createApp(db: Db, cfg: AppConfig): Hono<Env> {
         }
       }
     }
-    // sessions, beach and neighbor links go with it (ON DELETE CASCADE)
-    await db.query('DELETE FROM users WHERE id = $1', [userId]);
+    // §5.4 saga: tombstone (fence + hide + session generation bump),
+    // then cascade drain; sessions, beaches and neighbor links go
+    // with it (ON DELETE CASCADE). Apple revoke above stays
+    // failure-logged, deletion proceeds (plan §5.4 policy).
+    const outcome = await store.accounts.deleteAccount(sctx(), { userId });
+    if (outcome === 'in-progress') fail(409, 'an account merge is already in progress');
     return c.body(null, 204);
   });
 
