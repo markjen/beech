@@ -117,8 +117,8 @@ caught it (plan §10 caveat confirmed in practice). Index create issued
 03:11:56Z, READY by the 03:16:20Z list (build ≤4.5 min over ~2,040
 synthetic tradeIns docs; the gcloud operation waiter lagged past READY
 and was abandoned). Query then succeeds (5 docs). A second index,
-`creatorRoyalties(creatorUserId, createdAt desc)`, was created async
-03:16:20Z and was still CREATING at 03:17:18Z. Both are declared in
+`creatorRoyalties(creatorUserId, createdAt desc)`, created async
+03:16:20Z, READY by 03:21Z (build ≤5 min). Both are declared in
 `infra/staging/firestore.tf`.
 
 ## Blockers / open items
