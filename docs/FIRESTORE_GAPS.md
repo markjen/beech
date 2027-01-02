@@ -32,6 +32,14 @@ these 28 commands throw `NotImplementedError` on Firestore only.
   identical-provenance lot, gift/store/creator/unique lots never fold;
   bagTotals maintained by every lot writer; royalties component-keyed;
   refund obligations exactly-once; visit maintains rating counters.
+  Known limits: revoke, admin refund, and tradeIn are single
+  transactions whose write sets scale with lots/components touched
+  (tradeIn: 2 writes per lot take plus royalty-reversal writes, up to
+  20 lines), so very large purchases/trades can exceed the 500-write
+  tx budget — the overflow saga (§5.2) must cover all three, not just
+  revoke/refund. Every lot command also reads the user's full
+  inventory subcollection in-tx, so read cost grows with total
+  inventory size.
 
 ## Remaining 28, by blocker
 

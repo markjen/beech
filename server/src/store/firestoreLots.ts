@@ -63,6 +63,15 @@
 // Ambient composition joins the caller's transaction; a command that
 // decides a definite-no outcome writes nothing, so composed ambient
 // transactions stay healthy (visitBeach relies on this).
+//
+// Known limits (overflow saga scope, plan §3.4/§5.2): revoke, admin
+// refund, and tradeIn are each a single transaction whose write set
+// scales with lots/components touched (tradeIn: 2 writes per lot take
+// plus royalty-reversal writes, up to 20 lines), so a purchase or
+// trade spanning very many lots can exceed the 500-write tx budget;
+// routing that tail to a saga is future work. Every lot command also
+// reads the user's full inventory subcollection in-tx (lotsTx), so
+// read cost grows with total inventory size, not just lots touched.
 
 import type { CollectionReference, DocumentReference, Firestore, Transaction } from '@google-cloud/firestore';
 import { BUCK, centsToBucks } from '../bucks.js';
@@ -176,8 +185,14 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
     }
 
     /** Register a user's lots (read in-tx) and seed bagTotals from them
-        when the migrator map is absent. */
-    registerLots(userId: string, lots: { id: string; data: Doc }[]): LotState[] {
+        when the migrator map is absent. Seeding assumes `lots` is the
+        user's FULL inventory; partial registrations (revoke registers
+        only purchase lots per owner) must pass seedBagTotals: false,
+        or an absent map would be seeded partial and persisted. */
+    registerLots(
+      userId: string, lots: { id: string; data: Doc }[],
+      opts: { seedBagTotals?: boolean } = {},
+    ): LotState[] {
       const out: LotState[] = [];
       for (const l of lots) {
         const key = `${userId}/${l.id}`;
@@ -195,7 +210,7 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
         out.push(s);
       }
       const u = this.users.get(userId);
-      if (u && u.exists && u.bagTotals === null) {
+      if (u && u.exists && u.bagTotals === null && opts.seedBagTotals !== false) {
         const totals: Record<string, number> = {};
         for (const l of lots) {
           const q = num(l.data.quantity);
@@ -279,8 +294,17 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
       lot.dirty = true;
     }
 
-    private ledger(userId: string, kind: string, amountCents: number, ref: string, now: number): void {
-      const id = logId(now, `${kind}:${ref}:${userId}:${this.ledgerSeq++}`);
+    private ledger(
+      userId: string, kind: string, amountCents: number, ref: string, now: number,
+      discriminator = '',
+    ): void {
+      // State-derived discriminator (resulting balance/debt, plus any
+      // caller discriminator for zero-cent debits): a same-millisecond
+      // repeat of the same kind/ref lands on a different doc, while a
+      // tx-conflict retry replays the same planned state and id.
+      const u = this.users.get(userId);
+      const state = u ? `${u.creditCents}:${u.debtCents}` : '';
+      const id = logId(now, `${kind}:${ref}:${userId}:${this.ledgerSeq++}:${state}:${discriminator}`);
       this.writes.push((tx) => {
         tx.set(userRef(userId).collection('creditLedger').doc(id), {
           kind, amountCents, ref, createdAt: now,
@@ -313,13 +337,20 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
     }
 
     /** Spend debit + ledger (claimPaidPull / credit-shop statement).
-        Caller checked the balance covers it. */
-    debit(userId: string, cents: number, kind: string, ref: string, now: number): void {
+        Caller checked the balance covers it. The ledger row is
+        unconditional, as PG's claim statements insert it: a zero-cent
+        debit (free claim, zero-price pull) still logs a 0 spend row.
+        `discriminator` separates same-ms zero-cent repeats, whose
+        resulting balance does not change. */
+    debit(
+      userId: string, cents: number, kind: string, ref: string, now: number,
+      discriminator = '',
+    ): void {
       const u = this.users.get(userId);
       if (!u || !u.exists) return;
       u.creditCents -= cents;
       u.dirty = true;
-      if (cents > 0) this.ledger(userId, kind, -cents, ref, now);
+      this.ledger(userId, kind, cents === 0 ? 0 : -cents, ref, now, discriminator);
     }
 
     patchUser(userId: string, fields: Doc): void {
@@ -734,7 +765,12 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
       for (const t of takes) {
         const lotQtyBefore = t.lot.quantity;
         plan.consume(t.lot, t.take);
-        const tradeId = logId(ctx.now, `trade:${a.userId}:${t.lot.id}:${t.take}:${t.unit}`);
+        // Lot quantity before + balance/debt discriminate a same-ms
+        // repeat trade of the same lot/take/unit (the first trade
+        // moved all three, unless it was worth 0 — then the doc it
+        // would overwrite is identical and clawback loses nothing).
+        const tradeId = logId(ctx.now,
+          `trade:${a.userId}:${t.lot.id}:${t.take}:${t.unit}:${lotQtyBefore}:${user.creditCents}:${user.debtCents}`);
         const purchaseId = optNum(t.lot.data.purchaseId);
         plan.writes.push((tx2) => {
           tx2.set(db.collection('tradeIns').doc(tradeId), {
@@ -833,13 +869,15 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
         }
         return prior;
       }
-      if (!buyer.exists) {
-        // PG debit statement grants nothing and conflicts for a
-        // missing buyer — never mint lots/receipt under a ghost user.
-        throw new StoreError('conflict', 'money.claimCreditPurchase buyer does not exist');
-      }
       if (buyer.creditCents < a.paidCents) {
+        // PG checks the balance first: a missing buyer reads as 0, so
+        // a priced claim answers insufficient, not conflict.
         return { status: 'insufficient', neededCents: a.paidCents, availableCents: buyer.creditCents } as const;
+      }
+      if (!buyer.exists) {
+        // Zero-price ghost: PG's debit statement grants nothing and
+        // conflicts — never mint lots/receipt under a ghost user.
+        throw new StoreError('conflict', 'money.claimCreditPurchase buyer does not exist');
       }
       const [lotsRaw, royaltySeqDoc, ...royaltyReads] = await Promise.all([
         lotsTx(tx, a.userId),
@@ -855,7 +893,7 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
       plan.registerLots(a.userId, lotsRaw);
       let royaltySeq = royaltySeqDoc.exists ? num((royaltySeqDoc.data() as Doc).next ?? 1) : 1;
       const royaltySeqStart = royaltySeq;
-      plan.debit(a.userId, a.paidCents, 'spend', a.ref, ctx.now);
+      plan.debit(a.userId, a.paidCents, 'spend', a.ref, ctx.now, requestId);
       for (const g of a.grant) {
         plan.grant(a.userId, {
           itemId: g.item, quantity: g.quantity, source: 'shop', now: ctx.now,
@@ -1025,7 +1063,10 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
       lotsByOwner.set(owner, list);
     }
     for (const [owner, lots] of lotsByOwner) {
-      for (const lot of plan.registerLots(owner, lots)) plan.expire(lot, a.now);
+      // Partial lot set (purchase lots only): never seed bagTotals.
+      for (const lot of plan.registerLots(owner, lots, { seedBagTotals: false })) {
+        plan.expire(lot, a.now);
+      }
     }
     planReverseRoyalty(plan, {
       purchaseRef: `store:${purchaseId}`, royalty: royaltyRead.royalty,
@@ -1367,8 +1408,11 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
 
   // ---------------------------------------------------------- pulls / dig / guide / referrals
   const pullLogWrite = (plan: Plan, userId: string, pool: string, day: string,
-    item: string, rarity: string, createdAt: number): void => {
-    const id = logId(createdAt, `pull:${userId}:${pool}:${item}:${createdAt}`);
+    item: string, rarity: string, createdAt: number, discriminator: string): void => {
+    // State-derived discriminator (pull count / granted lot quantity /
+    // dig finds) so same-ms repeats of the same pool+item cannot
+    // overwrite each other's log doc; retries replay the same id.
+    const id = logId(createdAt, `pull:${userId}:${pool}:${item}:${createdAt}:${discriminator}`);
     plan.writes.push((tx) => {
       tx.set(userRef(userId).collection('pulls').doc(id), {
         pool, day, itemId: item, rarity, createdAt,
@@ -1392,7 +1436,8 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
         tx2.update(stateRef, { count: a.count + 1, nextAt: ctx.now + a.waitMs });
       });
       if (!a.missed) {
-        pullLogWrite(plan, a.userId, a.pool, pullDay(ctx.now), a.item, a.rarity, ctx.now);
+        pullLogWrite(plan, a.userId, a.pool, pullDay(ctx.now), a.item, a.rarity, ctx.now,
+          `count:${a.count}`);
         plan.grant(a.userId, { itemId: a.item, quantity: 1, source: 'pull', now: ctx.now });
       }
       plan.apply(tx);
@@ -1407,11 +1452,18 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
       const user = plan.user(a.userId, userDoc);
       if (!user.exists || user.creditCents < a.priceCents) return null;
       plan.registerLots(a.userId, lotsRaw);
-      plan.debit(a.userId, a.priceCents, 'spend', `pull:${a.pool}`, ctx.now);
+      // Grant first so the granted lot's planned quantity can
+      // discriminate the pull log and the (possibly zero-cent) spend
+      // ledger row from a same-ms repeat.
+      let discriminator = '';
       if (a.item !== null && a.rarity !== null) {
-        pullLogWrite(plan, a.userId, a.pool, pullDay(ctx.now), a.item, a.rarity, ctx.now);
-        plan.grant(a.userId, { itemId: a.item, quantity: 1, source: 'pull', now: ctx.now });
+        const lotId = plan.grant(a.userId, { itemId: a.item, quantity: 1, source: 'pull', now: ctx.now });
+        const qty = plan.lotsOf(a.userId).find((l) => l.id === lotId)?.quantity ?? 0;
+        discriminator = `qty:${qty}`;
+        pullLogWrite(plan, a.userId, a.pool, pullDay(ctx.now), a.item, a.rarity, ctx.now,
+          discriminator);
       }
+      plan.debit(a.userId, a.priceCents, 'spend', `pull:${a.pool}`, ctx.now, discriminator);
       plan.apply(tx);
       return { bucks: centsToBucks(user.creditCents) };
     });
@@ -1435,7 +1487,8 @@ export function firestoreLots(db: Firestore, deps: FirestoreLotsDeps): {
       plan.writes.push((tx2) => {
         tx2.update(digRef, { meterM: num(dig.meterM) - a.thresholdM, finds: num(dig.finds) + 1 });
       });
-      pullLogWrite(plan, a.userId, 'dig', a.day, a.item, a.rarity, Math.max(ctx.now, maxAt + 1));
+      pullLogWrite(plan, a.userId, 'dig', a.day, a.item, a.rarity, Math.max(ctx.now, maxAt + 1),
+        `finds:${num(dig.finds) + 1}`);
       plan.grant(a.userId, { itemId: a.item, quantity: 1, source: 'pull', now: ctx.now });
       plan.apply(tx);
       return true;

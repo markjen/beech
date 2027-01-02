@@ -2949,6 +2949,142 @@ describe('Firestore inventory-lot wave: gift/trade/buy/settle/revoke/grants/visi
     expect([...fake.docs.keys()].filter((path) => path.startsWith('users/ghost'))).toHaveLength(0);
   });
 
+  it('spent-to-zero lot revives with fresh acquiredAt; absent bagTotals seeds from full lots', async () => {
+    const { fake, store, lot } = seededLots();
+    const giver = { ...fake.docs.get('users/giver') };
+    delete giver.bagTotals;
+    fake.docs.set('users/giver', giver);
+    lot('giver', '60', { itemId: 'towel', quantity: 0, acquiredAt: lctx.now - 99999 });
+    lot('giver', '61', { itemId: 'shell', quantity: 3, source: 'reward' });
+    fake.docs.set('users/giver/pullState/daily', { count: 0, nextAt: 0 });
+    expect(await store.economy.claimPull(lctx, {
+      userId: 'giver', pool: 'daily', missed: false, item: 'towel', rarity: 'common', waitMs: 1000, count: 0,
+    })).toBe(true);
+    // Revived in place, not a fresh lot doc.
+    expect(lotsOf(fake, 'giver').filter((l) => l.itemId === 'towel')).toHaveLength(1);
+    expect(fake.docs.get('users/giver/inventory/60')).toMatchObject({ quantity: 1, acquiredAt: lctx.now });
+    // Seeded from the full lot set (shell 3), then the grant delta.
+    expect(fake.docs.get('users/giver')?.bagTotals).toEqual({ shell: 3, towel: 1 });
+  });
+
+  it('unique item owner transfers on gift; receipt request-conflict on payload change', async () => {
+    const { fake, store, lot } = seededLots();
+    lot('giver', '62', { itemId: 'nautilus', quantity: 1, source: 'reward' });
+    fake.docs.set('uniqueItems/nautilus', { ownerId: 'giver', foundBy: 'giver', foundAt: lctx.now - 1000 });
+    const c = { ...lctx, requestId: 'gift-unique' };
+    expect(await store.economy.giftItem(c, { from: 'giver', to: 'getter', toBeach: 'bg', item: 'nautilus', perHourLimit: 5 }))
+      .toMatchObject({ status: 'sent', replayed: false });
+    expect(fake.docs.get('uniqueItems/nautilus')?.ownerId).toBe('getter');
+    expect(lotsOf(fake, 'getter').filter((l) => l.itemId === 'nautilus')).toHaveLength(1);
+    // Same requestId, different payload: conflict, nothing moves.
+    expect(await store.economy.giftItem(c, { from: 'giver', to: 'getter', toBeach: 'bg', item: 'parasol', perHourLimit: 5 }))
+      .toEqual({ status: 'request-conflict' });
+  });
+
+  it('revoke expires cross-owner lots and claws trade-in component; partial lots never seed bagTotals', async () => {
+    const { fake, store, lot } = seededLots();
+    const { createHash } = await import('node:crypto');
+    const purchaseDocId = `apple_${createHash('sha256').update('txnX').digest('hex')}`;
+    fake.docs.set(`purchases/${purchaseDocId}`, {
+      id: 77, legacyId: 77, userId: 'buyer', store: 'apple', transactionId: 'txnX',
+      productId: 'pack_founder', environment: 'Production',
+      purchasedAt: lctx.now - 1000, grantedAt: lctx.now - 1000, refundedAt: null,
+    });
+    lot('buyer', '70', { itemId: 'towel', quantity: 1, source: 'shop', purchaseId: 77 });
+    // Getter holds a gifted purchase lot, traded it in, and has no
+    // bagTotals map: revoke registers only the purchase lot, so it
+    // must not seed (and persist) a partial map when clawing back.
+    const getter = { ...fake.docs.get('users/getter'), creditCents: 500 };
+    delete getter.bagTotals;
+    fake.docs.set('users/getter', getter);
+    lot('getter', '71', {
+      itemId: 'parasol', quantity: 1, source: 'gift', purchaseId: 77, royaltyRef: 'store:77',
+    });
+    lot('getter', '72', { itemId: 'shell', quantity: 3, source: 'reward' });
+    fake.docs.set('tradeIns/trade-x', {
+      userId: 'getter', inventoryId: '71', itemId: 'parasol', quantity: 1,
+      valueCents: 100, purchaseId: 77, createdAt: lctx.now - 500,
+    });
+    expect(await store.money.revokePurchase(lctx, { store: 'apple', transactionId: 'txnX' })).toBe('revoked');
+    expect(fake.docs.get('users/buyer/inventory/70')?.expiresAt).toBe(lctx.now);
+    expect(fake.docs.get('users/getter/inventory/71')?.expiresAt).toBe(lctx.now);
+    expect(fake.docs.get('users/getter/inventory/72')?.expiresAt).toBeNull();
+    expect(fake.docs.get('users/getter')?.creditCents).toBe(400);
+    expect(fake.docs.get('users/getter')?.bagTotals).toBeUndefined();
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('refundObligations/'))).toHaveLength(1);
+    expect(await store.money.revokePurchase(lctx, { store: 'apple', transactionId: 'txnX' })).toBe('already');
+    expect(fake.docs.get('users/getter')?.creditCents).toBe(400);
+  });
+
+  it('settle with awardCreator pays creator royalty once', async () => {
+    const { fake, store } = seededLots();
+    fake.docs.set('itemSubmissions/sub1', {
+      id: 'sub1', submitterUserId: 'creator', productId: 'item_parasol', itemId: 'parasol',
+      approvedPriceCents: 500, forSale: true, status: 'approved',
+      salesCount: 0, totalCreditEarnedCents: 0,
+    });
+    fake.docs.set('submissionProductIds/item_parasol', { owner: 'sub1' });
+    fake.docs.set('itemSubmissions/sub1/priceHistory/0001700100000000_1', {
+      changedAt: lctx.now - 1000, legacyId: 1, priceCents: 500,
+    });
+    const granted = await store.money.settleStorePurchase(lctx, {
+      userId: 'buyer', store: 'apple', transactionId: 'txnC', productId: 'item_parasol',
+      environment: 'Production', purchasedAt: lctx.now, awardCreator: true,
+    });
+    expect(granted.status).toBe('granted');
+    // 30% of the 500c price-at-purchase, rounded to whole bucks-cents.
+    expect(fake.docs.get('users/creator')?.creditCents).toBe(150);
+    expect(fake.docs.get('itemSubmissions/sub1')).toMatchObject({ salesCount: 1, totalCreditEarnedCents: 150 });
+    const royalties = [...fake.docs.entries()].filter(([p]) => p.startsWith('creatorRoyalties/'));
+    expect(royalties).toHaveLength(1);
+    expect(royalties[0][1]).toMatchObject({
+      purchaseRef: `store:${granted.purchaseId}`, creditCents: 150, units: 1,
+    });
+    expect(fake.docs.get(`royaltyStorePurchases/${granted.purchaseId}`)).toBeTruthy();
+  });
+
+  it('ghost buyer priced claim is insufficient; zero-cent debits log spend; same-ms repeats do not overwrite', async () => {
+    const { fake, store, lot } = seededLots();
+    expect(await store.money.claimCreditPurchase({ ...lctx, requestId: 'ghost-priced' }, {
+      userId: 'ghost', ref: 'basket', paidCents: 100, freeOnly: false, payload: {},
+      grant: [{ item: 'towel', quantity: 1, unitCents: 100, mergeable: true, royaltyRef: null }],
+      royalties: [],
+    })).toMatchObject({ status: 'insufficient', neededCents: 100, availableCents: 0 });
+    const ledgerRows = () => [...fake.docs.entries()]
+      .filter(([p]) => p.startsWith('users/buyer/creditLedger/')).map(([, d]) => d);
+    // Two free claims, same ref + same ms: each logs its own 0 spend.
+    for (const requestId of ['free-1', 'free-2']) {
+      expect(await store.money.claimCreditPurchase({ ...lctx, requestId }, {
+        userId: 'buyer', ref: 'freebasket', paidCents: 0, freeOnly: true, payload: { requestId },
+        grant: [{ item: 'towel', quantity: 1, unitCents: 0, mergeable: true, royaltyRef: null }],
+        royalties: [],
+      })).toMatchObject({ status: 'granted', paidCents: 0 });
+    }
+    expect(ledgerRows().filter((r) => r.kind === 'spend' && r.ref === 'freebasket'))
+      .toEqual([
+        expect.objectContaining({ amountCents: 0 }),
+        expect.objectContaining({ amountCents: 0 }),
+      ]);
+    // Two zero-price paid pulls, same pool/item/ms: distinct pull
+    // logs and spend rows.
+    for (let i = 0; i < 2; i++) {
+      expect(await store.economy.claimPaidPull(lctx, {
+        userId: 'buyer', pool: 'vending', priceCents: 0, item: 'towel', rarity: 'rare',
+      })).toMatchObject({ bucks: 1000 });
+    }
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('users/buyer/pulls/'))).toHaveLength(2);
+    expect(ledgerRows().filter((r) => r.kind === 'spend' && r.ref === 'pull:vending')).toHaveLength(2);
+    // Two same-ms trades of the same lot/take/unit: distinct tradeIns.
+    lot('buyer', '80', { itemId: 'parasol', quantity: 4, source: 'pull' });
+    for (let i = 0; i < 2; i++) {
+      expect(await store.economy.tradeIn(lctx, {
+        userId: 'buyer', lines: [{ item: 'parasol', quantity: 1, listCents: 50 }],
+      })).toMatchObject({ status: 'traded' });
+    }
+    expect([...fake.docs.keys()].filter((p) => p.startsWith('tradeIns/'))).toHaveLength(2);
+    expect(fake.docs.get('users/buyer/inventory/80')?.quantity).toBe(2);
+  });
+
   it('lot wave commands are no longer tracked gaps', () => {
     for (const cmd of [
       'economy.giftItem', 'economy.tradeIn', 'money.claimCreditPurchase',
