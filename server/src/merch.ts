@@ -43,6 +43,19 @@ import { logEvent } from './observability.js';
 import { PIER_SHOWN, SECTIONS_OF } from './shore.js';
 import { verifyGoogleOidc } from './store.js';
 
+/**
+ * The merch tick's three queue queries, exported for the EXPLAIN regression
+ * test (test/tickPlans.test.ts). Each is served by its own partial index
+ * (migration 55): the queue predicate is the index predicate, so an idle
+ * tick touches only rows actually in that queue.
+ */
+export const MERCH_TICK_RECOVER_SQL =
+  `UPDATE merch_orders SET status = 'paid', claim = NULL WHERE status = 'sending' AND claimed_at < $1 RETURNING id`;
+export const MERCH_TICK_UNCONFIRMED_SQL =
+  `SELECT id FROM merch_orders WHERE status = 'sent' AND confirmed_at IS NULL AND sent_at < $1 LIMIT 20`;
+export const MERCH_TICK_PAID_QUEUE_SQL =
+  `SELECT id FROM merch_orders WHERE status = 'paid' ORDER BY paid_at LIMIT 20`;
+
 export type MerchStatus = 'open' | 'expired' | 'paid' | 'sending' | 'sent' | 'shipped' | 'canceled' | 'refunded';
 
 export interface MerchDeps {
@@ -416,14 +429,14 @@ export function createMerch(db: Db, deps: MerchDeps) {
     if (!cfg) return { recovered: 0, confirmed: 0, sent: 0 };
     const t = now();
     const recovered = await db.query(
-      `UPDATE merch_orders SET status = 'paid', claim = NULL WHERE status = 'sending' AND claimed_at < $1 RETURNING id`,
+      MERCH_TICK_RECOVER_SQL,
       [t - MERCH.staleClaimMs],
       'merch.recover',
     );
     let confirmed = 0;
     if (!cfg.printfulDraftsOnly) {
       const stuck = await db.query<{ id: string }>(
-        `SELECT id FROM merch_orders WHERE status = 'sent' AND confirmed_at IS NULL AND sent_at < $1 LIMIT 20`,
+        MERCH_TICK_UNCONFIRMED_SQL,
         [t - MERCH.staleClaimMs],
         'merch.unconfirmed',
       );
@@ -437,7 +450,7 @@ export function createMerch(db: Db, deps: MerchDeps) {
       }
     }
     let sent = 0;
-    const paid = await db.query<{ id: string }>(`SELECT id FROM merch_orders WHERE status = 'paid' ORDER BY paid_at LIMIT 20`, [], 'merch.paid_queue');
+    const paid = await db.query<{ id: string }>(MERCH_TICK_PAID_QUEUE_SQL, [], 'merch.paid_queue');
     for (const r of paid) {
       try {
         if ((await send(r.id)) === 'sent') sent++;
