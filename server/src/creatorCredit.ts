@@ -159,13 +159,24 @@ async function reverseRoyalty(
   db: Db, where: string, key: string, now: number,
   component?: { units: number; amountCents: number },
 ) {
+  // Lock the target row before computing any delta. The MATERIALIZED
+  // locking select waits out a concurrent reversal and, under READ
+  // COMMITTED, returns the newest committed row version — so a full
+  // reversal's delta (units - reversed_units) is the remainder actually
+  // left after an intervening partial, not a stale pre-partial snapshot,
+  // and a concurrent duplicate full reversal sees refunded_at set and
+  // no-ops below instead of throwing. Without the lock, the UPDATE would
+  // apply to the live row while RETURNING reported the snapshot delta,
+  // over-clawing the creator. (PGlite is single-connection; the concurrent
+  // case is covered against real Postgres in royaltyAggregation.test.ts.)
   const [row] = await db.query<{
     target_id: string; refunded_at: number | null;
     id: string | null; submission_id: string | null; creator_user_id: string | null;
     rev_units: number | null; rev_cents: number | null;
   }>(
-    `WITH target AS (
-       SELECT id, refunded_at, units, reversed_units, credit_cents, reversed_cents FROM creator_royalties WHERE ${where}
+    `WITH target AS MATERIALIZED (
+       SELECT id, refunded_at, units, reversed_units, credit_cents, reversed_cents
+         FROM creator_royalties WHERE ${where} FOR UPDATE
      ), updated AS (
        UPDATE creator_royalties r SET
          reversed_units = r.reversed_units + COALESCE($3::int, r.units - r.reversed_units),

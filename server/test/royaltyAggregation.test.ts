@@ -4,8 +4,10 @@
 // traded in, so amounts and timing match the old per-unit rows.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
-import { awardCreatorCredit, reverseCreatorCreditByRef } from '../src/creatorCredit.js';
-import { type Db } from '../src/db.js';
+import {
+  awardCreatorCredit, reverseCreatorCreditByRef, reverseCreatorCreditUnits,
+} from '../src/creatorCredit.js';
+import { createPgDb, type Db } from '../src/db.js';
 import { migrate } from '../src/migrations.js';
 import { openEmptyTestDb, openTestDb } from './testDb.js';
 
@@ -137,6 +139,150 @@ describe('royalty aggregation', () => {
     expect(rows).toHaveLength(2); // the aggregated credit row + one store row
     expect(await creditOf(creator.user.id)).toBe(150); // 100 + one 50c store royalty
   });
+
+  it('over-reversing component throws and rolls back the trade-in', async () => {
+    const creator = await signIn('over-creator');
+    const buyer = await signIn('over-buyer');
+    const submissionId = await seedOffer(creator.user.id, 'OVERAA', 'deckchair');
+    await db.query('UPDATE users SET credit_cents = 10000 WHERE id = $1', [buyer.user.id]);
+    const bought = await post(buyer.token, '/store/buy', {
+      basket: [{ product: 'item_deckchair', quantity: 2 }], requestId: crypto.randomUUID(),
+    });
+    expect(bought.status, await bought.clone().text()).toBe(200);
+    expect(await creditOf(creator.user.id)).toBe(100); // 2 x 50c
+    const buyerBefore = await creditOf(buyer.user.id);
+    // Simulate the royalty already fully component-reversed (refunded_at
+    // still null): trading another unit in must fail closed, not drift.
+    await db.query(
+      'UPDATE creator_royalties SET reversed_units = units, reversed_cents = credit_cents WHERE submission_id = $1',
+      [submissionId],
+    );
+    const traded = await post(buyer.token, '/bag/trade-in', { item: 'deckchair', quantity: 1 });
+    expect(traded.status).toBeGreaterThanOrEqual(500);
+    // whole trade-in rolled back: inventory, buyer credit, creator credit
+    const inv = await db.query<{ quantity: number }>(
+      "SELECT quantity FROM inventory WHERE user_id = $1 AND item_id = 'deckchair'", [buyer.user.id]);
+    expect(inv).toEqual([{ quantity: 2 }]);
+    expect(await creditOf(buyer.user.id)).toBe(buyerBefore);
+    expect(await creditOf(creator.user.id)).toBe(100);
+    expect(await db.query('SELECT 1 FROM trade_ins WHERE user_id = $1', [buyer.user.id])).toHaveLength(0);
+  });
+
+  it('trading in a self-purchased aggregated unit (ref stamped, no royalty row) is a no-op reversal', async () => {
+    const creator = await signIn('self-creator');
+    await seedOffer(creator.user.id, 'SELFAA', 'towel');
+    await db.query('UPDATE users SET credit_cents = 10000 WHERE id = $1', [creator.user.id]);
+    const bought = await post(creator.token, '/store/buy', {
+      basket: [{ product: 'item_towel', quantity: 2 }], requestId: crypto.randomUUID(),
+    });
+    expect(bought.status, await bought.clone().text()).toBe(200);
+    // no royalty on own purchase, but inventory still carries the agg ref
+    expect(await db.query('SELECT 1 FROM creator_royalties WHERE creator_user_id = $1', [creator.user.id])).toHaveLength(0);
+    const inv = await db.query<{ royalty_ref: string }>(
+      "SELECT royalty_ref FROM inventory WHERE user_id = $1 AND item_id = 'towel'", [creator.user.id]);
+    expect(inv[0].royalty_ref).toMatch(/^credit-agg:/);
+    const before = await creditOf(creator.user.id);
+    expect((await post(creator.token, '/bag/trade-in', { item: 'towel', quantity: 1 })).status).toBe(200);
+    // only the trade-in value lands; no royalty clawback, no throw
+    expect(await creditOf(creator.user.id)).toBeGreaterThan(before);
+    expect(await db.query('SELECT 1 FROM creator_royalties WHERE creator_user_id = $1', [creator.user.id])).toHaveLength(0);
+  });
+
+  // The stale-snapshot race needs two connections: PGlite is
+  // single-connection, so this runs only against real Postgres
+  // (TEST_DATABASE_URL, as in CI). Tx A reverses and holds its transaction
+  // open; tx B's full reversal must wait on the royalty row lock and then
+  // act on the newest committed version.
+  it.skipIf(!process.env.TEST_DATABASE_URL)(
+    'concurrent partial-then-full and duplicate full reversals claw back exactly once',
+    async () => {
+      const url = process.env.TEST_DATABASE_URL!;
+      const worker = (process.env.VITEST_POOL_ID ?? process.env.VITEST_WORKER_ID ?? '1').replace(/[^a-z0-9_]/gi, '_');
+      const schema = `test_royalty_conc_${worker}`;
+      const dbA = createPgDb({ url, schema, synchronousCommitOff: true, allowExitOnIdle: true });
+      const dbB = createPgDb({ url, schema, synchronousCommitOff: true, allowExitOnIdle: true });
+      try {
+        await dbA.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE; CREATE SCHEMA "${schema}";`);
+        await migrate(dbA);
+        const creator = '00000000-0000-4000-8000-0000000000c1';
+        const buyer = '00000000-0000-4000-8000-0000000000c2';
+        for (const [id, code] of [[creator, 'CONAAA'], [buyer, 'CONBBB']] as const)
+          await dbA.query('INSERT INTO users (id, provider, provider_sub, name, neighbor_code, created_at, credit_cents) VALUES ($1, $2, $3, $3, $4, 1, $5)',
+            [id, 'dev', code, code, id === creator ? 200 : 0]);
+        const [sub] = await dbA.query<{ id: string }>(
+          `INSERT INTO item_submissions (id, submitter_user_id, submitter_beach_code, name, slug, behavior,
+             size_min, size_max, proposed_price_cents, proposed_frequency, asset_format, asset_filename,
+             asset_mime, asset_bytes, asset_size, terms_accepted, terms_version, terms_accepted_at,
+             status, approved_price_cents, product_id, item_id, for_sale, created_at, updated_at, sales_count, total_credit_earned_cents)
+           VALUES (gen_random_uuid(), $1, 'CONAAA', 'Hammock', 'hammock-conc', 'fixed', 1, 1, 180, 'shop',
+             'beech-json', 'h.json', 'application/json', '\\x7b7d', 2, true, '1', 1,
+             'approved', 180, 'item_hammock', 'hammock', true, 1, 1, 4, 200) RETURNING id`,
+          [creator],
+        );
+        await dbA.query(
+          `INSERT INTO creator_royalties (submission_id, creator_user_id, buyer_user_id, product_id, purchase_ref,
+             sale_price_cents, credit_cents, units, created_at)
+           VALUES ($1, $2, $3, 'item_hammock', 'credit-agg:conc', 720, 200, 4, 10)`,
+          [sub.id, creator, buyer],
+        );
+
+        const holdOpen = async (fn: (tx: Db) => Promise<void>) => {
+          let started!: () => void;
+          let release!: () => void;
+          const startedP = new Promise<void>((r) => { started = r; });
+          const releaseP = new Promise<void>((r) => { release = r; });
+          const done = dbA.withTransaction(async (tx) => { await fn(tx); started(); await releaseP; });
+          await startedP;
+          return { done, release };
+        };
+
+        // Partial (1 unit / 50c) commits while the full reversal waits:
+        // full must claw back only the remaining 3 units / 150c.
+        const a = await holdOpen((tx) => reverseCreatorCreditUnits(tx, 'credit-agg:conc', 1, 50, 100));
+        const bFull = dbB.withTransaction((tx) => reverseCreatorCreditByRef(tx, 'credit-agg:conc', 200));
+        await new Promise((r) => setTimeout(r, 250)); // let B block on the row lock
+        a.release();
+        await Promise.all([a.done, bFull]);
+        const [after] = await dbA.query<{ reversed_units: number; reversed_cents: number; refunded_at: number | null }>(
+          "SELECT reversed_units, reversed_cents, refunded_at FROM creator_royalties WHERE purchase_ref = 'credit-agg:conc'");
+        // refunded_at is BIGINT: pg returns it as a string
+        expect(after).toMatchObject({ reversed_units: 4, reversed_cents: 200 });
+        expect(Number(after.refunded_at)).toBe(200);
+        const [creatorRow] = await dbA.query<{ credit_cents: number; creator_credit_debt_cents: number }>(
+          'SELECT credit_cents, creator_credit_debt_cents FROM users WHERE id = $1', [creator]);
+        expect(creatorRow).toMatchObject({ credit_cents: 0, creator_credit_debt_cents: 0 });
+        const [subRow] = await dbA.query<{ sales_count: number; total_credit_earned_cents: number }>(
+          'SELECT sales_count, total_credit_earned_cents FROM item_submissions WHERE id = $1', [sub.id]);
+        expect(subRow).toMatchObject({ sales_count: 0, total_credit_earned_cents: 0 });
+
+        // Duplicate full reversal racing the first: second is a no-op,
+        // not an "over-reverses" throw.
+        await dbA.query('UPDATE users SET credit_cents = 100 WHERE id = $1', [creator]);
+        await dbA.query('UPDATE item_submissions SET sales_count = 2, total_credit_earned_cents = 100 WHERE id = $1', [sub.id]);
+        await dbA.query(
+          `INSERT INTO creator_royalties (submission_id, creator_user_id, buyer_user_id, product_id, purchase_ref,
+             sale_price_cents, credit_cents, units, created_at)
+           VALUES ($1, $2, $3, 'item_hammock', 'credit-agg:conc-dup', 360, 100, 2, 10)`,
+          [sub.id, creator, buyer],
+        );
+        const a2 = await holdOpen((tx) => reverseCreatorCreditByRef(tx, 'credit-agg:conc-dup', 300));
+        const bDup = dbB.withTransaction((tx) => reverseCreatorCreditByRef(tx, 'credit-agg:conc-dup', 400));
+        await new Promise((r) => setTimeout(r, 250));
+        a2.release();
+        await Promise.all([a2.done, bDup]); // neither throws
+        const [creator2] = await dbA.query<{ credit_cents: number; creator_credit_debt_cents: number }>(
+          'SELECT credit_cents, creator_credit_debt_cents FROM users WHERE id = $1', [creator]);
+        expect(creator2).toMatchObject({ credit_cents: 0, creator_credit_debt_cents: 0 });
+        const [sub2] = await dbA.query<{ sales_count: number; total_credit_earned_cents: number }>(
+          'SELECT sales_count, total_credit_earned_cents FROM item_submissions WHERE id = $1', [sub.id]);
+        expect(sub2).toMatchObject({ sales_count: 0, total_credit_earned_cents: 0 });
+      } finally {
+        await dbA.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE;`).catch(() => {});
+        await dbA.close();
+        await dbB.close();
+      }
+    },
+  );
 
   it('migration 57 backfills reversed counters losslessly; legacy rows read as units=1', async () => {
     const mdb = await openEmptyTestDb();
