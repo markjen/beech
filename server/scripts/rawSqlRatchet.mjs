@@ -52,6 +52,8 @@
 // returnSnack; readModels.leaderboard 1): 264.
 // Wave 7 (push + live + shore) extracted 38 (push.ts x10, app push/
 // prefs x5, liveBeach x9, shoreSite x12, shareMeta x1, guide x1): 226.
+// Wave 8 (admin remainder + ledger) extracted 47 (adminApp.ts 46 +
+// ledger.ts 1): 179.
 // When extraction PRs lower the count, lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';

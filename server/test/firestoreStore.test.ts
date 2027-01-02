@@ -1954,6 +1954,10 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
     expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'old' })).toBeNull();
     expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'live' }))
       .toEqual({ email: 'a@test', expires_at: String(ctx.now + 1000) });
+    // Duplicate tokenHash throws (PG PK parity), never overwrites.
+    await expect(store.admin.startSession(ctx, { tokenHash: 'live', email: 'other@test', createdAt: ctx.now, expiresAt: ctx.now + 2000 }))
+      .rejects.toBeInstanceOf(StoreError);
+    expect((await store.admin.sessionByTokenHash(ctx, { tokenHash: 'live' }))?.email).toBe('a@test');
     await store.admin.endSession(ctx, { tokenHash: 'live' });
     expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'live' })).toBeNull();
   });
@@ -2010,6 +2014,12 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
     expect(fake.docs.get('beachCodes/W8BCH2')).toEqual({ beachId: 'u1' });
     expect(fake.docs.get('users/u1')?.neighborCode).toBe('W8BCH2');
     expect(fake.docs.has('neighborCodes/W8BCH1')).toBe(false);
+    // Collision with another beach's code throws 23505 (the
+    // handler's retry depends on it) and changes nothing.
+    await expect(store.admin.setBeachCode(ctx, { beachId: 'b1', code: 'W8BCH2', home: false, ownerId: 'u1' }))
+      .rejects.toMatchObject({ code: '23505' });
+    expect(fake.docs.get('beaches/b1')?.code).toBe('W8BCH1');
+    expect(fake.docs.get('beachCodes/W8BCH2')).toEqual({ beachId: 'u1' });
     expect((await store.admin.beachSand(ctx, { beachId: 'b1' }))?.sand).toBeTruthy();
   });
 
@@ -2062,5 +2072,18 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
     expect(audit).toHaveLength(100);
     expect(audit[0].target_id).toBe('a104');
     expect(audit.at(-1)?.target_id).toBe('a005');
+  });
+
+  it('adjustLedger zero-delta: credit fully absorbed by debt writes no ledger row', async () => {
+    const { fake, store } = seededAdmin();
+    // Start 10bb balance / 5bb debt; +5bb pays the debt exactly, so
+    // the ledger delta is 0 and no creditLedger row is appended —
+    // but the balance/debt update and the audit line still land.
+    expect(await store.admin.adjustLedger(ctx, { userId: 'u1', bucks: 5, kind: 'admin_adjustment', reason: 'w8 zero', actor: 'a@test' }))
+      .toEqual({ before: { bucks: 10, debt: 5 }, after: { bucks: 10, debt: 0 } });
+    expect(fake.docs.get('users/u1')).toMatchObject({ creditCents: 100, debtCents: 0 });
+    expect([...fake.docs.keys()].filter((p) => p.includes('creditLedger'))).toEqual([]);
+    const audit = await store.admin.listAudit(ctx);
+    expect(audit.some((a) => a.action === 'user.ledger_adjustment' && a.target_id === 'u1')).toBe(true);
   });
 });

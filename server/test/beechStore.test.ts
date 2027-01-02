@@ -1985,10 +1985,59 @@ describe('BeechStore wave 8 admin remainder + ledger (Postgres)', () => {
     await store.admin.setBeachCode(ctx, { beachId, code: 'W8BCH2', home: true, ownerId: owner });
     expect((await store.admin.beach(ctx, { beachId }))?.code).toBe('W8BCH2');
     expect(await store.admin.unlinkBeach(ctx, { beachId, side: 'left' })).toBe(false);
+    // Code collision throws 23505 (the handler's retry depends on it)
+    // and leaves the current code in place.
+    const neighborId = randomUUID();
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, on_shore, created_at) VALUES ($1, $2, 'W8NBR1', 'Neighbor', false, true, $3)",
+      [neighborId, owner, ctx.now],
+    );
+    await expect(store.admin.setBeachCode(ctx, { beachId, code: 'W8NBR1', home: false, ownerId: owner }))
+      .rejects.toMatchObject({ code: '23505' });
+    expect((await store.admin.beach(ctx, { beachId }))?.code).toBe('W8BCH2');
+    // Unlink true path: both link ends go, a second unlink is false.
+    await db.query(
+      "INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($1, 'left', $2, $3), ($2, 'right', $1, $3)",
+      [beachId, neighborId, ctx.now],
+    );
+    expect(await store.admin.unlinkBeach(ctx, { beachId, side: 'left' })).toBe(true);
+    const links = await db.query<{ n: string }>(
+      'SELECT COUNT(*) AS n FROM neighbors WHERE beach_id IN ($1, $2) OR neighbor_beach_id IN ($1, $2)',
+      [beachId, neighborId],
+    );
+    expect(Number(links[0].n)).toBe(0);
+    expect(await store.admin.unlinkBeach(ctx, { beachId, side: 'left' })).toBe(false);
     expect((await store.admin.beachSand(ctx, { beachId }))?.sand).toBeTruthy();
     const undo = await store.admin.clearBeach(ctx, { beachId, checkpointId: randomUUID(), itemsJson: '{}', objects: 0 });
     expect(undo).toBeTruthy();
     expect((await store.admin.beach(ctx, { beachId }))?.bytes).toBeNull();
+  });
+
+  it('submissionFile returns each upload kind; unknown id is null', async () => {
+    const store = createPgStore(db);
+    const submitter = await seedUser();
+    const subId = randomUUID();
+    await db.query(
+      `INSERT INTO item_submissions (id, submitter_user_id, submitter_beach_code, name, slug, behavior,
+         size_min, size_max, proposed_price_cents, proposed_frequency, asset_format, asset_filename,
+         asset_mime, asset_bytes, asset_size, preview_mime, preview_bytes,
+         replacement_filename, replacement_bytes,
+         terms_accepted, terms_version, terms_accepted_at, created_at, updated_at)
+       VALUES ($1, $2, 'W8SUB1', 'Wave Eight Pot', 'wave8-pot', 'fixed', 1, 1, 100, 'shop',
+         'beech-json', 'pot.json', 'application/json', $3, 8, 'image/png', $4,
+         'pot-v2.json', $5, true, '1', $6, $6, $6)`,
+      [subId, submitter, Buffer.from('original'), Buffer.from('preview!'), Buffer.from('replaced'), ctx.now],
+    );
+    const original = await store.admin.submissionFile(ctx, { id: subId, file: 'original' });
+    expect(original?.filename).toBe('pot.json');
+    expect(Buffer.from(original!.bytes as Uint8Array).toString()).toBe('original');
+    const preview = await store.admin.submissionFile(ctx, { id: subId, file: 'preview' });
+    expect(preview?.filename).toBe('preview.png');
+    expect(Buffer.from(preview!.bytes as Uint8Array).toString()).toBe('preview!');
+    const replacement = await store.admin.submissionFile(ctx, { id: subId, file: 'replacement' });
+    expect(replacement?.filename).toBe('pot-v2.json');
+    expect(Buffer.from(replacement!.bytes as Uint8Array).toString()).toBe('replaced');
+    expect(await store.admin.submissionFile(ctx, { id: randomUUID(), file: 'original' })).toBeNull();
   });
 
   it('adjustLedger/forgiveDebt/ledger with audit; not-found writes nothing', async () => {

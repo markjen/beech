@@ -204,7 +204,11 @@
 //   __name__ desc tiebreak) — Firestore orderBy excludes docs missing
 //   the field, so the migrator and every writer must always write
 //   those stamps (a value, or explicit null), never omit them, or
-//   rows silently vanish from the lists. Stats/redemptions/
+//   rows silently vanish from the lists. systemMessages docs must
+//   also carry legacyId, the numeric PG id listSystemMessages
+//   returns and the handler Number()s — without it the day-string
+//   doc id surfaces as NaN, so the migrator and the fan-out writer
+//   must stamp it. Stats/redemptions/
 //   referrals/bucks/search/detail/unlink/clear/refund/reports and
 //   money.ledger wait (stubs.ts).
 //   users/{userId}.notesSuspendedUntil (epoch ms | null) is the note
@@ -2804,30 +2808,33 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       startSession: async (_ctx: CommandContext, { tokenHash, email, createdAt, expiresAt }: { tokenHash: string; email: string; createdAt: number; expiresAt: number }) => {
         const ref = db.collection('adminSessions').doc(tokenHash);
         const line = { email, createdAt, expiresAt, expireAt: new Date(expiresAt) };
-        if (ambientTx) {
-          // Ambient composition prunes one bounded batch, but the prune
-          // query joins the ambient tx, so it must read before the
-          // session set (Firestore reads-before-writes). A prior expired
-          // doc under this same tokenHash is overwritten by the set, not
-          // pruned — unless the new session is itself already expired,
-          // matching PG's insert-then-DELETE.
-          const snap = await ambientTx.get(db.collection('adminSessions').where('expiresAt', '<', createdAt).limit(499));
-          ambientTx.set(ref, line);
-          for (const doc of snap.docs) {
-            if (doc.id !== tokenHash || expiresAt < createdAt) ambientTx.delete(doc.ref);
-          }
-          return;
-        }
-        await ref.set(line);
-        // Prune expired (PG: one DELETE; here batched <=499/tx, TTL
-        // backstop).
-        for (;;) {
+        // Reads all precede writes (Firestore tx rule), so this
+        // composes under an ambient transaction: the duplicate check
+        // and the expired-prune batch are read before the session
+        // set, never after it. PG's PK insert throws on a duplicate
+        // token hash; never silently overwrite an existing session
+        // (accounts.startSession guards the same way). Prune expired
+        // as PG's DELETE does, batched (first batch <=498 deletes
+        // beside the set, then <=499/tx; TTL backstop); ambient
+        // composition prunes one bounded batch. A session already
+        // expired at createdAt is pruned by PG's insert-then-delete,
+        // so it is not written here either.
+        let limit = 498;
+        for (let first = true; ; first = false) {
           const batch = await runTx('admin.startSession', async (tx) => {
-            const snap = await tx.get(db.collection('adminSessions').where('expiresAt', '<', createdAt).limit(499));
+            if (first) {
+              const existing = await tx.get(ref);
+              if (existing.exists) {
+                throw new StoreError('conflict', 'admin.startSession token hash already exists');
+              }
+            }
+            const snap = await tx.get(db.collection('adminSessions').where('expiresAt', '<', createdAt).limit(limit));
+            if (first && expiresAt >= createdAt) tx.set(ref, line);
             for (const doc of snap.docs) tx.delete(doc.ref);
             return snap.docs.length;
           });
-          if (batch < 499) break;
+          if (batch < limit || ambientTx) break;
+          limit = 499;
         }
       },
       endSession: async (_ctx: CommandContext, { tokenHash }: { tokenHash: string }) => {
@@ -2837,6 +2844,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         else await ref.delete();
       },
       listGiftCards: async () => {
+        // Shape obligation (header): issuedAt on every giftCards
+        // doc (issuer stamps it; migrator must too), or orderBy
+        // silently excludes the card from this list.
         const snap = await queryGet(db.collection('giftCards').orderBy('issuedAt', 'desc').limit(100));
         const cards = snap.docs.map((d) => ({ id: d.id, data: d.data() as Doc }));
         const redeemers = [...new Set(cards.map((c) => c.data.redeemedBy as string | null).filter((v): v is string => Boolean(v) && validId(v as string)))];
@@ -3099,6 +3109,11 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         });
       },
       listSystemMessages: async () => {
+        // Shape obligation (header): every doc must carry createdAt
+        // (orderBy excludes docs missing it) and legacyId, the
+        // numeric PG id — without legacyId the id below falls back
+        // to the day-string doc id, which the handler Number()s to
+        // NaN. The migrator and the fan-out writer must stamp both.
         const snap = await queryGet(db.collection('systemMessages').orderBy('createdAt', 'desc').limit(30));
         return snap.docs.map((d) => {
           const v = d.data() as Doc;

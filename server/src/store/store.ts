@@ -1608,8 +1608,11 @@ export interface AdminQueries {
       Firestore adminSessions/{tokenHash} point read. */
   sessionByTokenHash(ctx: CommandContext, a: { tokenHash: string }): Promise<{ email: string; expires_at: string } | null>;
   /** Start a console session and prune expired ones, as today (two
-      statements, not one tx). Write-set bound: 1 session + expired
-      prune (Firestore: batched <=499/tx; TTL is the backstop). */
+      statements, not one tx). A duplicate tokenHash throws (PG PK
+      insert; Firestore conflict guard, never a silent overwrite).
+      Write-set bound: 1 session + expired prune (Firestore:
+      batched <=499/tx, reads before writes so it composes under
+      an ambient tx; TTL is the backstop). */
   startSession(ctx: CommandContext, a: { tokenHash: string; email: string; createdAt: number; expiresAt: number }): Promise<void>;
   /** End a console session (logout). Write-set bound: <=1 delete. */
   endSession(ctx: CommandContext, a: { tokenHash: string }): Promise<void>;
@@ -1622,7 +1625,9 @@ export interface AdminQueries {
       the whole collections per console load (stubs.ts). */
   stats(ctx: CommandContext): Promise<AdminStats>;
   /** Newest 100 gift cards with redeemer name. 0 writes; Firestore
-      giftCards orderBy(issuedAt desc) + redeemer batch-read. */
+      giftCards orderBy(issuedAt desc) + redeemer batch-read —
+      issuer/migrator must stamp issuedAt or the card vanishes
+      from the list (orderBy excludes docs missing the field). */
   listGiftCards(ctx: CommandContext): Promise<AdminGiftCardRow[]>;
   /** Disable an active gift card; false = no active card with that
       id. Write-set bound: <=1 card. */
@@ -1722,10 +1727,15 @@ export interface AdminQueries {
   resolveReport(ctx: CommandContext, a: { reportId: number; action: 'hide' | 'dismiss'; actor: string; now: number; auditNow: number }): Promise<{ noteId: string } | null>;
   /** Latest 30 system messages. 0 writes; Firestore systemMessages
       orderBy(createdAt desc) — the fan-out write stays saga-
-      blocked (plan §5.4), this is only the list. */
+      blocked (plan §5.4), this is only the list. Migrator/fan-out
+      writer must stamp createdAt (orderBy excludes docs missing
+      it) and legacyId, the numeric PG id the handler Number()s;
+      without legacyId the day-string doc id surfaces as NaN. */
   listSystemMessages(ctx: CommandContext): Promise<{ id: string; day: string; text: string; created_by: string; created_at: string }[]>;
   /** Latest 100 admin audit lines. 0 writes; Firestore adminAudit
-      orderBy(createdAt desc) (logId breaks ties, as PG id desc). */
+      orderBy(createdAt desc, __name__ desc) so the limit cut
+      breaks ties as PG id desc does; every audit writer/migrator
+      must stamp createdAt or the line vanishes from the list. */
   listAudit(ctx: CommandContext): Promise<{ actor: string; action: string; target_type: string; target_id: string; detail: unknown; created_at: string }[]>;
   /** User lookup for the console: substring match on name/email, plus
       exact beach code (6 chars) and exact user id when the query has
