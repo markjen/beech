@@ -33,6 +33,15 @@ const FIELD_OVERRIDES: Record<string, string> = {
   creator_credit_debt_cents: 'debtCents',
 };
 
+/** per-table overrides where plain camelCase is not the runtime field */
+const FIELD_OVERRIDES_BY_TABLE: Record<string, Record<string, string>> = {
+  // runtime checkpoint docs carry fromBeachId (firestoreGameplay.ts)
+  checkpoints: { from_beach: 'fromBeachId' },
+  // runtime snack docs carry inventoryLotId (firestorePets.ts);
+  // trade_ins.inventory_id stays inventoryId
+  beach_snacks: { inventory_id: 'inventoryLotId' },
+};
+
 /**
  * Snake_case aliases the runtime still reads (NodeRow projection on the
  * beach doc, users.created_at for isNewAccount). Written beside the
@@ -107,7 +116,7 @@ export function rowToDocs(
 
   for (const col of Object.keys(row)) {
     const raw = row[col];
-    const field = FIELD_OVERRIDES[col] ?? camel(col);
+    const field = FIELD_OVERRIDES_BY_TABLE[mapper.table]?.[col] ?? FIELD_OVERRIDES[col] ?? camel(col);
     if (blobs.has(col)) {
       if (raw === null || raw === undefined) {
         data[field] = null;

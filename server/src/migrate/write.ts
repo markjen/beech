@@ -78,7 +78,8 @@ const isMetaPath = (p: string) => p.startsWith('_migration/') || p.startsWith('_
  * excludes these collections from its count reconciliation.
  */
 export const isApplierPath = (p: string): boolean =>
-  p === 'shadowMeta/stream' || p.startsWith('shadowReceipts/') || p === 'meta/steamOrderSeq';
+  p === 'shadowMeta/stream' || p.startsWith('shadowReceipts/')
+  || p === 'meta/steamOrderSeq' || p === 'meta/systemMessageSeq';
 
 async function claimRun(
   target: MigrationTarget,
@@ -364,6 +365,10 @@ async function copyFrom(
     // Derived-pass doc (seeded below): planned here so collision
     // detection and the sweep see it as this run's own doc.
     claimPath('meta/steamOrderSeq', 'steam_orders derived');
+    collections['meta'] = (collections['meta'] ?? 0) + 1;
+  }
+  if (selectedNames.has('system_messages')) {
+    claimPath('meta/systemMessageSeq', 'system_messages derived');
     collections['meta'] = (collections['meta'] ?? 0) + 1;
   }
   if (collisions.length > 0) {
@@ -710,6 +715,18 @@ async function derivedPass(
       'migrate.derived',
     );
     await add('meta/steamOrderSeq', { next: Number(rows[0].max_id) + 1 });
+  }
+
+  if (selected.has('system_messages')) {
+    // firestoreSagas.ts: system-message legacy ids mint from the
+    // meta/systemMessageSeq counter in the acceptance tx (PG
+    // bigserial); seed next past the largest migrated id.
+    const rows: { max_id: number }[] = await db.query(
+      'SELECT coalesce(max(id), 0)::bigint AS max_id FROM system_messages',
+      [],
+      'migrate.derived',
+    );
+    await add('meta/systemMessageSeq', { next: Number(rows[0].max_id) + 1 });
   }
 
   await flushMerges();

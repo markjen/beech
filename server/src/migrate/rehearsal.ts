@@ -61,6 +61,27 @@ export const COMPOSITE_INDEXES: CompositeIndex[] = [
   idx('referrals', 'collection', 'inviterId, createdAt', 'referral list'),
   idx('tradeIns', 'collection', 'userId, createdAt desc', 'trade-in history (Stage 1 proof)'),
   idx('creatorRoyalties', 'collection', 'creatorUserId, createdAt desc', 'royalty history (Stage 1 proof)'),
+  // Saga sweeps (firestoreSagas.ts): collection-group equality by
+  // reference field, paged by document id.
+  idx('favorites', 'collection-group', 'beachId, __name__', 'beach deletion favorite sweep'),
+  idx('starFirst', 'collection-group', 'beachId, __name__', 'beach deletion starFirst sweep'),
+  idx('blocks', 'collection-group', 'blockedId, __name__', 'account deletion/merge block sweep'),
+  idx('inbox', 'collection-group', 'beachId, __name__', 'beach deletion inbox cascade'),
+  idx('inbox', 'collection-group', 'actorId, __name__', 'account deletion/merge actor scrub'),
+  idx('inbox', 'collection-group', 'noteId, __name__', 'note deletion inbox scrub'),
+  idx('votes', 'collection-group', 'userId, __name__', 'account deletion/merge vote sweep'),
+  idx('comments', 'collection-group', 'userId, __name__', 'account deletion comment sweep'),
+  idx('ratings', 'collection-group', 'raterId, __name__', 'account deletion/merge rating sweep'),
+  idx('checkpoints', 'collection-group', 'fromBeachId, __name__', 'beach deletion/merge checkpoint scrub'),
+  idx('checkpoints', 'collection-group', 'originBeachId, __name__', 'beach deletion/merge checkpoint scrub'),
+  idx('copies', 'collection-group', 'copier, __name__', 'account deletion/merge copy sweep'),
+  idx('neighbors', 'collection-group', 'neighborBeachId, __name__', 'beach deletion/merge neighbor sweep'),
+  idx('lines', 'collection-group', 'beachId, __name__', 'beach deletion merch-line scrub'),
+  idx('snack', 'collection-group', 'userId, __name__', 'account deletion/merge snack sweep'),
+  idx('pier', 'collection-group', 'ownerId, __name__', 'account deletion/merge pier sweep'),
+  idx('sections', 'collection-group', 'ownerId, __name__', 'account deletion/merge section sweep'),
+  idx('pet', 'collection-group', 'lastFedBy, __name__', 'account deletion/merge pet scrub'),
+  idx('petFeedLog', 'collection-group', 'feederId, __name__', 'account deletion/merge feed-log scrub'),
 ];
 
 /** TTL policies: collection group + the Timestamp field Firestore
@@ -90,7 +111,7 @@ export const SINGLE_FIELD_INDEX_NOTES: string[] = [
   'neighborRequests(toBeach)', 'events(createdAt)',
   'CG private(claimId)', 'comments(userId)', 'comments(commentId)',
   'giftCards(issuedAt desc)', 'promoCodes(createdAt desc)',
-  'systemMessages(createdAt desc)', 'adminAudit(createdAt desc)',
+  'systemMessages(createdAt desc)', 'systemMessages(legacyId desc)', 'adminAudit(createdAt desc)',
 ];
 
 export const REHEARSAL_PROJECT = 'beech-staging';

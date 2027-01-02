@@ -214,18 +214,27 @@ The single list of what's left to do, for the owner and for agents.
   `store/pgDelete.ts`) extracted the last 4 saga sites and the
   migrations runner is now explicitly ratchet-excluded as offline
   schema tooling: **ratchet 0**. Firestore saga steps (merge +
-  delete + fan-out) remain tracked gaps in stubs.ts.
+  delete + fan-out) landed in the saga wave below.
 - [x] **Firestore gaps wave: leaderboard/votes/link/allowance**
   (2027-01-02): inventory in [FIRESTORE_GAPS.md](FIRESTORE_GAPS.md) —
   53 Firestore gaps grouped by blocker; closed 8 bounded ones
   (leaderboard velocity writers + `expireRisingStars` expiry job,
   vote counter trio, link/unlink neighbor denorms, allowance lots;
   migrator derived pass + verifier cover the new counters).
-  Remaining 45: saga mechanism (6), inventory-lot grant shape (17),
-  GCS blob shape (10), search/counters/admin reads (12).
-  Caveat: expiry caller wiring pending with shadow/cutover jobs —
-  `expireRisingStars` has no tick caller yet, so recentStars does
-  not self-maintain until that lands.
+  Remaining 45 at the time: saga mechanism (6), inventory-lot
+  grant shape (17), GCS blob shape (10), search/counters/admin
+  reads (12). Caveat: expiry caller wiring pending with
+  shadow/cutover jobs — `expireRisingStars` has no tick caller
+  yet, so recentStars does not self-maintain until that lands.
+- [x] **Firestore saga wave: merge/delete/system fan-out**
+  (2027-01-02): `store/firestoreSagas.ts` implements the 6 saga
+  commands (plan §5.1/§5.4) — freeze/tombstone first, idempotent
+  ≤499-write steps with guard replans, deterministic ids,
+  privacy hide immediate, fake-Firestore contract tests.
+  Remaining 39: inventory-lot grant shape (17), GCS blob shape
+  (10), search/counters/admin reads (12). Caveats: merge ambient
+  composition throws retryable; shadow participation for saga
+  writers still pending with shadow enablement.
 - [ ] **Shadow stream enablement** (mechanism + bounded writer
   participation landed dark, migration 62, `server/src/store/shadow.ts`):
   `SHADOW_STREAM` defaults off; gift/trade-in/credit-shop buy/star/

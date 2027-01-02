@@ -16,7 +16,8 @@
 // merch queue (claim/complete/fail + tick sweep) and admin audit/note
 // suspension — implemented; wave 6 gameplay adds the pets aggregate
 // (firestorePets.ts); gaps wave closes leaderboard velocity writers +
-// expiry, vote counter, link/unlink denorms, allowance (stubs.ts)
+// expiry, vote counter, link/unlink denorms, allowance (stubs.ts);
+// saga wave adds merge/delete/system fan-out (firestoreSagas.ts)
 // against real Firestore document shapes from plan §4, everything else a
 // tracked NotImplemented. No call sites use this yet; it exists to prove
 // feasibility (parity, worst-case fan-out, contention, latency) on the
@@ -53,12 +54,14 @@
 // - users/{userId}: { creditCents, debtCents } — the money mutex doc.
 // - users/{userId}/creditLedger/{createdAtMs padded}_{hash}: append log,
 //   ID-ordered scans chronological (plan §4.1).
-// - users/{userId}/favorites/{beachId}: { createdAt }; starFirst/{beachId}:
-//   { at, active, velocityCounted } (active=false after unstar; at never
+// - users/{userId}/favorites/{beachId}: { createdAt, userId, beachId };
+//   starFirst/{beachId}: { at, active, velocityCounted, userId, beachId }
+//   (active=false after unstar; at never
 //   moves, plan §4.6; velocityCounted = this star's contribution is in
 //   the beach recentStars/velocity counters — expiry job key).
 //   beaches/{beachId}.stars is the tx-maintained counter (§4.4).
-// - items/{itemId}/votes/{userId}: deterministic vote doc (Appendix A);
+// - items/{itemId}/votes/{userId}: deterministic vote doc (Appendix A)
+//   carrying { createdAt, userId, itemId } for saga sweeps;
 //   items/{itemId}.voteCount tx-maintained by toggleVote (§4.4).
 // - items/{itemId}/comments/{pad15(createdAt)}_{commentId}: { commentId,
 //   userId, body, createdAt } (registry docPath; wave 4 catalog). List is
@@ -293,6 +296,7 @@ import { firestorePets } from './firestorePets.js';
 import { firestoreGameplay } from './firestoreGameplay.js';
 import { firestoreFinal } from './firestoreFinal.js';
 import { firestorePush } from './firestorePush.js';
+import { firestoreSagas } from './firestoreSagas.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
 import { SECTION_ROWS } from '../sections.js';
@@ -877,6 +881,10 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
   };
 
   const gameplay = firestoreGameplay(db, { runTx, get, queryGet, userRef, beachRef, validId, sha256, ambientTx });
+  const sagas = firestoreSagas(db, {
+    ambientTx, runTx, get, queryGet, userRef, beachRef, validId, sha256,
+    starCounterPatch,
+  });
   const final = firestoreFinal(db, {
     runTx, get, queryGet, userRef, beachRef, validId, sha256, beachRow,
     planInboxWrite, blockedSet, inboxCol, ownerBeachesTx, lotsOf, pierCountsOf,
@@ -886,6 +894,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
   const store: BeechStore = {
     accounts: {
       ...stubArea('accounts', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...sagas.accounts,
       // Identity sentinel + user doc in one read-only snapshot, matching
       // PG's JOIN: a dangling identity (user deleted) reads as null.
       findByIdentity: async (_ctx, { provider, sub }) => {
@@ -901,6 +910,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           : await db.runTransaction((tx) => readBoth((ref) => tx.get(ref)), { readOnly: true });
         if (!doc || !doc.exists) return null;
         const d = doc.data() as Doc;
+        // Deletion tombstone fails closed (§5.4); a merge-frozen
+        // survivor still resolves (identity alias at freeze).
+        if (d.deletionState) return null;
         return { id: doc.id, name: String(d.name ?? ''), nameChosen: Boolean(d.nameChosen) };
       },
       // Atomic attempt: identity + neighbor-code + beach-code sentinels
@@ -926,7 +938,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             provider: a.provider, sub: a.sub, userId: a.id, createdAt: ctx.now,
             appleRefreshToken: null, appleClientId: null,
           });
-          tx.set(neighborRef, { userId: a.id });
+          tx.set(neighborRef, { userId: a.id, owner: a.id });
           return { status: 'created' as const, profile: { id: a.id, name: a.name, nameChosen: false } };
         });
       },
@@ -941,7 +953,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         const beachRef = db.collection('beaches').doc(userId);
         await runTx('accounts.ensureHomeBeach', async (tx) => {
           const [beach, user] = await tx.getAll(beachRef, userRef(userId));
-          if (!user.exists) return;
+          if (!user.exists || (user.data() as Doc).deletionState) return;
           const u = user.data() as Doc;
           const code = String((beach.exists ? (beach.data() as Doc).code : u.neighborCode) ?? '');
           if (!validId(code)) return;
@@ -956,7 +968,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
               rating_count: 0, rating_avg: null, home: true,
             });
           }
-          if (!sentinel.exists) tx.set(sentinelRef, { beachId: userId });
+          if (!sentinel.exists) tx.set(sentinelRef, { beachId: userId, owner: userId });
         });
       },
       refreshProviderName: async (_ctx, { userId, name }) => {
@@ -998,6 +1010,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           : await db.runTransaction((tx) => readBoth((ref) => tx.get(ref)), { readOnly: true });
         if (!found || !found.user.exists) return null;
         const u = found.user.data() as Doc;
+        if (u.deletionState) return null;
         if (Number(found.s.sessionGeneration ?? 0) !== Number(u.sessionGeneration ?? 0)) return null;
         return { id: found.user.id, name: String(u.name ?? ''), expiresAt: Number(found.s.expiresAt) };
       },
@@ -1010,6 +1023,9 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         await runTx('accounts.startSession', async (tx) => {
           const [user, existing] = await tx.getAll(userRef(userId), sessionRef);
           if (!user.exists) throw new StoreError('not-found', 'accounts.startSession user does not exist');
+          if ((user.data() as Doc).deletionState) {
+            throw new StoreError('conflict', 'accounts.startSession account deletion is in progress');
+          }
           // PG's PK insert throws on a duplicate token hash; never
           // silently reassign an existing session to another user.
           if (existing.exists) throw new StoreError('conflict', 'accounts.startSession token hash already exists');
@@ -1238,6 +1254,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       ...stubArea('beaches', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       ...gameplay.beaches,
       ...final.beaches,
+      ...sagas.beaches,
       // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads
       // in ONE read-only transaction (or the ambient tx), so a rename/
       // re-code between the reads cannot pair a stale sentinel with a
@@ -1258,6 +1275,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           ? await readBoth(get)
           : await db.runTransaction((tx) => readBoth((ref) => tx.get(ref)), { readOnly: true });
         if (!doc || !doc.exists) return null;
+        if ((doc.data() as Doc).deletionState) return null;
         return beachRow(doc.id, doc.data() as Record<string, unknown>, code);
       },
       // Point read of beaches/{beachId}; same projection as byCode.
@@ -1266,7 +1284,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
       byId: async (_ctx, { beachId }) => {
         if (!beachId || beachId.includes('/')) return null;
         const doc = await get(db.collection('beaches').doc(beachId));
-        if (!doc.exists) return null;
+        if (!doc.exists || (doc.data() as Doc).deletionState) return null;
         return beachRow(doc.id, doc.data() as Record<string, unknown>);
       },
       // Star: favorite + starFirst + beach stars counter + folded owner
@@ -1293,11 +1311,11 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           const counter = !fav.exists && beach.exists
             ? starCounterPatch(beach.data() as Doc, userId, at, ctx.now, 1)
             : null;
-          if (!fav.exists) tx.set(favRef, { createdAt: ctx.now });
+          if (!fav.exists) tx.set(favRef, { createdAt: ctx.now, userId, beachId });
           if (!first.exists) {
-            tx.set(firstRef, { at: ctx.now, active: true, velocityCounted: counter?.counted ?? false });
+            tx.set(firstRef, { at: ctx.now, active: true, velocityCounted: counter?.counted ?? false, userId, beachId });
           } else if ((first.data() as Doc).active === false || !fav.exists) {
-            tx.update(firstRef, { active: true, velocityCounted: counter?.counted ?? false });
+            tx.update(firstRef, { active: true, velocityCounted: counter?.counted ?? false, userId, beachId });
           }
           if (counter) tx.update(beachRef, counter.patch);
           if (!first.exists && owner.exists && !blocked.has(userId)) {
@@ -2571,7 +2589,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
           // Sampled after the serializing read-set (pushState), as PG
           // sampled clock() after the push lock: listBlocks orders by
           // createdAt, so it reflects lock acquisition, not call time.
-          tx.set(ref, { createdAt: ctx.nowAfterLock?.() ?? ctx.now });
+          tx.set(ref, { createdAt: ctx.nowAfterLock?.() ?? ctx.now, blockerId: userId, blockedId });
           if (userDoc.exists && unreadSnap.docs.length) {
             const unread = Number((userDoc.data() as Doc).unreadInboxCount ?? 0) - unreadSnap.docs.length;
             tx.update(userRef(userId), { unreadInboxCount: unread });
@@ -2921,7 +2939,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
             tx.set(itemRef, { ...((item.data() as Doc | undefined) ?? {}), voteCount: count - 1 });
             return false;
           }
-          tx.set(voteRef, { createdAt: ctx.now });
+          tx.set(voteRef, { createdAt: ctx.now, userId, itemId });
           tx.set(itemRef, { ...((item.data() as Doc | undefined) ?? {}), voteCount: count + 1 });
           return true;
         });
@@ -3067,6 +3085,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     } as unknown as BeechStore['readModels'],
     admin: {
       ...stubArea('admin', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
+      ...sagas.admin,
       // Append log. Non-ambient there is no tx (a plain set); ambient
       // callback re-runs are safe because uncommitted writes are
       // discarded, so only the final attempt's line lands.

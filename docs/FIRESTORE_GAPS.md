@@ -3,7 +3,36 @@
 `FIRESTORE_NOT_IMPLEMENTED_COMMANDS` (`server/src/store/stubs.ts`) is the
 machine-checked list; this doc groups it by blocker. Postgres forms are
 all implemented (263 declared / 263 implemented / 0 tracked on PG);
-these 45 commands throw `NotImplementedError` on Firestore only.
+these 39 commands throw `NotImplementedError` on Firestore only.
+
+## Closed in the saga wave
+
+- `accounts.planMerge` / `executeMerge`: preview parity with
+  pgMerge (blocks, over-allowance, notes); freeze tx (job
+  `accountMerges/{linkCodeHash}` + both fences + absorbed session
+  generation + code consumed once + identity alias), then
+  idempotent ≤499-write steps (home-beach re-id with deterministic
+  id, beaches/neighbor retire, inventory fold, atomic money move
+  with deterministic ledger doc, social dedupe, referral re-rank,
+  inbox fold, plain moves, identities, absorbed cleanup, finalize
+  counters). Resume from the frozen job; duplicate answers
+  `merged`. Ambient composition throws retryable (steps re-scan
+  between phases).
+- `accounts.deleteAccount` / `admin.deleteBeach` /
+  `beaches.deleteMine`: tombstone + privacy hide + job
+  (`deletionJobs/{kind}_{target}`) first, then batched
+  subcollection/sentinel/counter cascade drain (neighbor denorms,
+  star/vote/rating counters, SET NULL scrubs, promo lifetime uses
+  preserved, target doc last, orphan sweep from job detail).
+  deleteMine stows the pet exactly once; home/not-found/duplicate
+  and home-flip restore mirror PG. Session/identity/beach reads
+  fail closed on the tombstone fence.
+- `admin.sendSystemMessage`: acceptance exactly-once on
+  (day, requestId) with `meta/systemMessageSeq` legacy ids
+  (migrator-seeded, verifier-checked), deterministic
+  `system_{day}` inbox docs, ≤249 scanned users per batch
+  (2 writes/recipient + cursor ≤499), cursor resume with stored
+  text, `already`/`day-taken` write nothing.
 
 ## Closed in the gaps wave
 
@@ -21,15 +50,7 @@ these 45 commands throw `NotImplementedError` on Firestore only.
   remainder in ≤499 batches (ambient over-cap throws retryable).
 - `beaches.allowance`: live extra-beach inventory lots, capped.
 
-## Remaining 45, by blocker
-
-### Saga mechanism (6) — §5 multi-transaction steps on Firestore
-
-`accounts.planMerge`, `accounts.executeMerge`, `accounts.deleteAccount`,
-`admin.deleteBeach`, `admin.sendSystemMessage`, `beaches.deleteMine`.
-PG forms landed atomic/tombstoned; Firestore needs the batched
-subcollection/sentinel sweep with resumable cursor and `in-progress`
-outcomes PG never returns.
+## Remaining 39, by blocker
 
 ### Inventory-lot grant shape (17) — gift/trade/buy writers land together
 
