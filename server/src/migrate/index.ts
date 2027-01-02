@@ -10,10 +10,17 @@ export {
   type CatalogTable,
 } from './catalog.js';
 export {
+  parseMigrateCliArgs,
+  MIGRATE_CLI_USAGE,
+  type MigrateCliArgs,
+} from './cliArgs.js';
+export {
   MAPPERS,
   MAPPER_BY_TABLE,
   SENTINEL_COLLECTIONS,
+  blobBytes,
   canonicalDoc,
+  canonicalValue,
   docHash,
   type PlannedSentinel,
   type Row,

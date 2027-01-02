@@ -20,7 +20,13 @@ This skeleton implements the read-only half of the repeatable migrator:
   per-account/component (credit, debt, individual ledger entries,
   references) — never ledger-sum, which is false after merge/debt. Promo
   lifetime counter and surviving use rows are separate facts. Sentinels
-  are compared by actual owner, not count.
+  are compared by actual owner, not count. **Coverage is partial, not
+  complete §8.3**: only 5 of the 15 Appendix B sentinel collections are
+  checked (`neighborCodes`, `beachCodes`, `giftCardHashes`,
+  `promoUseClaims`, `royaltyStorePurchases`); the other 10, per-collection
+  counts/hash rollups vs the target, FK orphan scans, blob
+  count/bytes/sha256 + generations, and the report artifact are not
+  implemented yet. A green verifier report is not a §8.3 pass.
 
 CLI: `scripts/migrate-to-firestore.mjs --dry-run` (the only mode; the
 write path does not exist yet and the CLI refuses anything else).
@@ -46,5 +52,6 @@ immutable blob versions (plan §9).
 ## Not in this skeleton
 
 Firestore writes (BulkWriter), GCS blob upload, index/TTL application,
-streaming reads, the rehearsal loop, and cutover. Those land only after
-the Stage 1/2 evidence gates (plan §12).
+streaming reads, the rehearsal loop, cutover, and the remaining §8.3
+verifier coverage listed above. Those land only after the Stage 1/2
+evidence gates (plan §12).

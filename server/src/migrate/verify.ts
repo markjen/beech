@@ -16,6 +16,16 @@
 //   surviving rows would reopen an exhausted promo.
 // - Sentinels are compared by actual owner, not count: counts can match
 //   with two owners swapped.
+//
+// COVERAGE IS PARTIAL — this is not the complete plan §8.3 verifier.
+// Covered: per-account credit/debt/ledger entries/references, promo
+// lifetime counter vs surviving uses, and 5 of the 15 Appendix B sentinel
+// collections (neighborCodes, beachCodes, giftCardHashes, promoUseClaims,
+// royaltyStorePurchases). NOT yet covered: the other 10 sentinel
+// collections, per-collection doc counts and canonical hash rollups
+// against the target, FK-turned-reference orphan scans, blob
+// count/bytes/sha256 (incl. object generations), and the redacted report
+// artifact. Do not treat a green report here as §8.3-complete.
 import type { Db } from '../db.js';
 
 export type TargetDocs = Map<string, Record<string, unknown>>;

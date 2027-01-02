@@ -52,8 +52,14 @@ export interface DryRunOptions {
   runId: string;
   fencingToken: string;
   sourceSnapshot?: string;
+  /**
+   * Must equal the connection's current_schema when given: table reads are
+   * unqualified (search_path selects the schema), so a different value here
+   * would plan against one schema's catalog and read another's rows.
+   * Mismatch throws instead of silently mixing schemas.
+   */
   schema?: string;
-  /** restrict to these tables (partial runs may never sweep; see fencing) */
+  /** restrict to these live tables (partial runs may never sweep; see fencing) */
   tables?: string[];
 }
 
@@ -62,6 +68,17 @@ function topCollection(path: string): string {
 }
 
 export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifest> {
+  if (opts.schema !== undefined) {
+    const current = (
+      await db.query<{ s: string }>('SELECT current_schema() AS s', [], 'migrate.dryRun')
+    )[0].s;
+    if (opts.schema !== current) {
+      throw new Error(
+        `schema mismatch: opts.schema '${opts.schema}' != connection current_schema '${current}'; ` +
+          'table reads are unqualified, so set search_path to the intended schema instead',
+      );
+    }
+  }
   const catalog = await readCatalog(db, opts.schema);
   assertExpectedCatalog(catalog);
 
@@ -70,7 +87,34 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
   if (unmapped.length > 0) {
     throw new Error(`live tables with no mapper (Appendix A incomplete): ${unmapped.join(', ')}`);
   }
+  if (opts.tables !== undefined) {
+    // A typo'd --tables must fail, not silently plan a smaller (or empty)
+    // run that looks successful.
+    if (opts.tables.length === 0) throw new Error('tables filter is empty; omit it for a full run');
+    const liveNames = new Set(live.map((t) => t.name));
+    const unknown = [...new Set(opts.tables.filter((t) => !liveNames.has(t)))];
+    if (unknown.length > 0) {
+      throw new Error(
+        `unknown table(s) in tables filter: ${unknown.join(', ')} ` +
+          `(not live tables in the catalog; flagged tables are never migrated)`,
+      );
+    }
+  }
   const selected = opts.tables ? live.filter((t) => opts.tables!.includes(t.name)) : live;
+
+  // Collision detection across the whole plan: two rows planning the same
+  // doc path would silently overwrite each other in the target, and two
+  // owners claiming one sentinel path breaks the uniqueness the sentinel
+  // exists to enforce. Either is a mapper/source bug — fail the dry-run
+  // listing every collision instead of emitting an inaccurate manifest.
+  const plannedPaths = new Map<string, string>(); // path -> first origin
+  const sentinelOwners = new Map<string, string>(); // path -> owner
+  const collisions: string[] = [];
+  const claimPath = (path: string, origin: string) => {
+    const first = plannedPaths.get(path);
+    if (first !== undefined) collisions.push(`${path}: planned by both ${first} and ${origin}`);
+    else plannedPaths.set(path, origin);
+  };
 
   const tables: TablePlan[] = [];
   const collections: Record<string, number> = {};
@@ -87,13 +131,23 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
       'migrate.dryRun',
     );
     const hashes: string[] = [];
-    let sentinels = 0;
+    const docPaths = new Set<string>();
+    const sentinelPaths = new Set<string>();
     for (const row of rows) {
       const path = mapper.docPath(row);
+      claimPath(path, table.name);
+      docPaths.add(path);
       collections[topCollection(path)] = (collections[topCollection(path)] ?? 0) + 1;
       hashes.push(`${path}:${docHash(mapper, row)}`);
       for (const s of mapper.sentinels?.(row) ?? []) {
-        sentinels++;
+        claimPath(s.path, `${table.name} sentinel`);
+        const owner = sentinelOwners.get(s.path);
+        if (owner !== undefined && owner !== s.owner) {
+          collisions.push(`${s.path}: conflicting sentinel owners ${owner} and ${s.owner}`);
+        } else {
+          sentinelOwners.set(s.path, s.owner);
+        }
+        sentinelPaths.add(s.path);
         collections[topCollection(s.path)] = (collections[topCollection(s.path)] ?? 0) + 1;
         hashes.push(`${s.path}:sentinel:${s.owner}`);
       }
@@ -103,10 +157,18 @@ export async function dryRun(db: Db, opts: DryRunOptions): Promise<DryRunManifes
       table: table.name,
       target: mapper.target,
       rows: rows.length,
-      plannedDocs: rows.length,
-      plannedSentinels: sentinels,
+      // Unique planned paths, not row count: with collisions rejected
+      // below these are equal, and the manifest never overstates the plan.
+      plannedDocs: docPaths.size,
+      plannedSentinels: sentinelPaths.size,
       hashRollup: sha256(hashes.join('\n')),
     });
+  }
+  if (collisions.length > 0) {
+    throw new Error(
+      `planned doc path collisions (${collisions.length}); refusing to emit manifest:\n  ` +
+        collisions.join('\n  '),
+    );
   }
 
   const sortedCollections = Object.fromEntries(

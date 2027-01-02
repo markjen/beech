@@ -12,10 +12,14 @@ import type { Db } from '../src/db.js';
 import {
   EXPECTED_CATALOG,
   MAPPERS,
+  MAPPER_BY_TABLE,
   SENTINEL_COLLECTIONS,
   assertExpectedCatalog,
   assertSweepAllowed,
+  canonicalDoc,
+  docHash,
   dryRun,
+  parseMigrateCliArgs,
   readCatalog,
   verifyMoneyAndSentinels,
   type TargetDocs,
@@ -88,6 +92,8 @@ describe('dry-run manifest', () => {
     expect(a.collections.neighborCodes).toBe(a.tables.find((t) => t.table === 'users')!.rows);
     const ledger = a.tables.find((t) => t.table === 'credit_ledger')!;
     expect(ledger.plannedDocs).toBe(ledger.rows);
+    // plannedDocs is unique planned paths; no collisions -> equals rows.
+    expect(a.tables.every((t) => t.plannedDocs === t.rows)).toBe(true);
     expect(ledger.hashRollup).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -120,6 +126,132 @@ describe('dry-run manifest', () => {
     expect(() =>
       assertSweepAllowed({ manifest: partial, presentedToken: 'tok-partial', liveTableCount: 59 }),
     ).toThrow(/partial/);
+  });
+});
+
+describe('dry-run guards: collisions, schema, table filter', () => {
+  it('duplicate planned doc paths throw, listing the collision', async () => {
+    const user = await seedUser('Collision');
+    const beachId = randomUUID();
+    const code = beachId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [beachId, user.id, code, '', NOW],
+    );
+    try {
+      // pet_feed_log doc id is beach+fed_at+feeder: two rows, one path.
+      for (let i = 0; i < 2; i++) {
+        await db.query(
+          'INSERT INTO pet_feed_log (beach_id, feeder_id, feeder_name, fed_at) VALUES ($1, $2, $3, $4)',
+          [beachId, user.id, 'Collision', NOW],
+        );
+      }
+      await expect(
+        dryRun(db, { runId: 'run-collide', fencingToken: 'tok', tables: ['pet_feed_log'] }),
+      ).rejects.toThrow(/collisions[\s\S]*petFeedLog/);
+    } finally {
+      await db.query('DELETE FROM pet_feed_log WHERE beach_id = $1', [beachId]);
+      await db.query('DELETE FROM beach WHERE id = $1', [beachId]);
+      await db.query('DELETE FROM users WHERE id = $1', [user.id]);
+    }
+  });
+
+  it('conflicting sentinel owners throw, listing the sentinel', async () => {
+    const user = await seedUser('Sentinel Collision');
+    const beachId = randomUUID();
+    const code = beachId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase();
+    await db.query(
+      'INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [beachId, user.id, code, '', NOW],
+    );
+    try {
+      // Two auto checkpoints claiming the same origin slot, different owners.
+      for (let i = 0; i < 2; i++) {
+        await db.query(
+          `INSERT INTO checkpoints (id, owner_id, name, kind, source, origin_beach_id, nx, ny, sand, bytes, objects, created_at)
+           VALUES ($1, $2, 'auto', 'auto', 'beach', $3, 1, 1, $4, 1, 0, $5)`,
+          [randomUUID(), user.id, beachId, new Uint8Array([1]), NOW],
+        );
+      }
+      await expect(
+        dryRun(db, { runId: 'run-sentinel', fencingToken: 'tok', tables: ['checkpoints'] }),
+      ).rejects.toThrow(/conflicting sentinel owners[\s\S]*checkpointSlots|checkpointSlots[\s\S]*conflicting sentinel owners/);
+    } finally {
+      await db.query('DELETE FROM checkpoints WHERE owner_id = $1', [user.id]);
+      await db.query('DELETE FROM beach WHERE id = $1', [beachId]);
+      await db.query('DELETE FROM users WHERE id = $1', [user.id]);
+    }
+  });
+
+  it('opts.schema mismatching current_schema fails loudly', async () => {
+    const current = (await db.query<{ s: string }>('SELECT current_schema() AS s'))[0].s;
+    await expect(
+      dryRun(db, { runId: 'run-schema', fencingToken: 'tok', schema: `${current}_nope` }),
+    ).rejects.toThrow(/schema mismatch/);
+    const ok = await dryRun(db, {
+      runId: 'run-schema-ok',
+      fencingToken: 'tok',
+      schema: current,
+      tables: ['users'],
+    });
+    expect(ok.tables).toHaveLength(1);
+  });
+
+  it('unknown or empty tables filter fails instead of planning less', async () => {
+    await expect(
+      dryRun(db, { runId: 'r', fencingToken: 't', tables: ['userz'] }),
+    ).rejects.toThrow(/unknown table.*userz/);
+    await expect(
+      dryRun(db, { runId: 'r', fencingToken: 't', tables: ['users', 'schema_migrations'] }),
+    ).rejects.toThrow(/unknown table.*schema_migrations/);
+    await expect(dryRun(db, { runId: 'r', fencingToken: 't', tables: [] })).rejects.toThrow(
+      /empty/,
+    );
+  });
+});
+
+describe('CLI args', () => {
+  it('accepts --dry-run with optional --tables', () => {
+    expect(parseMigrateCliArgs(['--dry-run'])).toEqual({ tables: undefined });
+    expect(parseMigrateCliArgs(['--dry-run', '--tables=users,beach'])).toEqual({
+      tables: ['users', 'beach'],
+    });
+  });
+  it('rejects unknown flags, positionals, and malformed --tables', () => {
+    expect(() => parseMigrateCliArgs(['--dry-run', '--wipe'])).toThrow(/unknown argument: --wipe/);
+    expect(() => parseMigrateCliArgs(['--dry-run', 'users'])).toThrow(/unknown argument/);
+    expect(() => parseMigrateCliArgs(['--tables=users'])).toThrow(/only --dry-run/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--tables='])).toThrow(/--tables/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--tables=users,'])).toThrow(/--tables/);
+    expect(() => parseMigrateCliArgs(['--dry-run', '--tables=users', '--tables=beach'])).toThrow(
+      /duplicate --tables/,
+    );
+    expect(() => parseMigrateCliArgs(['--dry-run', '--dry-run'])).toThrow(/duplicate --dry-run/);
+  });
+});
+
+describe('canonicalDoc', () => {
+  const beach = MAPPER_BY_TABLE.get('beach')!;
+  it('nested JSONB key order does not change the hash; array order does', () => {
+    const a = { id: 'b1', items: { shell: 2, meta: { z: 1, a: [{ y: 2, x: 1 }] } } };
+    const b = { items: { meta: { a: [{ x: 1, y: 2 }], z: 1 }, shell: 2 }, id: 'b1' };
+    expect(docHash(beach, a)).toBe(docHash(beach, b));
+    expect(canonicalDoc(beach, a)).toEqual(canonicalDoc(beach, b));
+    const reordered = { id: 'b1', items: { shell: 2, meta: { z: 1, a: [{ y: 2, x: 1 }, 3] } } };
+    expect(docHash(beach, reordered)).not.toBe(docHash(beach, a));
+  });
+  it('string-form blob hashes content bytes, not the text representation', () => {
+    const bytes = Buffer.from([0x00, 0xff, 0x10]);
+    const fromBuffer = canonicalDoc(beach, { id: 'b1', sand: bytes });
+    const fromHexText = canonicalDoc(beach, { id: 'b1', sand: '\\x00ff10' });
+    const fromJsonBuffer = canonicalDoc(beach, {
+      id: 'b1',
+      sand: { type: 'Buffer', data: [0, 255, 16] },
+    });
+    expect(fromHexText).toEqual(fromBuffer);
+    expect(fromJsonBuffer).toEqual(fromBuffer);
+    expect((fromBuffer.sand as { bytes: number }).bytes).toBe(3);
+    expect(() => canonicalDoc(beach, { id: 'b1', sand: 'not-hex-text' })).toThrow(/non-hex/);
   });
 });
 
@@ -215,15 +347,59 @@ describe('independent verifier (plan §8.3)', () => {
 });
 
 describe('runtime isolation (ratchet exclusion guard)', () => {
+  // The migrate/ raw-SQL ratchet exclusion is only sound while no runtime
+  // file imports it, in any form: static from, side-effect import,
+  // dynamic import(), require(), and specifiers without a trailing slash
+  // ('./migrate', './migrate.js') that resolve to migrate/index.
+  const importsMigrate = (src: string): boolean => {
+    const specifier =
+      /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(['"`])([^'"`]+)\1/g;
+    for (const m of src.matchAll(specifier)) {
+      const segments = m[2].split('/');
+      if (segments.some((seg) => seg === 'migrate' || /^migrate\.(?:js|ts|mts|mjs)$/.test(seg))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  it('detector catches every import form', () => {
+    for (const src of [
+      "import { dryRun } from './migrate/manifest.js';",
+      "import { dryRun } from './migrate';",
+      "import { dryRun } from '../migrate.js';",
+      "import './migrate/index.js';",
+      "import './migrate';",
+      "const m = await import('./migrate/manifest.js');",
+      'const m = await import(`./migrate`);',
+      "export { dryRun } from './migrate/index.js';",
+      "const m = require('./migrate');",
+    ]) {
+      expect(importsMigrate(src), src).toBe(true);
+    }
+    for (const src of [
+      "import { x } from './migration.js';",
+      "import { x } from './migrated/index.js';",
+      "import { x } from './store/migrateHelper.js';",
+      "import { x } from './db.js';",
+    ]) {
+      expect(importsMigrate(src), src).toBe(false);
+    }
+  });
+
   it('no server runtime file imports migrate/', () => {
     const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
     const walk = (dir: string): string[] =>
       readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
-        e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith('.ts') ? [join(dir, e.name)] : [],
+        e.isDirectory()
+          ? walk(join(dir, e.name))
+          : /\.(?:ts|mts|js|mjs)$/.test(e.name)
+            ? [join(dir, e.name)]
+            : [],
       );
     const offenders = walk(srcDir)
-      .filter((f) => !f.includes(`${join('src', 'migrate')}`))
-      .filter((f) => /from\s+['"][^'"]*migrate\//.test(readFileSync(f, 'utf8')));
+      .filter((f) => !f.startsWith(join(srcDir, 'migrate') + '/'))
+      .filter((f) => importsMigrate(readFileSync(f, 'utf8')));
     expect(offenders).toEqual([]);
   });
 });

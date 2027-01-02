@@ -1,6 +1,8 @@
 // Firestore migrator CLI (plan §8.1, #330). Skeleton: --dry-run only.
 // The write path does not exist yet; anything else is refused so this can
-// never be pointed at production by accident.
+// never be pointed at production by accident. Unknown flags and unknown
+// --tables names are refused too (parseMigrateCliArgs + dryRun catalog
+// validation), never silently ignored.
 //
 // Usage:
 //   npm run build
@@ -11,15 +13,16 @@
 import { randomUUID } from 'node:crypto';
 import { createPgDb, createPgliteDb } from '../build/db.js';
 import { migrate } from '../build/migrations.js';
+import { parseMigrateCliArgs } from '../build/migrate/cliArgs.js';
 import { dryRun } from '../build/migrate/manifest.js';
 
-const args = process.argv.slice(2);
-if (!args.includes('--dry-run')) {
-  console.error('refusing: only --dry-run exists in the migrator skeleton (plan §8, #330)');
+let tables;
+try {
+  ({ tables } = parseMigrateCliArgs(process.argv.slice(2)));
+} catch (err) {
+  console.error(err.message);
   process.exit(2);
 }
-const tablesArg = args.find((a) => a.startsWith('--tables='));
-const tables = tablesArg ? tablesArg.slice('--tables='.length).split(',').filter(Boolean) : undefined;
 
 let db;
 if (process.env.DATABASE_URL) {
@@ -39,6 +42,9 @@ try {
     tables,
   });
   console.log(JSON.stringify(manifest, null, 2));
+} catch (err) {
+  console.error(err.message);
+  process.exitCode = 2;
 } finally {
   await db.close();
 }

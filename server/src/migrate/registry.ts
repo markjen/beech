@@ -405,10 +405,65 @@ export const SENTINEL_COLLECTIONS = [
 ] as const;
 
 /**
- * Canonical planned-doc form used for hashing: sorted keys, secrets replaced
- * by their sha256 (change-detectable, not recoverable for high-entropy
- * tokens), blobs replaced by content hash + byte count. Raw secret/blob
- * values never appear in a manifest (plan §2.7).
+ * Content bytes of a blob value, whatever form the driver returned:
+ * Buffer/Uint8Array, Postgres hex bytea text (`\xdeadbeef` — decoded, so
+ * the hash is over content bytes, never over the text representation), or
+ * the JSON Buffer form ({type:'Buffer',data:[...]}). Any other string form
+ * throws: silently hashing its text would make the same content hash
+ * differently depending on the driver.
+ */
+export function blobBytes(value: unknown): Buffer {
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (typeof value === 'string') {
+    if (/^\\x(?:[0-9a-fA-F]{2})*$/.test(value)) return Buffer.from(value.slice(2), 'hex');
+    throw new Error('blob column returned as non-hex string; refusing to hash text form');
+  }
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    (value as { type?: unknown }).type === 'Buffer' &&
+    Array.isArray((value as { data?: unknown }).data)
+  ) {
+    return Buffer.from((value as { data: number[] }).data);
+  }
+  throw new Error(`blob column has unsupported value form: ${typeof value}`);
+}
+
+function blobRef(value: unknown): { blobSha256: string; bytes: number } {
+  const buf = blobBytes(value);
+  return { blobSha256: createHash('sha256').update(buf).digest('hex'), bytes: buf.length };
+}
+
+/**
+ * Recursive canonical form: object keys sorted at every depth (JSONB key
+ * order is not meaningful and must not change the hash), arrays keep order,
+ * bigint/Date/binary normalized the same way at any depth.
+ */
+export function canonicalValue(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'bigint') return value.toString();
+  if (value instanceof Date) return value.toISOString();
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return blobRef(value);
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Row).sort()) {
+      out[key] = canonicalValue((value as Row)[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Canonical planned-doc form used for hashing: sorted keys (recursively —
+ * nested JSONB included), secrets replaced by their sha256
+ * (change-detectable, not recoverable for high-entropy tokens), blobs
+ * replaced by content hash + byte count. Raw secret/blob values never
+ * appear in a manifest (plan §2.7).
  */
 export function canonicalDoc(mapper: TableMapper, row: Row): Record<string, unknown> {
   const secrets = new Set(mapper.secretColumns ?? []);
@@ -420,15 +475,10 @@ export function canonicalDoc(mapper: TableMapper, row: Row): Record<string, unkn
       out[key] = null;
     } else if (secrets.has(key)) {
       out[key] = { secretSha256: sha256(String(v)) };
-    } else if (blobs.has(key) || Buffer.isBuffer(v) || v instanceof Uint8Array) {
-      const buf = Buffer.isBuffer(v) ? v : Buffer.from(v as Uint8Array);
-      out[key] = { blobSha256: createHash('sha256').update(buf).digest('hex'), bytes: buf.length };
-    } else if (typeof v === 'bigint') {
-      out[key] = v.toString();
-    } else if (v instanceof Date) {
-      out[key] = v.toISOString();
+    } else if (blobs.has(key)) {
+      out[key] = blobRef(v);
     } else {
-      out[key] = v;
+      out[key] = canonicalValue(v);
     }
   }
   return out;
