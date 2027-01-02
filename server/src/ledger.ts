@@ -5,6 +5,7 @@
 // credit, refunds, invite bonuses), so this only reads and labels it.
 
 import type { Db } from './db.js';
+import { createPgStore } from './store/pg.js';
 import { centsToBucks } from './bucks.js';
 import { displayName } from './prizeNames.js';
 import { productById, storeProductById } from './products.js';
@@ -16,17 +17,6 @@ export interface LedgerRow {
   bucks: number;
   what: string;
   at: number;
-}
-
-interface Raw {
-  id: string;
-  kind: string;
-  amount_cents: number;
-  ref: string;
-  created_at: string;
-  product_id: string | null;
-  traded: string | null;
-  who: string | null;
 }
 
 const productName = (id: string): string => storeProductById(id)?.name ?? displayName(id);
@@ -76,23 +66,11 @@ export function ledgerLabel(r: { kind: string; ref: string; product_id?: string 
   }
 }
 
-/** The newest `limit` rows of a player's beech-buck history. */
+/** The newest `limit` rows of a player's beech-buck history. The SQL
+    lives in store/pg.ts (money.ledger, #330 wave 8); labeling stays
+    here. */
 export async function ledgerOf(db: Db, user: string, limit = 100): Promise<LedgerRow[]> {
-  const rows = await db.query<Raw>(
-    `SELECT l.id, l.kind, l.amount_cents, l.ref, l.created_at,
-            p.product_id,
-            (SELECT SUM(t.quantity) FROM trade_ins t
-              WHERE l.kind = 'trade_in' AND t.user_id = l.user_id AND t.item_id = l.ref AND t.created_at = l.created_at) AS traded,
-            u.name AS who
-       FROM credit_ledger l
-       LEFT JOIN purchases p ON l.kind IN ('pack', 'pack_refund') AND l.ref = 'purchase:' || p.id::text
-       LEFT JOIN users u ON l.kind = 'invite_bonus'
-                        AND u.id::text = substring(l.ref FROM '^invited(?:_by)?:(.*)$')
-      WHERE l.user_id = $1
-      ORDER BY l.created_at DESC, l.id DESC
-      LIMIT $2`,
-    [user, limit],
-  );
+  const rows = await createPgStore(db).money.ledger({ now: Date.now() }, { userId: user, limit });
   return rows.map((r) => ({
     id: Number(r.id),
     kind: r.kind,

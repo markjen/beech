@@ -156,8 +156,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 194 declared - 180
-    // implemented = 14 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 221 declared - 209
+    // implemented = 12 tracked; update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -242,9 +242,20 @@ describe('BeechStore exemplars (Postgres)', () => {
       'readModels.shoreBeach', 'readModels.shoreCounts',
       'readModels.publicBeachSand', 'readModels.randomPublicCode',
       'readModels.sitemapBeaches', 'readModels.uniqueFinders',
+      'money.ledger',
+      'admin.sessionByTokenHash', 'admin.startSession', 'admin.endSession',
+      'admin.submissionFile', 'admin.stats', 'admin.listGiftCards',
+      'admin.disableGiftCard', 'admin.createPromo', 'admin.listPromos',
+      'admin.disablePromo', 'admin.redemptions', 'admin.referrals',
+      'admin.bucks', 'admin.beach', 'admin.searchBeaches',
+      'admin.beachDetail', 'admin.updateBeach', 'admin.setBeachCode',
+      'admin.unlinkBeach', 'admin.beachSand', 'admin.clearBeach',
+      'admin.adjustLedger', 'admin.forgiveDebt', 'admin.refundPurchase',
+      'admin.listReports', 'admin.resolveReport',
+      'admin.listSystemMessages', 'admin.listAudit',
     ];
-    expect(declared.length).toBe(194);
-    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(14);
+    expect(declared.length).toBe(221);
+    expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(12);
     expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -1906,5 +1917,185 @@ describe('BeechStore wave 7 push + live + shore (Postgres)', () => {
     const finders = await store.readModels.uniqueFinders(ctx);
     expect(finders['w7-owned']).toBe('Finder');
     expect(finders['w7-unowned']).toBeUndefined();
+  });
+});
+
+describe('BeechStore wave 8 admin remainder + ledger (Postgres)', () => {
+  it('admin sessions: start prunes expired, lookup, end', async () => {
+    const store = createPgStore(db);
+    await store.admin.startSession(ctx, { tokenHash: 'w8-old', email: 'a@test', createdAt: ctx.now - 1000, expiresAt: ctx.now - 1 });
+    await store.admin.startSession(ctx, { tokenHash: 'w8-live', email: 'a@test', createdAt: ctx.now, expiresAt: ctx.now + 1000 });
+    expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'w8-old' })).toBeNull();
+    expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'w8-live' }))
+      .toMatchObject({ email: 'a@test' });
+    await store.admin.endSession(ctx, { tokenHash: 'w8-live' });
+    expect(await store.admin.sessionByTokenHash(ctx, { tokenHash: 'w8-live' })).toBeNull();
+  });
+
+  it('stats, promo/gift-card admin, redemptions/referrals/bucks reads', async () => {
+    const store = createPgStore(db);
+    await seedUser();
+    const stats = await store.admin.stats(ctx);
+    expect(stats.users).toBeGreaterThan(0);
+    expect(stats.links).toBeGreaterThanOrEqual(0);
+
+    await store.admin.createPromo(ctx, { code: 'W8PROMO', kind: 'bucks', value: 5, appliesTo: null, maxUses: null, expiresAt: null });
+    await expect(store.admin.createPromo(ctx, { code: 'W8PROMO', kind: 'bucks', value: 5, appliesTo: null, maxUses: null, expiresAt: null }))
+      .rejects.toMatchObject({ code: '23505' });
+    expect((await store.admin.listPromos(ctx)).some((p) => p.code === 'W8PROMO' && p.active)).toBe(true);
+    expect(await store.admin.disablePromo(ctx, { code: 'W8PROMO' })).toBe(true);
+    expect(await store.admin.disablePromo(ctx, { code: 'W8PROMO' })).toBe(false);
+
+    const cardId = randomUUID();
+    await db.query(
+      "INSERT INTO gift_cards (id, code_hash, amount_cents, status, issued_at, note) VALUES ($1, 'w8-hash', 500, 'active', $2, 'w8')",
+      [cardId, ctx.now],
+    );
+    expect((await store.admin.listGiftCards(ctx)).some((c) => c.id === cardId)).toBe(true);
+    expect(await store.admin.disableGiftCard(ctx, { id: cardId })).toBe(true);
+    expect(await store.admin.disableGiftCard(ctx, { id: cardId })).toBe(false);
+
+    const red = await store.admin.redemptions(ctx);
+    expect(Array.isArray(red.cards) && Array.isArray(red.promos) && Array.isArray(red.ledger)).toBe(true);
+    const refs = await store.admin.referrals(ctx, { query: 'no-such-w8', offset: 0, dayAgo: ctx.now - 86400000 });
+    expect(refs.rows).toEqual([]);
+    expect(Number(refs.totals.n)).toBeGreaterThanOrEqual(0);
+    const bucks = await store.admin.bucks(ctx, { query: 'no-such-w8', offset: 0, now: ctx.now });
+    expect(bucks.trades).toEqual([]);
+    expect(Number(bucks.totals.debtors)).toBeGreaterThanOrEqual(0);
+  });
+
+  it('beach admin: read/search/detail/update/new-code/unlink/sand/clear', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const beachId = randomUUID();
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, on_shore, sand, items, nx, ny, created_at, updated_at) VALUES ($1, $2, 'W8BCH1', 'Wave Eight', true, true, $3, '{}', 32, 32, $4, $4)",
+      [beachId, owner, Buffer.from([1, 2, 3]), ctx.now],
+    );
+    const row = await store.admin.beach(ctx, { beachId });
+    expect(row).toMatchObject({ code: 'W8BCH1', name: 'Wave Eight', bytes: 3, owner_id: owner });
+    expect(await store.admin.beach(ctx, { beachId: randomUUID() })).toBeNull();
+    expect((await store.admin.searchBeaches(ctx, { query: 'W8BCH1', limit: 10, offset: 0, filter: '' })).map((b) => b.id)).toContain(beachId);
+    const detail = await store.admin.beachDetail(ctx, { beachId, ownerId: owner });
+    expect(detail.favoritedBy).toBe(0);
+
+    await store.admin.updateBeach(ctx, { beachId, name: 'Renamed', onShore: false });
+    expect(await store.admin.beach(ctx, { beachId })).toMatchObject({ name: 'Renamed', on_shore: false });
+    await store.admin.setBeachCode(ctx, { beachId, code: 'W8BCH2', home: true, ownerId: owner });
+    expect((await store.admin.beach(ctx, { beachId }))?.code).toBe('W8BCH2');
+    expect(await store.admin.unlinkBeach(ctx, { beachId, side: 'left' })).toBe(false);
+    // Code collision throws 23505 (the handler's retry depends on it)
+    // and leaves the current code in place.
+    const neighborId = randomUUID();
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, on_shore, created_at) VALUES ($1, $2, 'W8NBR1', 'Neighbor', false, true, $3)",
+      [neighborId, owner, ctx.now],
+    );
+    await expect(store.admin.setBeachCode(ctx, { beachId, code: 'W8NBR1', home: false, ownerId: owner }))
+      .rejects.toMatchObject({ code: '23505' });
+    expect((await store.admin.beach(ctx, { beachId }))?.code).toBe('W8BCH2');
+    // Unlink true path: both link ends go, a second unlink is false.
+    await db.query(
+      "INSERT INTO neighbors (beach_id, side, neighbor_beach_id, created_at) VALUES ($1, 'left', $2, $3), ($2, 'right', $1, $3)",
+      [beachId, neighborId, ctx.now],
+    );
+    expect(await store.admin.unlinkBeach(ctx, { beachId, side: 'left' })).toBe(true);
+    const links = await db.query<{ n: string }>(
+      'SELECT COUNT(*) AS n FROM neighbors WHERE beach_id IN ($1, $2) OR neighbor_beach_id IN ($1, $2)',
+      [beachId, neighborId],
+    );
+    expect(Number(links[0].n)).toBe(0);
+    expect(await store.admin.unlinkBeach(ctx, { beachId, side: 'left' })).toBe(false);
+    expect((await store.admin.beachSand(ctx, { beachId }))?.sand).toBeTruthy();
+    const undo = await store.admin.clearBeach(ctx, { beachId, checkpointId: randomUUID(), itemsJson: '{}', objects: 0 });
+    expect(undo).toBeTruthy();
+    expect((await store.admin.beach(ctx, { beachId }))?.bytes).toBeNull();
+  });
+
+  it('submissionFile returns each upload kind; unknown id is null', async () => {
+    const store = createPgStore(db);
+    const submitter = await seedUser();
+    const subId = randomUUID();
+    await db.query(
+      `INSERT INTO item_submissions (id, submitter_user_id, submitter_beach_code, name, slug, behavior,
+         size_min, size_max, proposed_price_cents, proposed_frequency, asset_format, asset_filename,
+         asset_mime, asset_bytes, asset_size, preview_mime, preview_bytes,
+         replacement_filename, replacement_bytes,
+         terms_accepted, terms_version, terms_accepted_at, created_at, updated_at)
+       VALUES ($1, $2, 'W8SUB1', 'Wave Eight Pot', 'wave8-pot', 'fixed', 1, 1, 100, 'shop',
+         'beech-json', 'pot.json', 'application/json', $3, 8, 'image/png', $4,
+         'pot-v2.json', $5, true, '1', $6, $6, $6)`,
+      [subId, submitter, Buffer.from('original'), Buffer.from('preview!'), Buffer.from('replaced'), ctx.now],
+    );
+    const original = await store.admin.submissionFile(ctx, { id: subId, file: 'original' });
+    expect(original?.filename).toBe('pot.json');
+    expect(Buffer.from(original!.bytes as Uint8Array).toString()).toBe('original');
+    const preview = await store.admin.submissionFile(ctx, { id: subId, file: 'preview' });
+    expect(preview?.filename).toBe('preview.png');
+    expect(Buffer.from(preview!.bytes as Uint8Array).toString()).toBe('preview!');
+    const replacement = await store.admin.submissionFile(ctx, { id: subId, file: 'replacement' });
+    expect(replacement?.filename).toBe('pot-v2.json');
+    expect(Buffer.from(replacement!.bytes as Uint8Array).toString()).toBe('replaced');
+    expect(await store.admin.submissionFile(ctx, { id: randomUUID(), file: 'original' })).toBeNull();
+  });
+
+  it('adjustLedger/forgiveDebt/ledger with audit; not-found writes nothing', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser(200); // 20bb debt
+    expect(await store.admin.adjustLedger(ctx, { userId: randomUUID(), bucks: 5, kind: 'admin_adjustment', reason: 'w8', actor: 'a@test' }))
+      .toBe('not-found');
+    // +30bb: 20 pays debt, 10 credited.
+    expect(await store.admin.adjustLedger(ctx, { userId: user, bucks: 30, kind: 'admin_adjustment', reason: 'w8 fix', actor: 'a@test' }))
+      .toEqual({ before: { bucks: 0, debt: 20 }, after: { bucks: 10, debt: 0 } });
+    // -15bb: 10 taken, 5 new debt.
+    expect(await store.admin.adjustLedger(ctx, { userId: user, bucks: -15, kind: 'admin_adjustment', reason: 'w8 undo', actor: 'a@test' }))
+      .toEqual({ before: { bucks: 10, debt: 0 }, after: { bucks: 0, debt: 5 } });
+    expect(await store.admin.forgiveDebt(ctx, { userId: user, requestedBucks: 2, reason: 'w8', actor: 'a@test' }))
+      .toMatchObject({ forgiven: 2, after: { bucks: 0, debt: 3 } });
+    expect(await store.admin.forgiveDebt(ctx, { userId: randomUUID(), requestedBucks: null, reason: 'w8', actor: 'a@test' })).toBe('not-found');
+    const ledger = await store.money.ledger(ctx, { userId: user, limit: 10 });
+    expect(ledger.map((r) => Number(r.amount_cents))).toEqual([-100, 100]);
+    const audit = await store.admin.listAudit(ctx);
+    expect(audit.some((a) => a.action === 'user.forgive_debt' && a.target_id === user)).toBe(true);
+    const noDebt = await seedUser();
+    expect(await store.admin.forgiveDebt(ctx, { userId: noDebt, requestedBucks: null, reason: 'w8', actor: 'a@test' })).toBe('no-debt');
+  });
+
+  it('refundPurchase outcomes; reports resolve; system-message list', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const [purchase] = await db.query<{ id: string }>(
+      `INSERT INTO purchases (user_id, store, transaction_id, product_id, environment, purchased_at, granted_at)
+       VALUES ($1, 'apple', 'w8-txn', 'bucks_small', 'Production', $2, $2) RETURNING id`,
+      [user, ctx.now],
+    );
+    expect(await store.admin.refundPurchase(ctx, { purchaseId: '999999999', reason: '', actor: 'a@test' })).toBe('not-found');
+    const refunded = await store.admin.refundPurchase(ctx, { purchaseId: String(purchase.id), reason: 'w8', actor: 'a@test' });
+    expect(refunded).toMatchObject({ purchaseId: String(purchase.id), refundedAt: ctx.now });
+    expect(await store.admin.refundPurchase(ctx, { purchaseId: String(purchase.id), reason: '', actor: 'a@test' })).toBe('already-refunded');
+
+    const sender = await seedUser();
+    const [note] = await db.query<{ id: string }>(
+      'INSERT INTO notes (from_id, to_id, body, created_at) VALUES ($1, $2, $3, $4) RETURNING id',
+      [sender, user, 'w8 reported', ctx.now],
+    );
+    const [report] = await db.query<{ id: string }>(
+      "INSERT INTO reports (reporter_id, note_id, reason, created_at) VALUES ($1, $2, 'spam', $3) RETURNING id",
+      [user, note.id, ctx.now],
+    );
+    const open = await store.admin.listReports(ctx, { open: true });
+    expect(open.some((r) => String(r.id) === String(report.id))).toBe(true);
+    expect(await store.admin.resolveReport(ctx, { reportId: 999999999, action: 'hide', actor: 'a@test', now: ctx.now, auditNow: ctx.now })).toBeNull();
+    expect(await store.admin.resolveReport(ctx, { reportId: Number(report.id), action: 'hide', actor: 'a@test', now: ctx.now, auditNow: ctx.now }))
+      .toEqual({ noteId: String(note.id) });
+    const after = await store.admin.listReports(ctx, { open: true });
+    expect(after.some((r) => String(r.id) === String(report.id))).toBe(false);
+
+    await db.query(
+      "INSERT INTO system_messages (day, request_id, text, created_by, created_at) VALUES ('2023-11-14', $1, 'w8 hello', 'a@test', $2)",
+      [randomUUID(), ctx.now],
+    );
+    expect((await store.admin.listSystemMessages(ctx)).some((m) => m.text === 'w8 hello')).toBe(true);
   });
 });
