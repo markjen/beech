@@ -151,18 +151,23 @@ The single list of what's left to do, for the owner and for agents.
   `terraform import` commands in that file, then **confirm a clean
   `terraform plan` before the next staging apply**; until then an apply
   would try to recreate the database/indexes.
-- [ ] **Remaining raw-SQL extraction wave 9** (2027-01-01, ratchet
-  313 at `0c42ac3`): audit in
+- [x] **Remaining raw-SQL extraction waves 6–9 + merge extraction**
+  (2027-01-01/02): audit in
   [FIRESTORE_REMAINING_SQL.md](FIRESTORE_REMAINING_SQL.md) — 230
-  extractable / 82 saga-blocked / 1 offline sites by file and flow.
-  Waves 6 pets (49 incl. leaderboard), 7 push+live+shore (38), and
-  8 admin remainder+ledger (47) and 9a app gameplay part 1 (61)
-  landed, ratchet 118; merge extraction + §5.1 freeze/job/session-
-  generation hardening (migration 61) landed behind
-  accounts.planMerge/executeMerge, ratchet 39. Remaining: app
-  remainder (wave 9b), delete/system-message sagas, the Firestore
-  merge saga steps (tracked gap in stubs.ts), plus an explicit
-  `migrations.ts` ratchet exclusion (1).
+  extractable / 82 saga-blocked / 1 offline sites at ratchet 313.
+  Waves 6 pets (49 incl. leaderboard), 7 push+live+shore (38), 8
+  admin remainder+ledger (47), 9a app gameplay part 1 (61, PR #369),
+  and 9b final extractable remainder (35) extracted every extractable
+  site; merge extraction + §5.1 freeze/job/session-generation
+  hardening (migration 61) landed behind
+  accounts.planMerge/executeMerge (PR #370; its app lock-loop site
+  overlaps wave 9b's player-lock count by 1). Ratchet 313 → 5,
+  remaining **0 extractable / 4 saga-blocked / 1 offline** (admin
+  system-message fan-out 2, admin beach delete 1, delete account 1,
+  migrations runner 1). Ratchet zero needs the remaining §5
+  delete/system-message sagas, the Firestore merge saga steps
+  (tracked gap in stubs.ts), plus an explicit `migrations.ts` ratchet
+  exclusion (1).
 - [ ] **Stage 2 gate remainder: unmodeled §6 saga invariants**
   (2027-01-02, PR #354 review): `AccountMergeSaga.tla` /
   `RefundSaga.tla` descope these explicitly in their headers and the

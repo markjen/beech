@@ -157,8 +157,10 @@ describe('BeechStore exemplars (Postgres)', () => {
     const store = createPgStore(db) as unknown as Record<string, Record<string, () => Promise<unknown>>>;
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
-    // declared-but-untracked command fails this test. 242 declared - 241
-    // implemented = 1 tracked; update the exact count as extraction lands.
+    // declared-but-untracked command fails this test. 260 declared - 259
+    // implemented = 1 tracked (accounts.deleteAccount, the §5 delete
+    // saga; planMerge/executeMerge landed with the merge extraction);
+    // update the exact count as extraction lands.
     const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
@@ -267,8 +269,16 @@ describe('BeechStore exemplars (Postgres)', () => {
       'economy.claimReferral', 'economy.referrals',
       'catalog.issueSubmissionSession', 'catalog.submissionSessionUser',
       'accounts.planMerge', 'accounts.executeMerge',
+      'accounts.lockForWrite', 'beaches.ageBeachForDev',
+      'beaches.awaySummary', 'beaches.markAwaySeen',
+      'beaches.neighborRequests', 'beaches.hasNeighborRequest',
+      'beaches.askNeighbor', 'beaches.neighborRequestSide',
+      'beaches.declineNeighborRequest', 'beaches.unlinkNeighbor',
+      'beaches.rotateCode', 'beaches.landPier', 'beaches.liftPier',
+      'beaches.copySource', 'beaches.writeOnto', 'beaches.copyBeach',
+      'economy.devGrantItem', 'economy.ownedTotals',
     ];
-    expect(declared.length).toBe(242);
+    expect(declared.length).toBe(260);
     expect(NOT_IMPLEMENTED_COMMANDS.length).toBe(1);    expect([...NOT_IMPLEMENTED_COMMANDS].sort()).toEqual(
       declared.filter((c) => !implemented.includes(c)).sort(),
     );
@@ -2367,4 +2377,281 @@ describe('BeechStore wave 9a gameplay (Postgres)', () => {
       { now: ctx.now + 7_200_000 },
       { tokenHash: `w9-tok-${user}` },
     )).toBeNull();  });
+});
+
+describe('BeechStore wave 9b final remainder (Postgres)', () => {
+  const blob = (objects: { item: string }[] = []): Uint8Array => {
+    const q = new Int16Array(16 * 16);
+    const sand = deflateSync(Buffer.from(q.buffer));
+    const objs = deflateSync(Buffer.from(JSON.stringify(
+      objects.map((o, i) => ({ id: i + 1, kind: 'rock', x: 5, y: 20, angle: 0, size: 0.3, variant: 1, ...o })),
+    )));
+    const out = new Uint8Array(12 + sand.length + objs.length);
+    out.set(Buffer.from('BCH2', 'latin1'), 0);
+    const dv = new DataView(out.buffer);
+    dv.setUint16(4, 16, true);
+    dv.setUint16(6, 16, true);
+    dv.setUint32(8, sand.length, true);
+    out.set(sand, 12);
+    out.set(objs, 12 + sand.length);
+    return out;
+  };
+  async function seedBeach9(owner: string, code: string, extra = ''): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      `INSERT INTO beach (id, owner_id, code, name, home, created_at ${extra ? ', ' + extra.split('=')[0] : ''})
+       VALUES ($1, $2, $3, $4, false, $5 ${extra ? ', ' + extra.split('=')[1] : ''})`,
+      [id, owner, code, `Beach ${code}`, ctx.now],
+    );
+    return id;
+  }
+
+  it('lockForWrite composes in transact; missing user is a no-op', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const out = await store.transact(async (uow) => {
+      await uow.accounts.lockForWrite(ctx, { userId: user });
+      await uow.accounts.lockForWrite(ctx, { userId: randomUUID() });
+      return uow.money.balance(ctx, { userId: user });
+    });
+    expect(out.creditCents).toBe(0);
+  });
+
+  it('dev age + grant (unique claim, quantity, ownedTotals expiry filter)', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const beachId = await seedBeach9(user, 'Z9DV01');
+    await db.query('UPDATE beach SET here_until = $2 WHERE id = $1', [beachId, ctx.now]);
+    await store.beaches.ageBeachForDev(ctx, { beachId, simulatedUntil: ctx.now - 3_600_000 });
+    const row = (await db.query<{ simulated_until: string; here_until: string | null }>(
+      'SELECT simulated_until, here_until FROM beach WHERE id = $1', [beachId]))[0];
+    expect(Number(row.simulated_until)).toBe(ctx.now - 3_600_000);
+    expect(row.here_until).toBeNull();
+    expect(await store.economy.devGrantItem(ctx, {
+      userId: user, item: 'shell', quantity: 3, unique: false,
+    })).toBe('granted');
+    const uniqueItem = `w9uniq${user.slice(0, 8)}`;
+    expect(await store.economy.devGrantItem(ctx, {
+      userId: user, item: uniqueItem, quantity: 5, unique: true,
+    })).toBe('granted');
+    const other = await seedUser();
+    expect(await store.economy.devGrantItem(ctx, {
+      userId: other, item: uniqueItem, quantity: 1, unique: true,
+    })).toBe('unique-owned');
+    // expired lot drops out of ownedTotals
+    await db.query(
+      "INSERT INTO inventory (user_id, item_id, quantity, source, acquired_at, expires_at) VALUES ($1, 'shell', 7, 'gift', $2, $3)",
+      [user, ctx.now, ctx.now - 1],
+    );
+    const totals = await store.economy.ownedTotals(ctx, { userId: user });
+    expect(totals).toContainEqual({ item: 'shell', owned: 3 });
+    expect(totals).toContainEqual({ item: uniqueItem, owned: 1 });
+  });
+
+  it('away summary aggregates past owner_seen_at; markAwaySeen clears it', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const beachId = await seedBeach9(user, 'Z9AW01');
+    expect(await store.beaches.awaySummary(ctx, { beachId })).toBeNull();
+    const cp = randomUUID();
+    await db.query(
+      "INSERT INTO checkpoints (id, owner_id, name, kind, source, from_beach, nx, ny, sand, bytes, items, objects, created_at) VALUES ($1, $2, 'Before the tide', 'tide', 'beach', $3, 16, 16, $4, 100, '{}', 0, $5)",
+      [cp, user, beachId, blob(), ctx.now],
+    );
+    await db.query(
+      'INSERT INTO beach_events (beach_id, from_at, to_at, tides, sand_moved, lost, brought, checkpoint, created_at) VALUES ($1, $2, $3, 2, 1.5, 1, 3, $4, $5), ($1, $6, $7, 1, 0.5, 2, 0, NULL, $8)',
+      [beachId, ctx.now - 10_000, ctx.now - 5_000, cp, ctx.now - 4_000,
+        ctx.now - 5_000, ctx.now - 1_000, ctx.now - 500],
+    );
+    expect(await store.beaches.awaySummary(ctx, { beachId })).toEqual({
+      from: ctx.now - 10_000, to: ctx.now - 1_000, highTides: 3,
+      lost: 3, broughtIn: 3, checkpoint: cp,
+    });
+    await store.beaches.markAwaySeen({ now: ctx.now + 1000 }, { beachId });
+    expect(await store.beaches.awaySummary(ctx, { beachId })).toBeNull();
+  });
+
+  it('neighbor requests: ask/list/has/side/decline, unlink clears link + request', async () => {
+    const store = createPgStore(db);
+    const me = await seedUser();
+    const them = await seedUser();
+    const myBeach = await seedBeach9(me, 'Z9NB01');
+    const theirBeach = await seedBeach9(them, 'Z9NB02');
+    await store.beaches.askNeighbor(ctx, {
+      fromBeach: myBeach, toBeach: theirBeach, side: 'right',
+      fromOwnerId: me, toOwnerId: them, code: 'Z9NB01',
+    });
+    expect(await store.beaches.hasNeighborRequest(ctx, {
+      fromBeach: myBeach, toBeach: theirBeach, side: 'right',
+    })).toBe(true);
+    expect(await store.beaches.neighborRequestSide(ctx, {
+      fromBeach: myBeach, toBeach: theirBeach,
+    })).toBe('right');
+    const mine = await store.beaches.neighborRequests(ctx, { beachId: myBeach });
+    expect(mine.outgoing.map((r) => [r.id, r.side])).toEqual([[theirBeach, 'right']]);
+    const theirs = await store.beaches.neighborRequests(ctx, { beachId: theirBeach });
+    expect(theirs.incoming.map((r) => [r.id, r.side])).toEqual([[myBeach, 'right']]);
+    // inbox row landed for the recipient
+    const inbox = await db.query('SELECT 1 FROM inbox WHERE user_id = $1 AND kind = $2', [them, 'neighbor_request']);
+    expect(inbox).toHaveLength(1);
+    await store.beaches.declineNeighborRequest(ctx, { fromBeach: myBeach, toBeach: theirBeach });
+    expect(await store.beaches.hasNeighborRequest(ctx, {
+      fromBeach: myBeach, toBeach: theirBeach, side: 'right',
+    })).toBe(false);
+    // link, ask again on the other side, unlink removes both rows + request
+    expect(await store.beaches.linkNeighbors(ctx, { a: myBeach, side: 'right', b: theirBeach })).toBe('linked');
+    await store.beaches.askNeighbor(ctx, {
+      fromBeach: myBeach, toBeach: theirBeach, side: 'left',
+      fromOwnerId: me, toOwnerId: them, code: 'Z9NB01',
+    });
+    await store.beaches.unlinkNeighbor(ctx, { beachId: myBeach, side: 'right' });
+    expect(await store.beaches.linkedNeighbor(ctx, { beachId: myBeach, side: 'right' })).toBeNull();
+    expect(await store.beaches.linkedNeighbor(ctx, { beachId: theirBeach, side: 'left' })).toBeNull();
+    // the left request is a different side: still there
+    expect(await store.beaches.hasNeighborRequest(ctx, {
+      fromBeach: myBeach, toBeach: theirBeach, side: 'left',
+    })).toBe(true);
+    await store.beaches.unlinkNeighbor(ctx, { beachId: myBeach, side: 'left' });
+    expect(await store.beaches.hasNeighborRequest(ctx, {
+      fromBeach: myBeach, toBeach: theirBeach, side: 'left',
+    })).toBe(false);
+  });
+
+  it('rotateCode swaps code, follows neighbor_code only for the home beach, collision throws', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    // home beach whose id is the user id (the follow condition)
+    await db.query(
+      "INSERT INTO beach (id, owner_id, code, name, home, created_at) VALUES ($1, $1, 'Z9RC01', 'Home', true, $2)",
+      [user, ctx.now],
+    );
+    await store.beaches.rotateCode(ctx, { beachId: user, userId: user, code: 'Z9RC02' });
+    const u = (await db.query<{ neighbor_code: string }>(
+      'SELECT neighbor_code FROM users WHERE id = $1', [user]))[0];
+    expect(u.neighbor_code).toBe('Z9RC02');
+    const other = await seedBeach9(user, 'Z9RC03');
+    await store.beaches.rotateCode(ctx, { beachId: other, userId: user, code: 'Z9RC04' });
+    const u2 = (await db.query<{ neighbor_code: string }>(
+      'SELECT neighbor_code FROM users WHERE id = $1', [user]))[0];
+    expect(u2.neighbor_code).toBe('Z9RC02'); // non-home rotation does not follow
+    await expect(store.beaches.rotateCode(ctx, { beachId: other, userId: user, code: 'Z9RC02' }))
+      .rejects.toThrow();
+  });
+
+  it('pier land refusals, land, already, lift', async () => {
+    const store = createPgStore(db);
+    const user = await seedUser();
+    const mid = await seedBeach9(user, 'Z9PR01');
+    expect(await store.beaches.landPier(ctx, { beachId: mid, userId: user })).toBe('no-own-neighbors');
+    const left = await seedBeach9(user, 'Z9PR02');
+    const right = await seedBeach9(user, 'Z9PR03');
+    await store.beaches.linkNeighbors(ctx, { a: mid, side: 'left', b: left });
+    await store.beaches.linkNeighbors(ctx, { a: mid, side: 'right', b: right });
+    expect(await store.beaches.landPier(ctx, { beachId: mid, userId: user })).toBe('no-pier-in-bag');
+    await store.economy.devGrantItem(ctx, { userId: user, item: 'pier', quantity: 1, unique: false });
+    expect(await store.beaches.landPier(ctx, { beachId: mid, userId: user })).toBe('landed');
+    expect(await store.beaches.landPier(ctx, { beachId: mid, userId: user })).toBe('already');
+    expect(await store.beaches.liftPier(ctx, { beachId: mid, userId: user })).toBe(true);
+    expect(await store.beaches.liftPier(ctx, { beachId: mid, userId: user })).toBe(false);
+  });
+
+  it('copySource visibility, writeOnto undo/epoch, copyBeach outcomes', async () => {
+    const store = createPgStore(db);
+    const owner = await seedUser();
+    const copier = await seedUser();
+    const src = await seedBeach9(owner, 'Z9CP01');
+    await db.query('UPDATE beach SET sand = $2, nx = 16, ny = 16, version = 3, on_shore = true WHERE id = $1',
+      [src, blob()]);
+    const seen = await store.beaches.copySource(ctx, { code: 'z9cp01', userId: copier });
+    expect(seen?.id).toBe(src);
+    expect(seen?.version).toBe(3);
+    expect(seen?.sand.byteLength).toBe(blob().byteLength);
+    await db.query('UPDATE beach SET on_shore = false WHERE id = $1', [src]);
+    expect(await store.beaches.copySource(ctx, { code: 'Z9CP01', userId: copier })).toBeNull();
+    expect((await store.beaches.copySource(ctx, { code: 'Z9CP01', userId: owner }))?.id).toBe(src);
+    await db.query('UPDATE beach SET on_shore = true WHERE id = $1', [src]);
+    expect(await store.beaches.copySource(ctx, { code: 'ZZZZZZ', userId: copier })).toBeNull();
+
+    const copy = (over: Record<string, unknown>) => store.transact((uow) =>
+      uow.beaches.copyBeach(ctx, {
+        userId: copier, fromCode: 'Z9CP01', version: 3, targetId: null,
+        mode: 'strict', newBeachId: randomUUID(), newBeachCode: 'Z9CP02',
+        checkpointId: randomUUID(), allowanceNow: ctx.now, ...over,
+      } as never));
+    expect((await copy({ fromCode: 'ZZZZZZ' })).status).toBe('no-source');
+    const changed = await copy({ version: 2 });
+    expect(changed).toEqual({ status: 'changed', version: 3 });
+    const copied = await copy({});
+    expect(copied.status).toBe('copied');
+    if (copied.status === 'copied') {
+      expect(copied.code).toBe('Z9CP02');
+      expect(copied.dropped).toBe(0);
+      expect(copied.own).toBe(false);
+    }
+    // first-copy provenance + owner inbox, once
+    const copies = await db.query('SELECT 1 FROM beach_copies WHERE source_beach = $1 AND copier = $2', [src, copier]);
+    expect(copies).toHaveLength(1);
+    const inbox = await db.query("SELECT 1 FROM inbox WHERE user_id = $1 AND kind = 'copied'", [owner]);
+    expect(inbox).toHaveLength(1);
+    // same beach
+    const ownCopy = await store.transact((uow) => uow.beaches.copyBeach(ctx, {
+      userId: owner, fromCode: 'Z9CP01', version: 3, targetId: src,
+      mode: 'strict', newBeachId: randomUUID(), newBeachCode: 'Z9CP03',
+      checkpointId: randomUUID(), allowanceNow: ctx.now,
+    }));
+    expect(ownCopy.status).toBe('same');
+
+    // short: strict rolls the new beach back; drop-missing copies without it
+    await db.query('UPDATE beach SET sand = $2, version = 4 WHERE id = $1',
+      [src, blob([{ item: 'lighthouse' }])]);
+    const before = await store.beaches.count(ctx, { userId: copier });
+    // allowance full (the copied beach): a new-beach copy says room
+    expect((await copy({ version: 4, newBeachCode: 'Z9CP04' })).status).toBe('room');
+    const copiedId = copied.status === 'copied' ? copied.beach : '';
+    const short = await copy({ version: 4, targetId: copiedId });
+    expect(short.status).toBe('short');
+    // handler throws inside the composition to roll back; simulate it
+    await expect(store.transact(async (uow) => {
+      const out = await uow.beaches.copyBeach(ctx, {
+        userId: copier, fromCode: 'Z9CP01', version: 4, targetId: copiedId,
+        mode: 'strict', newBeachId: randomUUID(), newBeachCode: 'Z9CP05',
+        checkpointId: randomUUID(), allowanceNow: ctx.now,
+      });
+      if (out.status === 'short') throw new Error('short');
+      return out;
+    })).rejects.toThrow('short');
+    expect(await store.beaches.count(ctx, { userId: copier })).toBe(before);
+    // New-beach strict short: with allowance headroom and no target,
+    // copyBeach creates the beach first, then reports short — the
+    // handler-style throw must roll the just-created beach back.
+    const shortCopier = await seedUser();
+    const shortBefore = await store.beaches.count(ctx, { userId: shortCopier });
+    let shortOut: { status: string } | undefined;
+    await expect(store.transact(async (uow) => {
+      const out = await uow.beaches.copyBeach(ctx, {
+        userId: shortCopier, fromCode: 'Z9CP01', version: 4, targetId: null,
+        mode: 'strict', newBeachId: randomUUID(), newBeachCode: 'Z9CP06',
+        checkpointId: randomUUID(), allowanceNow: ctx.now,
+      });
+      shortOut = out;
+      if (out.status === 'short') throw new Error('short');
+      return out;
+    })).rejects.toThrow('short');
+    expect(shortOut?.status).toBe('short');
+    expect(await store.beaches.count(ctx, { userId: shortCopier })).toBe(shortBefore);
+    const droppedCopy = await copy({ version: 4, mode: 'drop-missing', targetId: copiedId });
+    expect(droppedCopy.status).toBe('copied');
+    if (droppedCopy.status === 'copied') expect(droppedCopy.dropped).toBe(1);
+
+    // writeOnto direct: undo checkpoint + epoch/version bump
+    const target = await seedBeach9(copier, 'Z9CP07');
+    await db.query('UPDATE beach SET sand = $2, nx = 16, ny = 16 WHERE id = $1', [target, blob()]);
+    const done = await store.transact((uow) => uow.beaches.writeOnto(ctx, {
+      targetId: target, checkpointId: randomUUID(), bytes: blob(),
+      nx: 16, ny: 16, placed: {}, beforeName: 'Before test',
+    }));
+    expect(done.undo).not.toBeNull();
+    expect(done.version).toBe(1);
+    expect(done.epoch).toBe(1);
+  });
 });

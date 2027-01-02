@@ -98,7 +98,10 @@
 //   carries fromOwnerId/toOwnerId, the denormalized owner ids of the
 //   from/to beaches. Request creation must write them and the migrator
 //   must populate them (registry.ts neighbor_requests note), else
-//   block's cleanup query matches nothing and silently no-ops.
+//   block's cleanup query matches nothing and silently no-ops. Docs
+//   must also carry numeric createdAt (askNeighbor writes it, migrator
+//   populates from PG created_at): the incoming list orderBys it, and
+//   Firestore orderBy excludes docs missing the field.
 // - notes/{noteId}: { fromId, toId, beachId, body, quick, createdAt,
 //   hiddenAt, legacyId }; reports/{hash(reporterId_noteId)}.
 // Composite indexes these queries need (Appendix C, generated from the
@@ -233,12 +236,20 @@
 //   owner_seen_at/copied_from (explicit nulls), events subcollection
 //   beaches/{id}/events/{logId} { fromAt, toAt, tides, sandMoved,
 //   lost, brought, checkpoint, createdAt } (30d prune in applyCatchUp,
-//   TTL backstop), tide checkpoint via checkpointSlots/{beachId}_tide
+//   TTL backstop; createdAt always numeric — applyCatchUp writes it,
+//   migrator populates from PG created_at — or awaySummary's range
+//   query and the prune both miss the doc; awaySummary's exact scan
+//   is bounded by that 30d window, firestoreFinal.ts header), tide
+//   checkpoint via checkpointSlots/{beachId}_tide
 //   sentinel -> users/{owner}/checkpoints/{id} + sand subdoc. Shore
 //   reads scan publicEligible beaches + collection-group starFirst
 //   where active == true (owner self-star subtracted in app; index
 //   CG starFirst(active, at)); uniqueItems.ownerId explicit null
 //   when unowned or the guide finder query misses the doc.
+// - Wave 9b final remainder (firestoreFinal.ts header has the full
+//   shapes): neighborRequests docs, pier/current + pier_attached,
+//   away events aggregate, code sentinel rotation, dev grant lots.
+//   unlinkNeighbor/writeOnto/copyBeach wait in stubs.ts.
 // - Wave 9a gameplay part 1 (firestoreGameplay.ts header has the
 //   full shapes): checkpoint metadata + checkpointSlots sentinel
 //   { owner, ownerId, createdAt }, castleDesigns/{hash(name)},
@@ -271,6 +282,7 @@ import { FIRESTORE_NOT_IMPLEMENTED_COMMANDS, stubArea } from './stubs.js';
 import { firestorePayments } from './firestorePayments.js';
 import { firestorePets } from './firestorePets.js';
 import { firestoreGameplay } from './firestoreGameplay.js';
+import { firestoreFinal } from './firestoreFinal.js';
 import { firestorePush } from './firestorePush.js';
 import { StoreError } from './types.js';
 import { nothingGrew, saveShort, type Short } from '../checkpoints.js';
@@ -792,6 +804,11 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
   };
 
   const gameplay = firestoreGameplay(db, { runTx, get, queryGet, userRef, beachRef, validId, sha256, ambientTx });
+  const final = firestoreFinal(db, {
+    runTx, get, queryGet, userRef, beachRef, validId, sha256, beachRow,
+    planInboxWrite, blockedSet, inboxCol, ownerBeachesTx, lotsOf, pierCountsOf,
+    stripUndefined,
+  });
 
   const store: BeechStore = {
     accounts: {
@@ -1142,10 +1159,12 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
         const doc = await get(userRef(userId));
         return ctx.now - Number((doc.data() as Doc | undefined)?.created_at ?? 0) < freeTextAfterMs;
       },
+      ...final.accounts,
     } as BeechStore['accounts'],
     beaches: {
       ...stubArea('beaches', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       ...gameplay.beaches,
+      ...final.beaches,
       // Sentinel beachCodes/{code} -> beaches/{beachId}; two point reads
       // in ONE read-only transaction (or the ambient tx), so a rename/
       // re-code between the reads cannot pair a stale sentinel with a
@@ -1783,6 +1802,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     economy: {
       ...stubArea('economy', FIRESTORE_NOT_IMPLEMENTED_COMMANDS),
       ...gameplay.economy,
+      ...final.economy,
       // Bag lots oldest first; unique-item provenance point-read and
       // joined in (PG's LEFT JOIN). Expired/zero lots drop out.
       inventory: async (ctx, { userId }) => {

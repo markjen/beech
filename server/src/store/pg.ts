@@ -29,7 +29,11 @@
 // (pgAdmin.ts), whose call sites are migrated.
 // pgShore.ts), and wave 9a app gameplay part 1 (checkpoints/castle
 // designs, pulls/dig/guide/referrals, unique claim, submission
-// sessions — pgGameplay.ts), whose call sites are migrated.// Everything else throws NotImplementedError; NOT_IMPLEMENTED_COMMANDS
+// sessions — pgGameplay.ts), and wave 9b final extractable remainder
+// (player lock, dev age/grant, away, neighbor requests/unlink, code
+// rotation, pier land/lift, copy, owned totals — pgFinal.ts), whose
+// call sites are migrated. Everything else throws
+// NotImplementedError; NOT_IMPLEMENTED_COMMANDS
 // is the tracked list later waves shrink.
 
 import type { Db } from '../db.js';
@@ -66,6 +70,7 @@ import { pgLiveShore, pgShoreReads } from './pgShore.js';
 import { pgAdmin } from './pgAdmin.js';
 import { pgCastleDesigns, pgCheckpoints, pgGameplayEconomy, pgSubmissionSessions } from './pgGameplay.js';
 import { pgExecuteMerge, pgPlanMerge } from './pgMerge.js';
+import { pgFinalAccounts, pgFinalBeaches, pgFinalEconomy } from './pgFinal.js';
 import type { BeechStore, CommandContext, InboxEntry, InboxSummary, UnitOfWork } from './store.js';
 
 // Verbatim from inboxSummary (app.ts): unread excludes blocked actors,
@@ -132,6 +137,7 @@ export function createPgStore(db: Db): BeechStore {
         return row ? { id: row.id, name: row.name, expiresAt: Number(row.expires_at) } : null;
       },
       isNewAccount: (ctx, a) => pgIsNewAccount(db, ctx, a),
+      ...pgFinalAccounts(db),
     } as BeechStore['accounts'],
     beaches: {
       ...stubArea('beaches'),
@@ -254,6 +260,8 @@ export function createPgStore(db: Db): BeechStore {
       // Wave 9a: checkpoints + castle designs (pgGameplay.ts).
       ...pgCheckpoints(db),
       ...pgCastleDesigns(db),
+      // Wave 9b final remainder (pgFinal.ts).
+      ...pgFinalBeaches(db),
     } as BeechStore['beaches'],
     economy: {
       ...stubArea('economy'),
@@ -266,6 +274,7 @@ export function createPgStore(db: Db): BeechStore {
       tradeIn: (ctx, a) => pgTradeIn(db, ctx, a),
       // Wave 9a: pulls/dig/guide/referrals (pgGameplay.ts).
       ...pgGameplayEconomy(db),
+      ...pgFinalEconomy(db),
     } as BeechStore['economy'],
     money: {
       ...stubArea('money'),

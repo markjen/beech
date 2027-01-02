@@ -160,7 +160,19 @@ export const FIRESTORE_NOT_IMPLEMENTED_COMMANDS: readonly string[] = [
   'economy.claimDigFind',
   'economy.guideStep',
   'economy.settleReferral',
-  'economy.claimReferral',];
+  'economy.claimReferral',
+  // Wave 9b final remainder: lock/dev/away/neighbor-requests/code
+  // rotation/pier/copy-source/owned-totals landed on Firestore
+  // shapes (firestoreFinal.ts). What waits: unlink maintains the
+  // neighbor denorms + neighborSlots sentinels + stretchEndEligible
+  // on both beaches and lands together with linkNeighbors (above);
+  // writeOnto/copyBeach move sand bytes + the auto-checkpoint slot
+  // and wait on the blob shape with putCheckpoint (above), plus the
+  // copies/inbox composition.
+  'beaches.unlinkNeighbor',
+  'beaches.writeOnto',
+  'beaches.copyBeach',
+];
 
 export type AnyFn = (...args: never[]) => Promise<never>;
 

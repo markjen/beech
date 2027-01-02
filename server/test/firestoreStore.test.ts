@@ -2253,3 +2253,194 @@ describe('Firestore wave 9a gameplay', () => {
     expect(fake.docs.has('itemSubmissionSessions/expired1')).toBe(false);
   });
 });
+
+describe('Firestore wave 9b final remainder', () => {
+  const fctx = { now: Date.UTC(2023, 10, 14, 17) };
+  const U = '11111111-1111-4111-8111-111111111111';
+  const V = '33333333-3333-4333-8333-333333333333';
+  const B1 = '22222222-2222-4222-8222-222222222222';
+  const B2 = '44444444-4444-4444-8444-444444444444';
+  const B3 = '55555555-5555-4555-8555-555555555555';
+  const B4 = '66666666-6666-4666-8666-666666666666';
+
+  function seededFinal() {
+    const fake = new FakeFirestore();
+    fake.docs.set(`users/${U}`, { name: 'Uma', neighborCode: 'AAAA11', inboxSeq: 0, unread: 0 });
+    fake.docs.set(`users/${V}`, { name: 'Vic', neighborCode: 'BBBB22', inboxSeq: 0, unread: 0 });
+    fake.docs.set(`beaches/${B1}`, {
+      owner_id: U, code: 'AAAA11', beach_name: 'Uma Beach', name: 'Uma',
+      created_at: fctx.now, on_shore: true, saved: true, version: 3,
+      neighbors: { left: B3, right: B4 }, pier_attached: false,
+      owner_seen_at: fctx.now - 20_000,
+    });
+    fake.docs.set(`beaches/${B2}`, {
+      owner_id: V, code: 'BBBB22', beach_name: 'Vic Beach', name: 'Vic',
+      created_at: fctx.now, on_shore: true, saved: true, version: 1,
+      neighbors: { left: null, right: null }, pier_attached: false,
+    });
+    fake.docs.set(`beaches/${B3}`, { owner_id: U, code: 'CCCC33', beach_name: 'Left', pier_attached: false });
+    fake.docs.set(`beaches/${B4}`, { owner_id: U, code: 'DDDD44', beach_name: 'Right', pier_attached: false });
+    fake.docs.set('beachCodes/AAAA11', { beachId: B1 });
+    fake.docs.set('beachCodes/BBBB22', { beachId: B2 });
+    fake.docs.set(`beaches/${B1}/sand/current`, { sand: new Uint8Array([1, 2, 3]) });
+    return { fake, store: createFirestoreStore(fake as unknown as Firestore) };
+  }
+
+  it('lockForWrite + dev age/grant + ownedTotals', async () => {
+    const { fake, store } = seededFinal();
+    await store.transact(async (uow) => {
+      await uow.accounts.lockForWrite(fctx, { userId: U });
+      await uow.accounts.lockForWrite(fctx, { userId: '77777777-7777-4777-8777-777777777777' });
+    });
+    await store.beaches.ageBeachForDev(fctx, { beachId: B1, simulatedUntil: fctx.now - 1000 });
+    expect(fake.docs.get(`beaches/${B1}`)?.simulated_until).toBe(fctx.now - 1000);
+    expect(await store.economy.devGrantItem(fctx, {
+      userId: U, item: 'shell', quantity: 3, unique: false,
+    })).toBe('granted');
+    expect(await store.economy.devGrantItem(fctx, {
+      userId: U, item: 'nautilus', quantity: 1, unique: true,
+    })).toBe('granted');
+    expect(await store.economy.devGrantItem(fctx, {
+      userId: V, item: 'nautilus', quantity: 1, unique: true,
+    })).toBe('unique-owned');
+    await expect(store.economy.devGrantItem(fctx, {
+      userId: '77777777-7777-4777-8777-777777777777', item: 'shell', quantity: 1, unique: false,
+    })).rejects.toThrow(/user does not exist/);
+    const totals = await store.economy.ownedTotals(fctx, { userId: U });
+    expect(totals).toContainEqual({ item: 'shell', owned: 3 });
+    expect(totals).toContainEqual({ item: 'nautilus', owned: 1 });
+  });
+
+  it('away summary over events subcollection; markAwaySeen clears', async () => {
+    const { fake, store } = seededFinal();
+    expect(await store.beaches.awaySummary(fctx, { beachId: B1 })).toBeNull();
+    fake.docs.set(`users/${U}/checkpoints/cp-tide`, { name: 'Before the tide' });
+    fake.docs.set(`beaches/${B1}/events/ev1`, {
+      fromAt: fctx.now - 10_000, toAt: fctx.now - 5_000, tides: 2,
+      lost: 1, brought: 3, checkpoint: 'cp-tide', createdAt: fctx.now - 4_000,
+    });
+    fake.docs.set(`beaches/${B1}/events/ev2`, {
+      fromAt: fctx.now - 5_000, toAt: fctx.now - 1_000, tides: 1,
+      lost: 2, brought: 0, checkpoint: null, createdAt: fctx.now - 500,
+    });
+    expect(await store.beaches.awaySummary(fctx, { beachId: B1 })).toEqual({
+      from: fctx.now - 10_000, to: fctx.now - 1_000, highTides: 3,
+      lost: 3, broughtIn: 3, checkpoint: 'cp-tide',
+    });
+    await store.beaches.markAwaySeen(fctx, { beachId: B1 });
+    expect(await store.beaches.awaySummary(fctx, { beachId: B1 })).toBeNull();
+  });
+
+  it('neighbor requests ask/list/has/side/decline on request docs + inbox', async () => {
+    const { fake, store } = seededFinal();
+    await store.beaches.askNeighbor(fctx, {
+      fromBeach: B1, toBeach: B2, side: 'right',
+      fromOwnerId: U, toOwnerId: V, code: 'AAAA11',
+    });
+    expect(fake.docs.get(`neighborRequests/${B1}_right`)).toMatchObject({
+      fromBeach: B1, toBeach: B2, side: 'right', fromOwnerId: U, toOwnerId: V,
+    });
+    expect(await store.beaches.hasNeighborRequest(fctx, {
+      fromBeach: B1, toBeach: B2, side: 'right',
+    })).toBe(true);
+    expect(await store.beaches.neighborRequestSide(fctx, { fromBeach: B1, toBeach: B2 })).toBe('right');
+    const mine = await store.beaches.neighborRequests(fctx, { beachId: B1 });
+    expect(mine.outgoing.map((r) => [r.id, r.side])).toEqual([[B2, 'right']]);
+    const theirs = await store.beaches.neighborRequests(fctx, { beachId: B2 });
+    expect(theirs.incoming.map((r) => [r.id, r.side])).toEqual([[B1, 'right']]);
+    const inbox = [...fake.docs.entries()].filter(([k]) => k.startsWith(`users/${V}/inbox/`));
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0][1]).toMatchObject({ kind: 'neighbor_request', actorId: U });
+    await store.beaches.declineNeighborRequest(fctx, { fromBeach: B1, toBeach: B2 });
+    expect(fake.docs.has(`neighborRequests/${B1}_right`)).toBe(false);
+    // code undefined (asker's beach gone): omitted from the inbox
+    // payload, as PG's JSON.stringify dropped it — real Firestore
+    // rejects undefined values.
+    await store.beaches.askNeighbor(fctx, {
+      fromBeach: B1, toBeach: B2, side: 'left',
+      fromOwnerId: U, toOwnerId: V, code: undefined,
+    });
+    const asks = [...fake.docs.entries()]
+      .filter(([k]) => k.startsWith(`users/${V}/inbox/`))
+      .map(([, v]) => v.payload as Record<string, unknown>);
+    expect(asks).toHaveLength(2);
+    expect(asks.some((p) => !('code' in p))).toBe(true);
+    // Incoming caps at 50 valid rows (PG JOIN-then-LIMIT): the
+    // newest request is dangling, so paging past it still yields
+    // all 50 valid requests behind it.
+    fake.docs.delete(`neighborRequests/${B1}_left`);
+    fake.docs.set('neighborRequests/gone_right', {
+      fromBeach: 'gone', toBeach: B2, side: 'right', createdAt: fctx.now + 1000,
+    });
+    for (let i = 0; i < 50; i++) {
+      fake.docs.set(`beaches/req${i}`, { owner_id: U, code: `REQ${i}` });
+      fake.docs.set(`neighborRequests/req${i}_right`, {
+        fromBeach: `req${i}`, toBeach: B2, side: 'right', createdAt: fctx.now - i,
+      });
+    }
+    const paged = await store.beaches.neighborRequests(fctx, { beachId: B2 });
+    expect(paged.incoming.map((r) => r.id))
+      .toEqual(Array.from({ length: 50 }, (_, i) => `req${i}`));
+  });
+
+  it('rotateCode sentinel swap + neighbor follow; pier land/lift; copySource', async () => {
+    const { fake, store } = seededFinal();
+    // B1 is not U's id, so neighbor_code does not follow (route condition)
+    await store.beaches.rotateCode(fctx, { beachId: B1, userId: U, code: 'EEEE55' });
+    expect(fake.docs.get(`beaches/${B1}`)?.code).toBe('EEEE55');
+    expect(fake.docs.has('beachCodes/AAAA11')).toBe(false);
+    expect(fake.docs.get('beachCodes/EEEE55')).toEqual({ beachId: B1 });
+    expect(fake.docs.get(`users/${U}`)?.neighborCode).toBe('AAAA11');
+    await expect(store.beaches.rotateCode(fctx, { beachId: B1, userId: U, code: 'BBBB22' }))
+      .rejects.toThrow(/already exists/);
+    // home beach id == user id follows
+    fake.docs.set(`beaches/${U}`, { owner_id: U, code: 'AAAA11', beach_name: 'Home' });
+    fake.docs.set('beachCodes/AAAA11', { beachId: U });
+    fake.docs.set('neighborCodes/AAAA11', { userId: U });
+    await store.beaches.rotateCode(fctx, { beachId: U, userId: U, code: 'FFFF66' });
+    expect(fake.docs.get(`users/${U}`)?.neighborCode).toBe('FFFF66');
+    expect(fake.docs.has('neighborCodes/AAAA11')).toBe(false);
+    expect(fake.docs.get('neighborCodes/FFFF66')).toEqual({ userId: U });
+    // Diverged state: V holds neighborCodes/GGGG77 with no matching
+    // beach code. The beach rotation lands (PG swallows the
+    // neighbor_code unique failure) but V's sentinel is not
+    // overwritten and U's neighborCode/old sentinel stay put.
+    fake.docs.set('neighborCodes/GGGG77', { userId: V });
+    await store.beaches.rotateCode(fctx, { beachId: U, userId: U, code: 'GGGG77' });
+    expect(fake.docs.get(`beaches/${U}`)?.code).toBe('GGGG77');
+    expect(fake.docs.get('beachCodes/GGGG77')).toEqual({ beachId: U });
+    expect(fake.docs.get('neighborCodes/GGGG77')).toEqual({ userId: V });
+    expect(fake.docs.get(`users/${U}`)?.neighborCode).toBe('FFFF66');
+    expect(fake.docs.get('neighborCodes/FFFF66')).toEqual({ userId: U });
+
+    // pier: own neighbors both sides, grant then land/lift
+    expect(await store.beaches.landPier(fctx, { beachId: B2, userId: V })).toBe('no-own-neighbors');
+    expect(await store.beaches.landPier(fctx, { beachId: B1, userId: U })).toBe('no-pier-in-bag');
+    await store.economy.devGrantItem(fctx, { userId: U, item: 'pier', quantity: 1, unique: false });
+    expect(await store.beaches.landPier(fctx, { beachId: B1, userId: U })).toBe('landed');
+    expect(fake.docs.get(`beaches/${B1}`)?.pier_attached).toBe(true);
+    expect(await store.beaches.landPier(fctx, { beachId: B1, userId: U })).toBe('already');
+    expect(await store.beaches.liftPier(fctx, { beachId: B1, userId: U })).toBe(true);
+    expect(fake.docs.get(`beaches/${B1}`)?.pier_attached).toBe(false);
+    expect(await store.beaches.liftPier(fctx, { beachId: B1, userId: U })).toBe(false);
+
+    const src = await store.beaches.copySource(fctx, { code: 'eeee55', userId: V });
+    expect(src?.id).toBe(B1);
+    expect(src?.ownerName).toBe('Uma');
+    expect(src?.sand).toEqual(new Uint8Array([1, 2, 3]));
+    expect(await store.beaches.copySource(fctx, { code: 'ZZZZZZ', userId: V })).toBeNull();
+  });
+
+  it('unlink/writeOnto/copyBeach are tracked Firestore gaps', async () => {
+    const { store } = seededFinal();
+    for (const cmd of ['beaches.unlinkNeighbor', 'beaches.writeOnto', 'beaches.copyBeach']) {
+      expect(FIRESTORE_NOT_IMPLEMENTED_COMMANDS).toContain(cmd);
+    }
+    await expect(store.beaches.unlinkNeighbor(fctx, { beachId: B1, side: 'left' }))
+      .rejects.toBeInstanceOf(NotImplementedError);
+    await expect(store.beaches.copyBeach(fctx, {
+      userId: U, fromCode: 'EEEE55', version: 3, targetId: null, mode: 'strict',
+      newBeachId: B2, newBeachCode: 'GGGG77', checkpointId: 'cp-x', allowanceNow: fctx.now,
+    })).rejects.toBeInstanceOf(NotImplementedError);
+  });
+});

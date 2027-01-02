@@ -57,15 +57,25 @@
 // Wave 9a (app gameplay part 1) extracted 61 (checkpoints incl.
 // auto-save/copy, castle designs, pulls + paid pulls, dig finds/pane,
 // guide + referrals, shore-account auth, itemSubmissions sessions):
-// 118. Remaining: accountMerge saga, app remainder
-// (copy/neighbors/pier/dev/story/search), migrations runner.
+// 118. Wave 9b (final extractable remainder) extracted 35 (player
+// lock x2, dev age/grant x5, away/seen x2, neighbor requests/
+// unlink x8, code rotation x2, pier land/lift x5, copy source/
+// write-onto/copy x9, shore summary x2): 83. Merge extraction
+// (§5.1, PR #370) extracted 78 more (accountMerge behind
+// accounts.planMerge/executeMerge; its app lock-loop site is one of
+// wave 9b's player-lock x2, so the two waves overlap by 1): 5.
+// Remaining is only §5 saga work (system-message fan-out 2, admin
+// beach delete 1, delete account 1) + the migrations runner 1 —
+// zero extractable sites remain; ratchet zero needs the remaining
+// sagas plus the explicit migrations exclusion, not another
+// extraction wave.
 // When extraction PRs lower the count, lower BASELINE in the same PR.
 import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const BASELINE = 39; // merge extraction (§5.1): accountMerge 78 + app lock loop 1
+export const BASELINE = 5; // wave 9b + merge extraction (§5.1) combined; see history above
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
