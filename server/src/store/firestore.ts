@@ -791,7 +791,7 @@ export function createFirestoreStore(db: Firestore, ambientTx?: Transaction): Be
     });
   };
 
-  const gameplay = firestoreGameplay(db, { runTx, get, queryGet, userRef, beachRef, validId, sha256 });
+  const gameplay = firestoreGameplay(db, { runTx, get, queryGet, userRef, beachRef, validId, sha256, ambientTx });
 
   const store: BeechStore = {
     accounts: {

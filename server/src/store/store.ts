@@ -1556,7 +1556,10 @@ export interface Catalog {
       ttlMs). Caller minted the token and hashed it (purity);
       false = no live session to bind to. Write-set bound: <=1
       session doc/row + expired sweep (Firestore: TTL deletes,
-      the sweep is a bounded query delete). */
+      the sweep is a bounded query delete, deferred when composed
+      into an ambient transact — expiry is rechecked on read; the
+      session read itself must run in the composition's read
+      phase, before the caller's writes). */
   issueSubmissionSession(ctx: CommandContext, a: { tokenHash: string; sessionHash: string; ttlMs: number }): Promise<boolean>;
   /** Who a submission-session token belongs to, if both it and the
       game session it binds are still live. Privacy-authoritative

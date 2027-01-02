@@ -2085,6 +2085,9 @@ describe('Firestore wave 8 admin remainder (fake)', () => {
     expect([...fake.docs.keys()].filter((p) => p.includes('creditLedger'))).toEqual([]);
     const audit = await store.admin.listAudit(ctx);
     expect(audit.some((a) => a.action === 'user.ledger_adjustment' && a.target_id === 'u1')).toBe(true);
+  });
+});
+
 describe('Firestore wave 9a gameplay', () => {
   const gctx = { now: Date.UTC(2023, 10, 14, 17) };
   const U = '11111111-1111-4111-8111-111111111111';
@@ -2206,5 +2209,47 @@ describe('Firestore wave 9a gameplay', () => {
       { now: gctx.now + 7_200_000 },
       { tokenHash: 'tok1' },
     )).toBeNull();
-    expect(fake.docs.has('itemSubmissionSessions/tok1')).toBe(true);  });
+    expect(fake.docs.has('itemSubmissionSessions/tok1')).toBe(true);
+  });
+
+  it('ghost-user writes reject like PG FKs and write nothing', async () => {
+    const { fake, store } = seededGameplay();
+    const G = '99999999-9999-4999-8999-999999999999';
+    fake.docs.set('uniqueItems/ghost-unique', { ownerId: null, foundBy: null, foundAt: null });
+    await expect(store.economy.pullHistory(gctx, { userId: G, pool: 'daily', starterItem: null }))
+      .rejects.toThrow(/user does not exist/);
+    await expect(store.economy.bankDig(gctx, { userId: G, day: '2023-11-14', dugM: 1, rateMPerS: 1 }))
+      .rejects.toThrow(/user does not exist/);
+    await expect(store.beaches.putCastleDesign(gctx, {
+      id: 'ghost-design', userId: G, name: 'Keep', design: '{"v":1}', max: 1,
+    })).rejects.toThrow(/user does not exist/);
+    await expect(store.economy.claimUnique(gctx, { userId: G, item: 'ghost-unique' }))
+      .rejects.toThrow(/user does not exist/);
+    expect([...fake.docs.keys()].filter((k) => k.startsWith(`users/${G}/`))).toEqual([]);
+    expect(fake.docs.get('uniqueItems/ghost-unique')?.ownerId).toBeNull();
+  });
+
+  it('issueSubmissionSession ambient: sweep deferred, read-phase composition commits', async () => {
+    const { fake, store } = seededGameplay();
+    fake.docs.set('sessions/sess1', { userId: U, expiresAt: gctx.now + 3_600_000 });
+    fake.docs.set('itemSubmissionSessions/expired1', {
+      sessionHash: 'old', expiresAt: gctx.now - 1,
+    });
+    const issued = await store.transact(async (uow) => {
+      const ok = await uow.catalog.issueSubmissionSession(gctx, {
+        tokenHash: 'tok-ambient', sessionHash: 'sess1', ttlMs: 3_600_000,
+      });
+      await uow.accounts.endSession(gctx, { tokenHash: 'sess-other' });
+      return ok;
+    });
+    expect(issued).toBe(true);
+    expect(fake.docs.has('itemSubmissionSessions/tok-ambient')).toBe(true);
+    // Sweep deferred under ambient (TTL/expiry-on-read cover it);
+    // the next non-ambient issue collects it.
+    expect(fake.docs.has('itemSubmissionSessions/expired1')).toBe(true);
+    expect(await store.catalog.issueSubmissionSession(gctx, {
+      tokenHash: 'tok-after', sessionHash: 'sess1', ttlMs: 3_600_000,
+    })).toBe(true);
+    expect(fake.docs.has('itemSubmissionSessions/expired1')).toBe(false);
+  });
 });

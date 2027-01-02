@@ -158,7 +158,8 @@ describe('BeechStore exemplars (Postgres)', () => {
     // Completeness derived from the interface itself: every command declared
     // in store.ts is either implemented or tracked here, so a
     // declared-but-untracked command fails this test. 242 declared - 239
-    // implemented = 3 tracked; update the exact count as extraction lands.    const areaOf: Record<string, string> = {
+    // implemented = 3 tracked; update the exact count as extraction lands.
+    const areaOf: Record<string, string> = {
       Accounts: 'accounts', Beaches: 'beaches', Economy: 'economy', Money: 'money',
       MerchStore: 'merch', Pets: 'pets', Comms: 'comms', Catalog: 'catalog', ReadModels: 'readModels',
       AdminQueries: 'admin',
@@ -2108,6 +2109,9 @@ describe('BeechStore wave 8 admin remainder + ledger (Postgres)', () => {
       [randomUUID(), ctx.now],
     );
     expect((await store.admin.listSystemMessages(ctx)).some((m) => m.text === 'w8 hello')).toBe(true);
+  });
+});
+
 describe('BeechStore wave 9a gameplay (Postgres)', () => {
   const sandBlob = (): Uint8Array => {
     // minimal BCH2 blob, as test/checkpoints.test.ts builds them

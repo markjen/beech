@@ -39,6 +39,7 @@ import type { DocumentReference, Firestore, Transaction } from '@google-cloud/fi
 import type {
   Beaches, CastleDesign, Catalog, CheckpointSummary, Economy,
 } from './store.js';
+import { StoreError } from './types.js';
 
 type Doc = Record<string, unknown>;
 
@@ -51,6 +52,7 @@ export interface FirestoreGameplayDeps {
   beachRef: (beachId: string) => DocumentReference;
   validId: (id: string) => boolean;
   sha256: (s: string) => string;
+  ambientTx?: Transaction;
 }
 
 export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
@@ -62,7 +64,13 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
     'guideProbe' | 'referrals'>;
   catalog: Pick<Catalog, 'issueSubmissionSession' | 'submissionSessionUser'>;
 } {
-  const { runTx, get, queryGet, userRef, beachRef, validId, sha256 } = deps;
+  const { runTx, get, queryGet, userRef, beachRef, validId, sha256, ambientTx } = deps;
+  // PG FKs reject writes for a deleted/never-existent user; without
+  // this guard Firestore would mint subdocs under a ghost user (or
+  // claim a unique item for one). Read in the tx's read phase.
+  const checkUser = (what: string, user: { exists: boolean }) => {
+    if (!user.exists) throw new StoreError('not-found', `${what} user does not exist`);
+  };
   const checkpointsCol = (userId: string) => userRef(userId).collection('checkpoints');
   const designsCol = (userId: string) => userRef(userId).collection('castleDesigns');
   const pullsCol = (userId: string) => userRef(userId).collection('pulls');
@@ -181,7 +189,8 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
         return runTx('beaches.putCastleDesign', async (tx) => {
           const col = designsCol(a.userId);
           const ref = col.doc(sha256(a.name));
-          const [existing, all] = await Promise.all([tx.get(ref), tx.get(col)]);
+          const [user, existing, all] = await Promise.all([tx.get(userRef(a.userId)), tx.get(ref), tx.get(col)]);
+          checkUser('beaches.putCastleDesign', user);
           if (!existing.exists && all.docs.length >= a.max) return { status: 'limit' as const };
           const createdAt = existing.exists ? Number((existing.data() as Doc).createdAt ?? ctx.now) : ctx.now;
           const id = existing.exists ? String((existing.data() as Doc).id ?? a.id) : a.id;
@@ -217,7 +226,8 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
         if (!validId(userId) || !validId(pool)) return { count: 0, firstAt: null, gotBeachStarter: false };
         return runTx('economy.pullHistory', async (tx) => {
           const stateRef = userRef(userId).collection('pullState').doc(pool);
-          const state = await tx.get(stateRef);
+          const [user, state] = await Promise.all([tx.get(userRef(userId)), tx.get(stateRef)]);
+          checkUser('economy.pullHistory', user);
           const pulls = starterItem === null
             ? null
             : await tx.get(pullsCol(userId).where('pool', '==', pool));
@@ -242,10 +252,11 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
         return runTx('economy.claimUnique', async (tx) => {
           const ref = db.collection('uniqueItems').doc(item);
           const [user, existing] = await Promise.all([tx.get(userRef(userId)), tx.get(ref)]);
+          checkUser('economy.claimUnique', user);
           if (existing.exists && (existing.data() as Doc).ownerId != null) return false;
           tx.set(ref, {
             ownerId: userId,
-            foundBy: user.exists ? String((user.data() as Doc).name ?? '') : '',
+            foundBy: String((user.data() as Doc).name ?? ''),
             foundAt: ctx.now,
           });
           return true;
@@ -291,7 +302,8 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
         if (!validId(a.userId)) return 0;
         return runTx('economy.bankDig', async (tx) => {
           const ref = userRef(a.userId).collection('private').doc('digState');
-          const doc = await tx.get(ref);
+          const [user, doc] = await Promise.all([tx.get(userRef(a.userId)), tx.get(ref)]);
+          checkUser('economy.bankDig', user);
           const d = doc.exists ? (doc.data() as Doc) : null;
           // PG's upsert formula verbatim: day rollover resets finds,
           // the bank is capped by real time since the last bank, and
@@ -377,9 +389,17 @@ export function firestoreGameplay(db: Firestore, deps: FirestoreGameplayDeps): {
         return runTx('catalog.issueSubmissionSession', async (tx) => {
           const col = db.collection('itemSubmissionSessions');
           // Reads before writes: the expired sweep set (bounded; TTL
-          // is the backstop) and the session being bound.
+          // is the backstop) and the session being bound. Composed
+          // into an ambient transact the sweep is deferred (it is
+          // opportunistic cleanup — expiry is rechecked on every
+          // read, and TTL collects the docs), so the command's only
+          // ambient read is the session; like every command it must
+          // still run in the composition's read phase, before the
+          // caller's writes, or Firestore rejects the read.
           const [expired, session] = await Promise.all([
-            tx.get(col.where('expiresAt', '<=', ctx.now).limit(499)),
+            ambientTx
+              ? Promise.resolve({ docs: [] as { ref: DocumentReference }[] })
+              : tx.get(col.where('expiresAt', '<=', ctx.now).limit(499)),
             tx.get(db.collection('sessions').doc(sessionHash)),
           ]);
           for (const d of expired.docs) tx.delete(d.ref);
