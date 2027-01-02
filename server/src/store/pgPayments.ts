@@ -71,13 +71,15 @@ export async function pgRefundComponents(
   for (const t of traded) {
     out.push({ beneficiaryId: t.user_id, component: 'trade_in', sourceRef: `purchase:${purchaseId}`, cents: Number(t.cents), kind: 'trade_in_refund' });
   }
-  const bonus = await db.query<{ user_id: string; bonus_cents: number }>(
-    'SELECT user_id, bonus_cents FROM promo_uses WHERE purchase_id = $1 AND bonus_cents IS NOT NULL ORDER BY id',
+  const bonus = await db.query<{ id: string; user_id: string; bonus_cents: number }>(
+    'SELECT id, user_id, bonus_cents FROM promo_uses WHERE purchase_id = $1 AND bonus_cents IS NOT NULL ORDER BY id',
     [purchaseId],
     'money.revokePurchase',
   );
   for (const b of bonus) {
-    out.push({ beneficiaryId: b.user_id, component: 'promo_bonus', sourceRef: `purchase:${purchaseId}`, cents: Number(b.bonus_cents), kind: 'promo_bonus_refund' });
+    // Key by promo use, not purchase: two bonus rows for the same
+    // beneficiary+purchase must not share one obligation marker.
+    out.push({ beneficiaryId: b.user_id, component: 'promo_bonus', sourceRef: `promo_use:${b.id}`, cents: Number(b.bonus_cents), kind: 'promo_bonus_refund' });
   }
   return out;
 }

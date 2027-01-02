@@ -110,7 +110,14 @@ export function firestorePayments(db: Firestore, deps: FirestorePaymentsDeps): P
       await runTx('money.attachWebOrderProvider', async (tx) => {
         const doc = await tx.get(webOrderRef(a.orderId));
         if (!doc.exists) return;
-        const provider = String((doc.data() as Doc).provider);
+        const d = doc.data() as Doc;
+        const provider = String(d.provider);
+        const previous = (d.providerOrderId as string | null) ?? null;
+        // On re-attach the old id must stop resolving (PG overwrites
+        // provider_order_id); delete its sentinel if it is still ours.
+        const staleRef = previous && previous !== a.providerOrderId ? webProviderRef(provider, previous) : null;
+        const stale = staleRef ? await tx.get(staleRef) : null;
+        if (staleRef && stale?.exists && String((stale.data() as Doc).owner) === a.orderId) tx.delete(staleRef);
         tx.update(webOrderRef(a.orderId), { providerOrderId: a.providerOrderId });
         tx.set(webProviderRef(provider, a.providerOrderId), { owner: a.orderId });
       });
@@ -151,6 +158,10 @@ export function firestorePayments(db: Firestore, deps: FirestorePaymentsDeps): P
         const counter = await tx.get(counterRef);
         const next = Number((counter.data() as Doc | undefined)?.next ?? 1);
         const orderId = String(next);
+        // Fail rather than overwrite if the counter is ever behind
+        // migrated orders (mirrors createWebOrder's exists guard).
+        const existing = await tx.get(steamOrderRef(orderId));
+        if (existing.exists) throw new Error(`money.createSteamOrder order ${orderId} already exists`);
         tx.set(counterRef, { next: next + 1 });
         tx.set(steamOrderRef(orderId), {
           userId: a.userId, steamId: a.steamId, productId: a.productId,
@@ -165,6 +176,12 @@ export function firestorePayments(db: Firestore, deps: FirestorePaymentsDeps): P
       await runTx('money.attachSteamOrderTrans', async (tx) => {
         const doc = await tx.get(steamOrderRef(a.orderId));
         if (!doc.exists) return;
+        const previous = ((doc.data() as Doc).transId as string | null) ?? null;
+        // On re-attach the old transId must stop resolving (PG
+        // overwrites trans_id); delete its sentinel if it is still ours.
+        const staleRef = previous && previous !== a.transId ? steamTransRef(previous) : null;
+        const stale = staleRef ? await tx.get(staleRef) : null;
+        if (staleRef && stale?.exists && String((stale.data() as Doc).owner) === a.orderId) tx.delete(staleRef);
         tx.update(steamOrderRef(a.orderId), { transId: a.transId });
         tx.set(steamTransRef(a.transId), { owner: a.orderId });
       });
