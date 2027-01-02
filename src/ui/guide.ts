@@ -374,7 +374,6 @@ export class BeachGuide {
       who.append(b);
       if (!isDone) {
         const hint = document.createElement('small');
-        hint.className = 'guide-hint';
         hint.textContent = s.hint;
         who.append(hint);
       }

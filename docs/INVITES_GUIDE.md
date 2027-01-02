@@ -24,8 +24,7 @@ in.
 step's name plus a short hint saying where it lives in the UI (e.g. chair:
 "Palm → View, tap until it says Chair"; calm: "Palm → Manage → Settings →
 waves: calm") — Mark's Steam playtest couldn't find those two from the name
-alone. The invite
-panel shows no blurb. Each has a "how it works" link to the web guide,
+alone. The invite panel shows no blurb. Each has a "how it works" link to the web guide,
 which has a Beach guide and an Invites section (`server/src/guide.ts`,
 generated from `server/src/referrals.ts`, which now holds each step's
 `how`). **Links to a beach count as invites** too: someone who opens

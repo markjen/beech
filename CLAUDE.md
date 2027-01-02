@@ -115,7 +115,8 @@ Read these first:
 - **No notes in the game UI.** No tips, rules, explanations, odds or small
   print in the game: only labels, status (timers, loading, errors) and
   confirmations. One exception (#346): beach-guide steps carry a short
-  where-it-lives hint ("Palm → View, tap until it says Chair"). All of that lives in the user guide at
+  where-it-lives hint ("Palm → View, tap until it says Chair"). All of
+  that lives in the user guide at
   https://beech.games/guide (`server/src/guide.ts`, linked from settings →
   "guide & help"). When a feature changes how the game works, update the
   guide in the same commit.

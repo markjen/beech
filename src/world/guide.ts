@@ -36,10 +36,10 @@ export const GUIDE: GuideStep[] = [
   { id: 'invite', icon: 'gift', title: 'Invite a friend', hint: 'Tap invite to share your link', needsAccount: true, gift: null },
   // notifications: not a mechanic either — offered, with a skip, after the
   // invite; it doesn't count toward the Starfish bonus (server/src/referrals.ts)
-  { id: 'notify', icon: 'bell', title: 'Turn on notifications', hint: 'Tap turn on here, or Manage → Settings', needsAccount: true, gift: 'conch' },
+  { id: 'notify', icon: 'bell', title: 'Turn on notifications', hint: 'In the guide, tap turn on — or Manage → Settings', needsAccount: true, gift: 'conch' },
   // last: the community, not a mechanic — joining needs no account, and it
   // doesn't count toward the Starfish bonus (server/src/referrals.ts)
-  { id: 'discord', icon: 'mail', title: 'Join the Discord', hint: 'Tap join to open the Discord', needsAccount: false, gift: 'conch' },
+  { id: 'discord', icon: 'mail', title: 'Join the Discord', hint: 'Tap join in the guide to open the Discord', needsAccount: false, gift: 'conch' },
 ];
 
 /** finishing every step but `invite`, `notify` and `discord` also gives this */

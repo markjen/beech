@@ -23,6 +23,9 @@ describe('the beach guide', () => {
     // the two steps Mark's playtest couldn't find (#346)
     expect(GUIDE.find((s) => s.id === 'chair')!.hint).toContain('View');
     expect(GUIDE.find((s) => s.id === 'calm')!.hint).toContain('Manage → Settings');
+    expect(GUIDE.find((s) => s.id === 'claw')!.hint).toContain('Bag → Claw machine');
+    expect(GUIDE.find((s) => s.id === 'vending')!.hint).toContain('Bag → Item capsule');
+    expect(GUIDE.find((s) => s.id === 'checkpoint')!.hint).toContain('Manage → Checkpoints');
   });
 
   it('only gives catalog items that are owned, not free', () => {
